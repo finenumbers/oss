@@ -20,6 +20,7 @@ import asyncpg
 from app.config import settings
 from app.core.block_contract import CollectorContext, quote_ident
 from app.core.settings_store import get_group_settings_raw
+from blocks.rtu.calls_collector import fetch_equipment_description_by_number
 from blocks.rtu_cdr.ftp_config import CsvParseOptions, parse_csv_options
 from blocks.rtu_cdr.ingest import (
     archive_incoming_file,
@@ -398,6 +399,7 @@ async def ingest_smg_file_record(
     sources_by_marker: Mapping[str, SmgSourceConfig],
     *,
     allow_retry_unknown: bool = True,
+    description_by_number: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Parse and load one `received` (or retried `unknown_source`) SMG CDR file into partitioned `raw_cdrs`."""
     allowed_statuses = ("received", "unknown_source") if allow_retry_unknown else ("received",)
@@ -695,6 +697,12 @@ async def ingest_smg_file_record(
                 max_call_time = call_dt
             typed_records.append(record)
 
+        eq_desc_map = (
+            description_by_number
+            if description_by_number is not None
+            else await fetch_equipment_description_by_number(pool)
+        )
+
         async with pool.acquire() as conn:
             # Ensure monthly partitions in separate short autocommit statements BEFORE bulk COPY tx
             # so ACCESS EXCLUSIVE DDL lock is never held across COPY/details generation.
@@ -845,6 +853,7 @@ async def ingest_smg_file_record(
                         await sync_smg_cdr_details_for_file_in_tx(
                             conn,
                             file_id=file_id,
+                            description_by_number=eq_desc_map,
                             min_call_time=min_call_time,
                             max_call_time=max_call_time,
                             ensure_partitions=False,
@@ -1026,6 +1035,7 @@ async def collect_pending_smg_cdr_files(
             if parts and all(part in sources_by_marker for part in parts):
                 pending_ids.append(int(row["id"]))
 
+    eq_desc_map = await fetch_equipment_description_by_number(ctx.pool) if pending_ids else {}
     inserted_any = False
     for fid in pending_ids:
         res = await ingest_smg_file_record(
@@ -1034,6 +1044,7 @@ async def collect_pending_smg_cdr_files(
             options,
             sources_by_marker,
             allow_retry_unknown=True,
+            description_by_number=eq_desc_map,
         )
         if res.get("rows_inserted", 0) > 0:
             inserted_any = True

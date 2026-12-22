@@ -9,7 +9,12 @@ from typing import Any, Mapping, Sequence
 import asyncpg
 
 from app.core.block_contract import CollectorContext, quote_ident
+from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
 from app.db import BLOCK_UPDATED_CHANNEL
+from blocks.rtu.calls_collector import (
+    fetch_equipment_description_by_number,
+    lookup_party_description,
+)
 from blocks.rtu_cdr.month_scope import MONTH_CONTROL_ID, month_bounds_naive_utc, parse_month_key
 from blocks.smg_cdr.config import SMG_CDR_DETAILS_BLOCK_ID
 from blocks.smg_cdr.scope import (
@@ -26,6 +31,8 @@ logger = logging.getLogger("oss.smg_cdr.details")
 
 _COPY_BATCH_SIZE = 50_000
 _BACKFILL_CHUNK_SIZE = 50_000
+_PARTY_BACKFILL_SCOPE = "block:block_smg_cdr"
+_PARTY_BACKFILL_VERSION = "backfill_009_party_columns_v1"
 
 SMG_CALL_CATEGORY_INCOMING = "Входящий"
 SMG_CALL_CATEGORY_OUTGOING = "Исходящий"
@@ -59,7 +66,9 @@ SMG_CDR_DETAILS_COPY_COLUMNS: tuple[str, ...] = (
     "category",
     "call_status",
     "a_number",
+    "a_party",
     "b_number",
+    "b_party",
     "redirect_number",
     "duration_sec",
     "wait_sec",
@@ -100,7 +109,9 @@ WITH ins AS (
         category = EXCLUDED.category,
         call_status = EXCLUDED.call_status,
         a_number = EXCLUDED.a_number,
+        a_party = EXCLUDED.a_party,
         b_number = EXCLUDED.b_number,
+        b_party = EXCLUDED.b_party,
         redirect_number = EXCLUDED.redirect_number,
         duration_sec = EXCLUDED.duration_sec,
         wait_sec = EXCLUDED.wait_sec,
@@ -209,7 +220,10 @@ def format_smg_release_side(release_side_mark: str | None) -> str | None:
     return SMG_RELEASE_SIDE_LABELS.get(cleaned.lower(), cleaned)
 
 
-def build_smg_cdr_detail_record(raw_row: Mapping[str, Any]) -> tuple[datetime, tuple[Any, ...]]:
+def build_smg_cdr_detail_record(
+    raw_row: Mapping[str, Any],
+    description_by_number: Mapping[str, str] | None = None,
+) -> tuple[datetime, tuple[Any, ...]]:
     """Transform one `block_smg_cdr.raw_cdrs` row into a `block_smg_cdr.cdr_details` tuple."""
     call_time: datetime = raw_row["call_time"]
     call_date = call_time.date()
@@ -227,6 +241,9 @@ def build_smg_cdr_detail_record(raw_row: Mapping[str, Any]) -> tuple[datetime, t
     # falling back to incoming numbers on unrouted/early-rejected calls.
     a_number = _clean_str(raw_row.get("outgoing_cgpn")) or _clean_str(raw_row.get("incoming_cgpn"))
     b_number = _clean_str(raw_row.get("outgoing_cdpn")) or _clean_str(raw_row.get("incoming_cdpn"))
+    desc_map = description_by_number or {}
+    a_party = lookup_party_description(a_number, desc_map)
+    b_party = lookup_party_description(b_number, desc_map)
     redirect_number = _clean_str(raw_row.get("outgoing_redirecting_number")) or _clean_str(
         raw_row.get("incoming_redirecting_number")
     )
@@ -252,7 +269,9 @@ def build_smg_cdr_detail_record(raw_row: Mapping[str, Any]) -> tuple[datetime, t
         category,
         call_status,
         a_number,
+        a_party,
         b_number,
+        b_party,
         redirect_number,
         duration_sec,
         wait_sec,
@@ -280,6 +299,7 @@ async def ensure_smg_cdr_details_partitions(
 async def _write_smg_detail_records_in_tx(
     conn: asyncpg.Connection,
     raw_rows: Sequence[Mapping[str, Any]],
+    description_by_number: Mapping[str, str] | None = None,
     *,
     upsert: bool = False,
     ensure_partitions: bool = True,
@@ -289,10 +309,11 @@ async def _write_smg_detail_records_in_tx(
     if not raw_rows:
         return 0, set()
 
+    desc_map = description_by_number or {}
     months: set[tuple[int, int]] = set()
     records: list[tuple[Any, ...]] = []
     for raw_row in raw_rows:
-        call_dt, rec = build_smg_cdr_detail_record(raw_row)
+        call_dt, rec = build_smg_cdr_detail_record(raw_row, desc_map)
         months.add((call_dt.year, call_dt.month))
         records.append(rec)
 
@@ -345,6 +366,7 @@ async def sync_smg_cdr_details_for_file_in_tx(
     conn: asyncpg.Connection,
     *,
     file_id: int,
+    description_by_number: Mapping[str, str] | None = None,
     min_call_time: datetime | None = None,
     max_call_time: datetime | None = None,
     ensure_partitions: bool = True,
@@ -385,6 +407,7 @@ async def sync_smg_cdr_details_for_file_in_tx(
     inserted, _months = await _write_smg_detail_records_in_tx(
         conn,
         raw_rows,
+        description_by_number,
         upsert=False,
         ensure_partitions=ensure_partitions,
     )
@@ -471,6 +494,7 @@ async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
                     await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
         return det_count
 
+    description_by_number = await fetch_equipment_description_by_number(pool)
     total_inserted = 0
     while True:
         async with pool.acquire() as conn:
@@ -518,6 +542,7 @@ async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
                 inserted, _months = await _write_smg_detail_records_in_tx(
                     conn,
                     missing_rows,
+                    description_by_number,
                     upsert=False,
                     ensure_partitions=False,
                     refresh_stats=False,
@@ -554,7 +579,8 @@ async def recalculate_smg_cdr_details(
     month_key: str | None = None,
     source_marker: str | None = None,
 ) -> dict[str, int]:
-    """Recompute `block_smg_cdr.cdr_details` from `raw_cdrs` in bounded 50k chunks."""
+    """Recompute `block_smg_cdr.cdr_details` from `raw_cdrs` and current RTU equipment descriptions in bounded 50k chunks."""
+    description_by_number = await fetch_equipment_description_by_number(pool)
     clean_marker = _clean_str(source_marker)
     if clean_marker in (ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE):
         clean_marker = None
@@ -670,6 +696,7 @@ async def recalculate_smg_cdr_details(
                     affected, _months = await _write_smg_detail_records_in_tx(
                         conn,
                         raw_rows,
+                        description_by_number,
                         upsert=True,
                         ensure_partitions=False,
                         refresh_stats=False,
@@ -718,8 +745,76 @@ async def recalculate_smg_cdr_details(
     return {"updated": updated_total, "total": total_rows}
 
 
+async def _ensure_party_columns_backfill_once(pool: asyncpg.Pool) -> None:
+    """One-time idempotent recalculation of existing `cdr_details` rows to populate `a_party`/`b_party`."""
+    lock_key = f"{_PARTY_BACKFILL_SCOPE}:{_PARTY_BACKFILL_VERSION}"
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "SELECT pg_advisory_lock($1, hashtext($2))",
+            MIGRATION_ADVISORY_LOCK_NS,
+            lock_key,
+        )
+        try:
+            already = await conn.fetchval(
+                "SELECT 1 FROM core.schema_migrations WHERE scope = $1 AND version = $2",
+                _PARTY_BACKFILL_SCOPE,
+                _PARTY_BACKFILL_VERSION,
+            )
+            if already is not None:
+                return
+
+            has_details = await conn.fetchval(
+                "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+            )
+            if not has_details:
+                return
+
+            det_count = int(
+                await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0
+            )
+            if det_count > 0:
+                has_equipment = await conn.fetchval(
+                    "SELECT to_regclass('block_rtu.equipment') IS NOT NULL"
+                )
+                if not has_equipment:
+                    return
+                eq_count = int(
+                    await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM block_rtu.equipment
+                        WHERE description IS NOT NULL AND BTRIM(description) <> ''
+                        """
+                    )
+                    or 0
+                )
+                if eq_count == 0:
+                    return
+                await recalculate_smg_cdr_details(pool, month_key=None, source_marker=None)
+                await notify_smg_cdr_details_updated(pool)
+
+            await conn.execute(
+                """
+                INSERT INTO core.schema_migrations (scope, version)
+                VALUES ($1, $2)
+                ON CONFLICT DO NOTHING
+                """,
+                _PARTY_BACKFILL_SCOPE,
+                _PARTY_BACKFILL_VERSION,
+            )
+        finally:
+            if not conn.is_closed():
+                await conn.execute(
+                    "SELECT pg_advisory_unlock($1, hashtext($2))",
+                    MIGRATION_ADVISORY_LOCK_NS,
+                    lock_key,
+                )
+
+
 async def startup_backfill_smg_cdr_details(pool: asyncpg.Pool) -> int | None:
-    return await backfill_missing_smg_cdr_details(pool)
+    count = await backfill_missing_smg_cdr_details(pool)
+    await _ensure_party_columns_backfill_once(pool)
+    return count
 
 
 async def handle_recalculate_smg_details_action(

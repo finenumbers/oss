@@ -62,12 +62,26 @@ SMG_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
         format="mono_bold",
     ),
     ColumnSpec(
+        key="a_party",
+        label="Сторона А",
+        type="text",
+        width=195,
+        min_width=130,
+    ),
+    ColumnSpec(
         key="b_number",
         label="Б-номер",
         type="text",
         width=130,
         min_width=105,
         format="mono_bold",
+    ),
+    ColumnSpec(
+        key="b_party",
+        label="Сторона Б",
+        type="text",
+        width=195,
+        min_width=130,
     ),
     ColumnSpec(
         key="redirect_number",
@@ -123,7 +137,7 @@ SMG_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
     ),
 )
 
-assert len(SMG_CDR_DETAILS_COLUMNS) == 13
+assert len(SMG_CDR_DETAILS_COLUMNS) == 15
 
 SMG_CDR_DETAILS_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
     RowHighlightSpec(column="release_success", equals="false", tone="warning"),
@@ -140,7 +154,8 @@ SMG_CDR_DETAILS_BLOCK = BlockDefinition(
     description=(
         "Детализация звонков цифровых транковых шлюзов Eltex SMG-1016M (ECSS-10) "
         "индивидуально по выбранному узлу связи и месяцу строго в неизменённом локальном времени шлюза "
-        "(категория относительно транка *_RTU, статус, ожидание ответа, транки, причина и инициатор отбоя)."
+        "(определение сторон по Описанию РТУ, категория относительно транка *_RTU, статус, "
+        "ожидание ответа, транки, причина и инициатор отбоя)."
     ),
     schema_name="block_smg_cdr",
     table_name="cdr_details",
@@ -164,7 +179,8 @@ SMG_CDR_DETAILS_BLOCK = BlockDefinition(
             id="recalculate",
             label="Пересчитать",
             description=(
-                "Пересчитать детализацию звонков SMG из сырых CDR для выбранного месяца и узла связи"
+                "Пересчитать детализацию звонков SMG из сырых CDR и актуальных описаний оборудования РТУ "
+                "для выбранного месяца и узла связи"
             ),
             run_in_worker=True,
         ),

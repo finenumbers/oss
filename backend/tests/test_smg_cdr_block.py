@@ -38,6 +38,7 @@ from blocks.smg_cdr.details_service import (
     format_smg_release_code,
     format_smg_release_side,
     is_rtu_trunk_name,
+    startup_backfill_smg_cdr_details,
 )
 from blocks.smg_cdr.ingest import (
     collect_pending_smg_cdr_files,
@@ -247,7 +248,7 @@ def test_smg_cdr_details_pure_transform_helpers() -> None:
     assert format_smg_release_side("INTERNAL") == "Шлюз"
     assert format_smg_release_side("custom") == "custom"
 
-    # 4. Full detail tuple assembly (13 detail columns + 4 keys + release_success = 18 items)
+    # 4. Full detail tuple assembly (15 detail columns + 4 keys + release_success = 20 items)
     call_dt, rec = build_smg_cdr_detail_record(
         {
             "file_id": 7,
@@ -269,24 +270,45 @@ def test_smg_cdr_details_pure_transform_helpers() -> None:
             "outgoing_cdpn": "74950000002",
             "incoming_redirecting_number": "74950009999",
             "outgoing_redirecting_number": None,
-        }
+        },
+        description_by_number={
+            "79000000001": "ООО Тест А",
+            "84950000002": "ООО Тест Б (8-префикс)",
+        },
     )
     assert call_dt == t0
-    assert len(rec) == 18
+    assert len(rec) == 20
     assert rec[4] == t0.date()
     assert rec[5] == "17:10:00"
     assert rec[6] == "Входящий"
     assert rec[7] == "Успешный"
     assert rec[8] == "79000000001"
-    assert rec[9] == "74950000002"
-    assert rec[10] == "74950009999"
-    assert rec[11] == 35
-    assert rec[12] == 5
-    assert rec[13] == "TRK02_Carrier_A"
-    assert rec[14] == "TRK01_NodeA_RTU"
-    assert rec[15] == "16 — user answer"
-    assert rec[16] == "Абонент А"
-    assert rec[17] is True
+    assert rec[9] == "ООО Тест А"
+    assert rec[10] == "74950000002"
+    assert rec[11] == "ООО Тест Б (8-префикс)"
+    assert rec[12] == "74950009999"
+    assert rec[13] == 35
+    assert rec[14] == 5
+    assert rec[15] == "TRK02_Carrier_A"
+    assert rec[16] == "TRK01_NodeA_RTU"
+    assert rec[17] == "16 — user answer"
+    assert rec[18] == "Абонент А"
+    assert rec[19] is True
+
+    # Without description_by_number, party columns stay None
+    _, rec_no_desc = build_smg_cdr_detail_record(
+        {
+            "file_id": 7,
+            "source_marker": "moscow",
+            "call_time": t0,
+            "record_uid": "seq2|tag2",
+            "duration": 10,
+            "outgoing_cgpn": "79000000001",
+            "outgoing_cdpn": "74950000002",
+        }
+    )
+    assert rec_no_desc[9] is None
+    assert rec_no_desc[11] is None
 
 
 @pytest.mark.asyncio
@@ -493,6 +515,7 @@ async def smg_cdr_client():
                                 s["timezone"],
                                 s["sort_order"],
                             )
+                        await conn.execute("DELETE FROM block_rtu.equipment WHERE id >= 990000")
                         await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_RAW)
                         await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
                         await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_FILES)
@@ -632,6 +655,28 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
             remote_ip=ip,
             size_bytes=size_bytes,
             sha256=sha256,
+        )
+
+    # Seed RTU equipment descriptions for SMG party lookup across all nodes (cleaned up in finally)
+    test_eq_ids = [990001, 990002, 990003, 990004]
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM block_rtu.equipment WHERE id = ANY($1::int[])",
+            test_eq_ids,
+        )
+        await conn.executemany(
+            """
+            INSERT INTO block_rtu.equipment (
+                id, enabled, name, description, equipment_type_code, endpoint_number, reg_login
+            )
+            VALUES ($1, TRUE, $2, $3, 6, $4, $5)
+            """,
+            [
+                (990001, "eq_nsk_a", "ООО НСК Клиент А", "73832000001", None),
+                (990002, "eq_nsk_b", "ООО НСК Клиент Б", "89000000001", None),
+                (990003, "eq_msk_a", "ООО Москва Клиент А", None, "74950000001"),
+                (990004, "eq_ekb_b", "ООО ЕКБ Клиент Б", "79120000001", None),
+            ],
         )
 
     # 3a. 50-col SMG file from Novosibirsk (UTC+7, local wall-clock 23:45:10 — MUST NOT shift to UTC!)
@@ -1026,8 +1071,8 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     exported_nodes = {ws.cell(r, 1).value for r in range(2, ws.max_row + 1)}
     assert exported_nodes == {"Новосибирск"}
 
-    # 10. Verify SMG CDR Details block (`smg_cdr_details`): 13 columns (no Минуты / Стык / E1 / CIC / SIP Call-ID),
-    #     dual scope, auto-population on ingest, recalculate action, backfill, and XLSX export
+    # 10. Verify SMG CDR Details block (`smg_cdr_details`): 15 columns (incl. Сторона А / Сторона Б from RTU description),
+    #     dual scope, auto-population on ingest across all nodes, recalculate action, startup backfill, and XLSX export
     async with pool.acquire() as conn:
         db_detail_cols = {
             r["column_name"]
@@ -1039,6 +1084,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
                 """
             )
         }
+        assert {"a_party", "b_party"}.issubset(db_detail_cols)
         assert {"junction_type", "e1_cic", "sip_call_id"}.isdisjoint(db_detail_cols)
         assert (
             await conn.fetchval(
@@ -1046,6 +1092,19 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
             )
             is True
         )
+        for idx_name in (
+            "idx_smg_cdr_details_marker_a_party",
+            "idx_smg_cdr_details_marker_b_party",
+            "idx_smg_cdr_details_a_party_trgm",
+            "idx_smg_cdr_details_b_party_trgm",
+        ):
+            assert (
+                await conn.fetchval(
+                    "SELECT to_regclass($1) IS NOT NULL",
+                    f"block_smg_cdr.{idx_name}",
+                )
+                is True
+            )
 
     det_meta = (await client.get("/api/blocks/smg_cdr_details/meta")).json()
     det_col_keys = [c["key"] for c in det_meta["columns"]]
@@ -1056,7 +1115,9 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         "category",
         "call_status",
         "a_number",
+        "a_party",
         "b_number",
+        "b_party",
         "redirect_number",
         "duration_sec",
         "wait_sec",
@@ -1065,8 +1126,9 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         "release_code",
         "release_side",
     ]
+    assert det_col_labels[4:8] == ["А-номер", "Сторона А", "Б-номер", "Сторона Б"]
     assert {"Минуты", "Стык", "E1 / CIC", "SIP Call-ID"}.isdisjoint(det_col_labels)
-    assert len(det_col_keys) == 13
+    assert len(det_col_keys) == 15
     det_node_opts = det_meta["toolbar_options"]["node"]
     assert ALL_FILES_NODE_VALUE not in [o["value"] for o in det_node_opts]
     assert [o["value"] for o in det_node_opts] == ["SMG-NSK-01", "SMG-MSK-01", "SMG-EKB-03"]
@@ -1084,6 +1146,8 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert d_busy["call_hms"] == "23:55:00"
     assert d_busy["category"] == "Входящий"
     assert d_busy["call_status"] == "Неуспешный"
+    assert d_busy["a_party"] is None
+    assert d_busy["b_party"] is None
     assert d_busy["duration_sec"] == 0
     assert d_busy["wait_sec"] == 0
     assert "junction_type" not in d_busy
@@ -1098,7 +1162,9 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert d_ok["duration_sec"] == 65
     assert d_ok["wait_sec"] == 1
     assert d_ok["a_number"] == "73832000001"
+    assert d_ok["a_party"] == "ООО НСК Клиент А"
     assert d_ok["b_number"] == "79000000001"
+    assert d_ok["b_party"] == "ООО НСК Клиент Б"
     assert d_ok["release_code"] == "16 — user answer"
     assert d_ok["release_side"] == "Абонент А"
     assert d_ok["release_success"] is True
@@ -1112,7 +1178,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     ).json()
     assert det_all["table_total"] == 0
 
-    # Moscow details verify wait_sec and previous month partition
+    # Moscow details verify wait_sec, RTU party lookup via reg_login, and previous month partition
     det_msk_curr = (
         await client.post(
             "/api/blocks/smg_cdr_details/rows",
@@ -1124,11 +1190,24 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert dm["call_hms"] == "09:15:00"
     assert dm["category"] == "Входящий"
     assert dm["call_status"] == "Успешный"
+    assert dm["a_party"] == "ООО Москва Клиент А"
+    assert dm["b_party"] is None
     assert dm["duration_sec"] == 120
     assert dm["wait_sec"] == 4
     assert "junction_type" not in dm
     assert "e1_cic" not in dm
     assert "sip_call_id" not in dm
+
+    # Yekaterinburg (3rd node) also gets RTU party lookup on ingest
+    det_ekb_curr = (
+        await client.post(
+            "/api/blocks/smg_cdr_details/rows",
+            json={"custom_filters": {"month": curr_ym, "node": "SMG-EKB-03"}},
+        )
+    ).json()
+    assert det_ekb_curr["table_total"] == 1
+    assert det_ekb_curr["rows"][0]["a_party"] is None
+    assert det_ekb_curr["rows"][0]["b_party"] == "ООО ЕКБ Клиент Б"
 
     det_msk_prev = (
         await client.post(
@@ -1138,6 +1217,12 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     ).json()
     assert det_msk_prev["table_total"] == 1
     assert det_msk_prev["rows"][0]["call_hms"] == "14:20:05"
+
+    # Update RTU equipment description and verify scoped recalculate refreshes a_party
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE block_rtu.equipment SET description = 'ООО НСК Обновленный' WHERE id = 990001"
+        )
 
     # Scoped recalculate action queues to worker and runs chunked recalculation for active month + node
     recalc_res = await client.post(
@@ -1172,15 +1257,43 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert cmd_result["updated"] == 2
     assert cmd_result["total"] == 5
 
-    # Startup backfill restores missing detail rows cleanly
+    det_nsk_after = (
+        await client.post(
+            "/api/blocks/smg_cdr_details/rows",
+            json={"custom_filters": {"month": curr_ym, "node": "SMG-NSK-01"}},
+        )
+    ).json()
+    assert det_nsk_after["rows"][1]["a_party"] == "ООО НСК Обновленный"
+
+    # Startup backfill restores missing detail rows and runs one-time party backfill across all nodes
     async with pool.acquire() as conn:
         await conn.execute(
             "DELETE FROM block_smg_cdr.cdr_details WHERE source_marker = 'SMG-EKB-03'"
         )
-    restored_total = await backfill_missing_smg_cdr_details(pool)
+        await conn.execute("UPDATE block_smg_cdr.cdr_details SET a_party = NULL, b_party = NULL")
+        await conn.execute(
+            """
+            DELETE FROM core.schema_migrations
+            WHERE scope = 'block:block_smg_cdr' AND version = 'backfill_009_party_columns_v1'
+            """
+        )
+    restored_total = await startup_backfill_smg_cdr_details(pool)
     assert restored_total == 5
+    async with pool.acquire() as conn:
+        backfilled = await conn.fetch(
+            """
+            SELECT source_marker, a_number, a_party, b_number, b_party
+            FROM block_smg_cdr.cdr_details
+            WHERE a_party IS NOT NULL OR b_party IS NOT NULL
+            ORDER BY source_marker, a_number
+            """
+        )
+        by_marker = {r["source_marker"]: (r["a_party"], r["b_party"]) for r in backfilled}
+        assert by_marker["SMG-NSK-01"] == ("ООО НСК Обновленный", "ООО НСК Клиент Б")
+        assert by_marker["SMG-MSK-01"] == ("ООО Москва Клиент А", None)
+        assert by_marker["SMG-EKB-03"] == (None, "ООО ЕКБ Клиент Б")
 
-    # XLSX export on details block exports exact 13 headers and scoped rows
+    # XLSX export on details block exports exact 15 headers (incl. Сторона А / Сторона Б) and scoped rows
     det_xlsx = await client.post(
         "/api/blocks/smg_cdr_details/export/xlsx",
         json={"custom_filters": {"month": curr_ym, "node": "SMG-MSK-01"}},
@@ -1190,5 +1303,6 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     ws_det = wb_det.active
     det_headers = [ws_det.cell(1, c).value for c in range(1, ws_det.max_column + 1)]
     assert det_headers == det_col_labels
-    assert len(det_headers) == 13
+    assert len(det_headers) == 15
     assert ws_det.max_row == 2  # 1 header + 1 Moscow curr-month row
+    assert ws_det.cell(2, 6).value == "ООО Москва Клиент А"
