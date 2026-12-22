@@ -56,6 +56,28 @@ _HHMMSS_RE = re.compile(r"^(\d+):([0-5]\d):([0-5]\d)$")
 _NUMBER_SPLIT_RE = re.compile(r"[;,\s]+")
 _LIVE_SESSION_CACHE_KEY = "rtu_calls_soap_session"
 _LIVE_SESSION_TTL_SECONDS = 1800.0
+_LIVE_LOOKUPS_CACHE_KEY = "rtu_calls_lookups"
+_LIVE_LOOKUPS_TTL_SECONDS = 45.0
+_LIVE_SNAPSHOT_CACHE_KEY = "rtu_calls_snapshot"
+
+_ACTIVE_CALLS_COLUMNS: tuple[str, ...] = (
+    "conf_id",
+    "category",
+    "call_state",
+    "setup_time",
+    "connect_time",
+    "a_number",
+    "a_party",
+    "b_number",
+    "b_party",
+    "direction",
+    "duration_sec",
+    "incoming_device",
+    "outgoing_device",
+    "dialpeer",
+    "initiator_addr",
+    "terminator_addr",
+)
 
 
 def _clean_str(val: Any) -> str | None:
@@ -354,38 +376,28 @@ async def load_rtu_active_calls_into_db(
     *,
     records: Sequence[tuple[Any, ...]],
 ) -> int:
-    """Atomically replace `block_rtu.active_calls` inside a transaction without blocking MVCC readers."""
+    """Atomically replace `block_rtu.active_calls` only when the active-call snapshot changed."""
+    sorted_records = sorted((tuple(r) for r in records), key=lambda r: str(r[0]))
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('block_rtu.active_calls'))"
             )
+            existing_rows = await conn.fetch(
+                f"SELECT {', '.join(_ACTIVE_CALLS_COLUMNS)} FROM block_rtu.active_calls ORDER BY conf_id ASC"
+            )
+            existing_records = [tuple(r[c] for c in _ACTIVE_CALLS_COLUMNS) for r in existing_rows]
+            if existing_records == sorted_records:
+                return len(sorted_records)
             await conn.execute("DELETE FROM block_rtu.active_calls")
-            if records:
+            if sorted_records:
                 await conn.copy_records_to_table(
                     "active_calls",
                     schema_name="block_rtu",
-                    records=list(records),
-                    columns=(
-                        "conf_id",
-                        "category",
-                        "call_state",
-                        "setup_time",
-                        "connect_time",
-                        "a_number",
-                        "a_party",
-                        "b_number",
-                        "b_party",
-                        "direction",
-                        "duration_sec",
-                        "incoming_device",
-                        "outgoing_device",
-                        "dialpeer",
-                        "initiator_addr",
-                        "terminator_addr",
-                    ),
+                    records=sorted_records,
+                    columns=_ACTIVE_CALLS_COLUMNS,
                 )
-    return len(records)
+    return len(sorted_records)
 
 
 class _RtuCallsLiveSession:
@@ -512,8 +524,30 @@ async def collect_rtu_active_calls(ctx: CollectorContext) -> int:
         finally:
             await session.aclose()
 
-    description_by_number = await fetch_equipment_description_by_number(ctx.pool)
-    tariff_index = await fetch_tariff_lookup_index(ctx.pool)
+    description_by_number: dict[str, str]
+    tariff_index: TariffPrefixIndex
+    if live_cache is not None:
+        now_mono = time.monotonic()
+        cached_lookups = live_cache.get(_LIVE_LOOKUPS_CACHE_KEY)
+        if (
+            isinstance(cached_lookups, tuple)
+            and len(cached_lookups) == 3
+            and now_mono < cached_lookups[0]
+        ):
+            description_by_number = cached_lookups[1]
+            tariff_index = cached_lookups[2]
+        else:
+            description_by_number = await fetch_equipment_description_by_number(ctx.pool)
+            tariff_index = await fetch_tariff_lookup_index(ctx.pool)
+            live_cache[_LIVE_LOOKUPS_CACHE_KEY] = (
+                time.monotonic() + _LIVE_LOOKUPS_TTL_SECONDS,
+                description_by_number,
+                tariff_index,
+            )
+    else:
+        description_by_number = await fetch_equipment_description_by_number(ctx.pool)
+        tariff_index = await fetch_tariff_lookup_index(ctx.pool)
+
     records = build_active_call_records(
         pupr_rows=pupr_rows,
         pkomm_rows=pkomm_rows,
@@ -521,6 +555,14 @@ async def collect_rtu_active_calls(ctx: CollectorContext) -> int:
         state_lookup=state_lookup,
         tariff_index=tariff_index,
     )
+    snapshot = tuple(sorted((tuple(r) for r in records), key=lambda r: str(r[0])))
+    if live_cache is not None and _LIVE_SNAPSHOT_CACHE_KEY in live_cache:
+        if live_cache[_LIVE_SNAPSHOT_CACHE_KEY] == snapshot:
+            ctx.data_changed = False
+            return len(records)
+
     loaded = await load_rtu_active_calls_into_db(ctx.pool, records=records)
+    if live_cache is not None:
+        live_cache[_LIVE_SNAPSHOT_CACHE_KEY] = snapshot
     logger.debug("Loaded %d live RTU active call rows", loaded)
     return loaded

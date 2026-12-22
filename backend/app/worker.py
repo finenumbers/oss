@@ -197,17 +197,35 @@ class BlockWorker:
             )
             try:
                 row_count = await block.collector.handler(ctx)
-                version = await self.db.bump_block_version(
-                    block.id,
-                    sync_status="ok",
-                    row_count_estimate=row_count,
-                    last_error=None,
-                )
+                if ctx.data_changed:
+                    version = await self.db.bump_block_version(
+                        block.id,
+                        sync_status="ok",
+                        row_count_estimate=row_count,
+                        last_error=None,
+                    )
+                    logger.info("Collector %r finished (version=%d, rows=%s)", block.id, version, row_count)
+                else:
+                    version = await self.db.mark_block_sync_unchanged(
+                        block.id,
+                        row_count_estimate=row_count,
+                        notify_status=True,
+                    )
+                    logger.debug(
+                        "Collector %r finished with no data changes (version=%d, rows=%s)",
+                        block.id,
+                        version,
+                        row_count,
+                    )
                 self._error_backoffs.pop(block.id, None)
                 if wake_scheduler and block.id in self._schedule_events:
                     self._schedule_events[block.id].set()
-                logger.info("Collector %r finished (version=%d, rows=%s)", block.id, version, row_count)
-                return {"status": "ok", "version": version, "row_count": row_count}
+                return {
+                    "status": "ok",
+                    "version": version,
+                    "row_count": row_count,
+                    "changed": ctx.data_changed,
+                }
             except asyncio.CancelledError:
                 logger.warning("Collector %r cancelled during shutdown", block.id)
                 with suppress(BaseException):
@@ -618,6 +636,8 @@ class BlockWorker:
             level=getattr(logging, settings.oss_log_level.upper(), logging.INFO),
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         )
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
         await self.db.connect()
         self._write_heartbeat()
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")

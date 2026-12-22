@@ -12,7 +12,7 @@ from typing import Any
 from uuid import UUID
 
 import asyncpg
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
 from app.core.block_contract import (
@@ -27,6 +27,11 @@ PG_BIGINT_MIN = -(1 << 63)
 PG_BIGINT_MAX = (1 << 63) - 1
 MAX_QUERY_OFFSET = 100_000_000
 MAX_FACET_OFFSET = 10_000_000
+MAX_SEARCH_TEXT_LENGTH = 500
+MAX_FILTERS_PER_QUERY = 50
+MAX_FILTER_VALUES = 500
+MAX_FILTER_VALUE_LENGTH = 500
+MAX_CUSTOM_FILTERS = 32
 _CACHE_MISS = object()
 
 
@@ -144,11 +149,32 @@ class QueryValidationError(ValueError):
 
 
 class ColumnFilter(BaseModel):
-    contains: str | None = None
-    values: list[str] | None = None
+    contains: str | None = Field(default=None, max_length=MAX_SEARCH_TEXT_LENGTH)
+    values: list[str] | None = Field(default=None, max_length=MAX_FILTER_VALUES)
     include_null: bool = False
     min_value: str | int | float | None = None
     max_value: str | int | float | None = None
+
+    @field_validator("values")
+    @classmethod
+    def _validate_values_item_lengths(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        for item in v:
+            if len(item) > MAX_FILTER_VALUE_LENGTH:
+                raise ValueError(
+                    f"Filter value exceeds maximum length of {MAX_FILTER_VALUE_LENGTH} characters"
+                )
+        return v
+
+    @field_validator("min_value", "max_value")
+    @classmethod
+    def _validate_bound_length(cls, v: str | int | float | None) -> str | int | float | None:
+        if isinstance(v, str) and len(v) > MAX_FILTER_VALUE_LENGTH:
+            raise ValueError(
+                f"Filter bound exceeds maximum length of {MAX_FILTER_VALUE_LENGTH} characters"
+            )
+        return v
 
     def is_active(self) -> bool:
         return bool(
@@ -161,13 +187,13 @@ class ColumnFilter(BaseModel):
 
 
 class SortSpec(BaseModel):
-    column: str
+    column: str = Field(max_length=128)
     direction: SortDirection = "asc"
 
 
 class TableQueryRequest(BaseModel):
-    view: str | None = None
-    global_search: str | None = None
+    view: str | None = Field(default=None, max_length=64)
+    global_search: str | None = Field(default=None, max_length=MAX_SEARCH_TEXT_LENGTH)
     filters: dict[str, ColumnFilter] = Field(default_factory=dict)
     custom_filters: dict[str, Any] = Field(default_factory=dict)
     sort: SortSpec | None = None
@@ -175,15 +201,43 @@ class TableQueryRequest(BaseModel):
     limit: int = Field(default=100, ge=1)
     include_totals: bool = True
 
+    @field_validator("filters")
+    @classmethod
+    def _validate_filters_count(cls, v: dict[str, ColumnFilter]) -> dict[str, ColumnFilter]:
+        if len(v) > MAX_FILTERS_PER_QUERY:
+            raise ValueError(f"Too many column filters (maximum {MAX_FILTERS_PER_QUERY})")
+        return v
+
+    @field_validator("custom_filters")
+    @classmethod
+    def _validate_custom_filters_count(cls, v: dict[str, Any]) -> dict[str, Any]:
+        if len(v) > MAX_CUSTOM_FILTERS:
+            raise ValueError(f"Too many custom filters (maximum {MAX_CUSTOM_FILTERS})")
+        return v
+
 
 class FacetQueryRequest(BaseModel):
-    view: str | None = None
-    global_search: str | None = None
+    view: str | None = Field(default=None, max_length=64)
+    global_search: str | None = Field(default=None, max_length=MAX_SEARCH_TEXT_LENGTH)
     filters: dict[str, ColumnFilter] = Field(default_factory=dict)
     custom_filters: dict[str, Any] = Field(default_factory=dict)
-    facet_search: str | None = None
+    facet_search: str | None = Field(default=None, max_length=MAX_SEARCH_TEXT_LENGTH)
     offset: int = Field(default=0, ge=0, le=MAX_FACET_OFFSET)
     limit: int = Field(default=50, ge=1, le=200)
+
+    @field_validator("filters")
+    @classmethod
+    def _validate_filters_count(cls, v: dict[str, ColumnFilter]) -> dict[str, ColumnFilter]:
+        if len(v) > MAX_FILTERS_PER_QUERY:
+            raise ValueError(f"Too many column filters (maximum {MAX_FILTERS_PER_QUERY})")
+        return v
+
+    @field_validator("custom_filters")
+    @classmethod
+    def _validate_custom_filters_count(cls, v: dict[str, Any]) -> dict[str, Any]:
+        if len(v) > MAX_CUSTOM_FILTERS:
+            raise ValueError(f"Too many custom filters (maximum {MAX_CUSTOM_FILTERS})")
+        return v
 
 
 def _escape_like(term: str) -> str:

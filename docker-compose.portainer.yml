@@ -27,8 +27,32 @@ services:
     image: postgres:16-alpine
     container_name: finenumbers-oss-postgres
     restart: unless-stopped
-    shm_size: 256m
+    shm_size: ${OSS_DB_SHM_SIZE:-1g}
     stop_grace_period: 30s
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${OSS_PG_SHARED_BUFFERS:-512MB}
+      - -c
+      - effective_cache_size=${OSS_PG_EFFECTIVE_CACHE_SIZE:-1536MB}
+      - -c
+      - work_mem=${OSS_PG_WORK_MEM:-16MB}
+      - -c
+      - maintenance_work_mem=${OSS_PG_MAINTENANCE_WORK_MEM:-256MB}
+      - -c
+      - random_page_cost=${OSS_PG_RANDOM_PAGE_COST:-1.1}
+      - -c
+      - effective_io_concurrency=${OSS_PG_EFFECTIVE_IO_CONCURRENCY:-200}
+      - -c
+      - max_wal_size=${OSS_PG_MAX_WAL_SIZE:-2GB}
+      - -c
+      - min_wal_size=${OSS_PG_MIN_WAL_SIZE:-512MB}
+      - -c
+      - checkpoint_completion_target=${OSS_PG_CHECKPOINT_COMPLETION_TARGET:-0.9}
+      - -c
+      - idle_in_transaction_session_timeout=${OSS_PG_IDLE_IN_TX_TIMEOUT_MS:-60000}
+      - -c
+      - log_min_duration_statement=${OSS_PG_LOG_MIN_DURATION_MS:-1000}
     security_opt:
       - no-new-privileges:true
     environment:
@@ -253,7 +277,7 @@ services:
       backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/index.html"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/healthz"]
       interval: 15s
       timeout: 3s
       retries: 5

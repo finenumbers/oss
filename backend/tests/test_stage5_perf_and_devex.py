@@ -154,7 +154,7 @@ async def test_stage5_idempotent_index_migrations_all_blocks_and_core() -> None:
 
 def test_grchc_collector_preserves_stage5_indexes_on_swap() -> None:
     """Blue-green GeoIP swap in grchc_collector.py must recreate and rename all 004 GRCHC indexes."""
-    src = inspect.getsource(grchc_collector.load_grchc_zips_into_db)
+    src = inspect.getsource(grchc_collector.load_grchc_zips_into_db) + "\n" + grchc_collector._SWAP_GRCHC_TABLES_SQL
     for idx_name in (
         "idx_grchc_loc_country_name",
         "idx_grchc_loc_region_name",

@@ -135,6 +135,7 @@ class LiveBlockPoller:
         live_cache: dict[str, Any] = {}
         error_backoff = max(interval, 5.0)
         lock = self._lock_for(block.id)
+        needs_status_sync = True
 
         try:
             while not self._closed and not stop_ev.is_set() and self._viewer_counts.get(block.id, 0) > 0:
@@ -154,12 +155,21 @@ class LiveBlockPoller:
                         )
                         assert block.collector is not None
                         row_count = await block.collector.handler(ctx)
-                        await self.db.bump_block_version(
-                            block.id,
-                            sync_status="ok",
-                            row_count_estimate=row_count,
-                            last_error=None,
-                        )
+                        if ctx.data_changed:
+                            await self.db.bump_block_version(
+                                block.id,
+                                sync_status="ok",
+                                row_count_estimate=row_count,
+                                last_error=None,
+                            )
+                            needs_status_sync = False
+                        elif needs_status_sync:
+                            await self.db.mark_block_sync_unchanged(
+                                block.id,
+                                row_count_estimate=row_count,
+                                notify_status=True,
+                            )
+                            needs_status_sync = False
                     error_backoff = max(interval, 5.0)
                     elapsed = time.monotonic() - started
                     sleep_seconds = max(0.2, interval - elapsed)
@@ -169,6 +179,7 @@ class LiveBlockPoller:
                     if self._closed or stop_ev.is_set():
                         break
                     logger.warning("On-demand live poll for %r failed: %s", block.id, exc)
+                    needs_status_sync = True
                     await _close_live_cache(live_cache)
                     with suppress(Exception):
                         await self.db.set_block_sync_status(

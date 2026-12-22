@@ -214,63 +214,98 @@ def transform_equipment_row(
     )
 
 
-async def load_rtu_equipment_into_db(
+_INCOMING_GROUP_COLUMNS: tuple[str, ...] = (
+    "id",
+    "name",
+    "description",
+    "ignore_own_routes",
+)
+
+_EQUIPMENT_COLUMNS: tuple[str, ...] = (
+    "id",
+    "enabled",
+    "name",
+    "description",
+    "equipment_type_code",
+    "equipment_type",
+    "endpoint_number",
+    "src_enable",
+    "dst_enable",
+    "protocol_code",
+    "protocol",
+    "reg_enable",
+    "reg_zone",
+    "src_address_list",
+    "src_port",
+    "src_zone",
+    "src_capacity",
+    "incoming_groups",
+    "dst_address_list",
+    "dst_port",
+    "dst_zone",
+    "dst_capacity",
+    "reg_login",
+    "reg_password",
+    "reg_address_list",
+    "updated_at_rtu",
+)
+
+
+async def load_rtu_equipment_into_db_with_status(
     pool: asyncpg.Pool,
     *,
     incoming_group_records: Sequence[tuple[Any, ...]],
     equipment_records: Sequence[tuple[Any, ...]],
-) -> int:
-    """Atomically replace block_rtu.incoming_groups and block_rtu.equipment without blocking MVCC readers."""
+) -> tuple[int, bool]:
+    """Atomically replace RTU equipment & incoming groups only when rows actually changed."""
+    sorted_groups = sorted((tuple(r) for r in incoming_group_records), key=lambda r: int(r[0]))
+    sorted_equipment = sorted((tuple(r) for r in equipment_records), key=lambda r: int(r[0]))
+
+    changed = True
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _EQUIPMENT_LOCK_KEY)
-            await conn.execute("DELETE FROM block_rtu.incoming_groups")
-            await conn.execute("DELETE FROM block_rtu.equipment")
+            existing_group_rows = await conn.fetch(
+                f"SELECT {', '.join(_INCOMING_GROUP_COLUMNS)} FROM block_rtu.incoming_groups ORDER BY id ASC"
+            )
+            existing_eq_rows = await conn.fetch(
+                f"SELECT {', '.join(_EQUIPMENT_COLUMNS)} FROM block_rtu.equipment ORDER BY id ASC"
+            )
+            existing_groups = [tuple(r[c] for c in _INCOMING_GROUP_COLUMNS) for r in existing_group_rows]
+            existing_equipment = [tuple(r[c] for c in _EQUIPMENT_COLUMNS) for r in existing_eq_rows]
 
-            if incoming_group_records:
-                await conn.copy_records_to_table(
-                    "incoming_groups",
-                    schema_name="block_rtu",
-                    records=list(incoming_group_records),
-                    columns=("id", "name", "description", "ignore_own_routes"),
-                )
+            if existing_groups == sorted_groups and existing_equipment == sorted_equipment:
+                changed = False
+            else:
+                await conn.execute("DELETE FROM block_rtu.incoming_groups")
+                await conn.execute("DELETE FROM block_rtu.equipment")
 
-            if equipment_records:
-                await conn.copy_records_to_table(
-                    "equipment",
-                    schema_name="block_rtu",
-                    records=list(equipment_records),
-                    columns=(
-                        "id",
-                        "enabled",
-                        "name",
-                        "description",
-                        "equipment_type_code",
-                        "equipment_type",
-                        "endpoint_number",
-                        "src_enable",
-                        "dst_enable",
-                        "protocol_code",
-                        "protocol",
-                        "reg_enable",
-                        "reg_zone",
-                        "src_address_list",
-                        "src_port",
-                        "src_zone",
-                        "src_capacity",
+                if sorted_groups:
+                    await conn.copy_records_to_table(
                         "incoming_groups",
-                        "dst_address_list",
-                        "dst_port",
-                        "dst_zone",
-                        "dst_capacity",
-                        "reg_login",
-                        "reg_password",
-                        "reg_address_list",
-                        "updated_at_rtu",
-                    ),
-                )
+                        schema_name="block_rtu",
+                        records=sorted_groups,
+                        columns=_INCOMING_GROUP_COLUMNS,
+                    )
 
-        await conn.execute("ANALYZE block_rtu.incoming_groups; ANALYZE block_rtu.equipment;")
+                if sorted_equipment:
+                    await conn.copy_records_to_table(
+                        "equipment",
+                        schema_name="block_rtu",
+                        records=sorted_equipment,
+                        columns=_EQUIPMENT_COLUMNS,
+                    )
+
+        if changed:
+            await conn.execute("ANALYZE block_rtu.incoming_groups; ANALYZE block_rtu.equipment;")
+
+    if not changed:
+        logger.debug(
+            "RTU equipment unchanged (%d equipment, %d groups); skipping rewrite & downstream rebuilds",
+            len(sorted_equipment),
+            len(sorted_groups),
+        )
+        return len(sorted_equipment), False
 
     try:
         from blocks.variables.marking_service import sync_marking_and_notify
@@ -286,7 +321,22 @@ async def load_rtu_equipment_into_db(
     except Exception:  # noqa: BLE001
         logger.warning("Post-sync of block_management.rtu_numbers after RTU equipment load failed", exc_info=True)
 
-    return len(equipment_records)
+    return len(sorted_equipment), True
+
+
+async def load_rtu_equipment_into_db(
+    pool: asyncpg.Pool,
+    *,
+    incoming_group_records: Sequence[tuple[Any, ...]],
+    equipment_records: Sequence[tuple[Any, ...]],
+) -> int:
+    """Atomically replace block_rtu.incoming_groups and block_rtu.equipment without blocking MVCC readers."""
+    loaded, _changed = await load_rtu_equipment_into_db_with_status(
+        pool,
+        incoming_group_records=incoming_group_records,
+        equipment_records=equipment_records,
+    )
+    return loaded
 
 
 async def collect_rtu_equipment(ctx: CollectorContext) -> int:
@@ -352,14 +402,16 @@ async def collect_rtu_equipment(ctx: CollectorContext) -> int:
             equipment_records_by_id[int(rec[0])] = rec
     equipment_records = list(equipment_records_by_id.values())
 
-    loaded = await load_rtu_equipment_into_db(
+    loaded, changed = await load_rtu_equipment_into_db_with_status(
         ctx.pool,
         incoming_group_records=group_records,
         equipment_records=equipment_records,
     )
-    logger.info(
-        "Loaded %d RTU equipment rows and %d incoming groups (read-only SOAP v.2)",
-        loaded,
-        len(group_records),
-    )
+    ctx.data_changed = changed
+    if changed:
+        logger.info(
+            "Loaded %d RTU equipment rows and %d incoming groups (read-only SOAP v.2)",
+            loaded,
+            len(group_records),
+        )
     return loaded

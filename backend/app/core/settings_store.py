@@ -550,4 +550,9 @@ async def save_group_settings(
                 json.dumps({"event": "settings_updated", "group_id": spec.group_id}),
             )
 
+    if spec.group_id == "rtu_cdr":
+        from blocks.rtu_cdr.calltrace_service import invalidate_voipmonitor_url_cache
+
+        invalidate_voipmonitor_url_cache(pool)
+
     return await get_group_settings_public(pool, spec, group_blocks=group_blocks)

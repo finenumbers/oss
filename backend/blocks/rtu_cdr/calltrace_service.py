@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -36,6 +38,10 @@ CALLTRACE_WINDOW_PADDING = timedelta(seconds=90)
 CALLTRACE_MAX_PENDING_PER_RUN = 10_000
 
 _CALLTRACE_ENRICH_LOCK_KEY = "block:block_rtu_cdr:calltrace_enrich"
+VOIPMONITOR_URL_CACHE_TTL_SECONDS = 30.0
+_VM_URL_CACHE_MISS = object()
+_vm_url_cache: weakref.WeakKeyDictionary[Any, tuple[float, str | None]] = weakref.WeakKeyDictionary()
+_vm_url_fallback_cache: dict[int, tuple[float, str | None]] = {}
 _POSITIVE_INT_RE = re.compile(r"^\d+$")
 _VM_DT_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d %H:%M:%S.%f",
@@ -143,14 +149,87 @@ def build_voipmonitor_link_template(raw_settings: Mapping[str, str]) -> str | No
     return f"{base_url}/admin.php?cdrId={{value}}"
 
 
+def invalidate_voipmonitor_url_cache(pool: Any | None = None) -> None:
+    """Clear cached `voipmonitor_url` link templates (all pools or one pool)."""
+    if pool is None:
+        _vm_url_cache.clear()
+        _vm_url_fallback_cache.clear()
+        return
+    try:
+        _vm_url_cache.pop(pool, None)
+    except TypeError:
+        _vm_url_fallback_cache.pop(id(pool), None)
+
+
+def _get_cached_voipmonitor_link_template(pool: Any) -> Any:
+    now = time.monotonic()
+    try:
+        entry = _vm_url_cache.get(pool)
+        if entry is None:
+            return _VM_URL_CACHE_MISS
+        expires_at, val = entry
+        if now >= expires_at:
+            _vm_url_cache.pop(pool, None)
+            return _VM_URL_CACHE_MISS
+        return val
+    except TypeError:
+        pid = id(pool)
+        entry = _vm_url_fallback_cache.get(pid)
+        if entry is None:
+            return _VM_URL_CACHE_MISS
+        expires_at, val = entry
+        if now >= expires_at:
+            _vm_url_fallback_cache.pop(pid, None)
+            return _VM_URL_CACHE_MISS
+        return val
+
+
+def _set_cached_voipmonitor_link_template(
+    pool: Any,
+    value: str | None,
+    *,
+    ttl_seconds: float = VOIPMONITOR_URL_CACHE_TTL_SECONDS,
+) -> None:
+    if ttl_seconds <= 0:
+        return
+    entry = (time.monotonic() + ttl_seconds, value)
+    try:
+        _vm_url_cache[pool] = entry
+    except TypeError:
+        _vm_url_fallback_cache[id(pool)] = entry
+
+
+async def fetch_voipmonitor_link_template_cached(
+    pool: asyncpg.Pool,
+    *,
+    ttl_seconds: float = VOIPMONITOR_URL_CACHE_TTL_SECONDS,
+) -> str | None:
+    """Fetch only `voipmonitor_url` (no secret decryption) with a short per-pool TTL cache."""
+    cached = _get_cached_voipmonitor_link_template(pool)
+    if cached is not _VM_URL_CACHE_MISS:
+        return cached
+
+    async with pool.acquire() as conn:
+        raw_url = await conn.fetchval(
+            """
+            SELECT value
+            FROM core.block_group_settings
+            WHERE group_id = $1 AND setting_key = 'voipmonitor_url'
+            """,
+            RTU_CDR_GROUP_ID,
+        )
+    link_template = build_voipmonitor_link_template({"voipmonitor_url": str(raw_url or "")})
+    _set_cached_voipmonitor_link_template(pool, link_template, ttl_seconds=ttl_seconds)
+    return link_template
+
+
 async def resolve_rtu_cdr_details_columns(
     pool: asyncpg.Pool,
     block: BlockDefinition,
     _view_id: str | None,
 ) -> tuple[ColumnSpec, ...] | None:
     """Attach dynamic VoIPmonitor `?cdrId={value}` links to `calltrace_in` and `calltrace_out`."""
-    raw_settings = await get_group_settings_raw(pool, RTU_CDR_GROUP_ID)
-    link_template = build_voipmonitor_link_template(raw_settings)
+    link_template = await fetch_voipmonitor_link_template_cached(pool)
     if not link_template:
         return block.columns
     return tuple(
@@ -675,7 +754,8 @@ async def enrich_missing_calltraces_safe(
 
 async def collect_rtu_cdr_calltraces(ctx: CollectorContext) -> int:
     """Periodic worker collector for `rtu_cdr_details`: enriches all pending Calltrace In/Out."""
-    await enrich_missing_calltraces(ctx.pool, month_key=None, notify=False)
+    stats = await enrich_missing_calltraces(ctx.pool, month_key=None, notify=False)
+    ctx.data_changed = bool(stats and stats.get("updated_rows", 0) > 0)
     async with ctx.pool.acquire() as conn:
         return int(
             await conn.fetchval(

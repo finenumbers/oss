@@ -25,6 +25,7 @@ from blocks.rtu_cdr.month_scope import (
     VIEW_KEY_FILES,
     VIEW_KEY_RAW,
     current_utc_month_key,
+    increment_monthly_stats,
     month_bounds_naive_utc,
     parse_month_key,
     rebuild_monthly_stats,
@@ -87,9 +88,11 @@ WITH ins AS (
     SELECT {_COPY_COLUMNS_SQL}
     FROM _rtu_cdr_details_stage
     ON CONFLICT (cdr_date, cdr_id) DO NOTHING
-    RETURNING 1
+    RETURNING cdr_date
 )
-SELECT COUNT(*) FROM ins
+SELECT to_char(date_trunc('month', cdr_date), 'YYYY-MM') AS month_key, COUNT(*)::bigint AS cnt
+FROM ins
+GROUP BY 1
 """
 
 _UPSERT_DETAILS_FROM_STAGE_SQL = f"""
@@ -385,10 +388,16 @@ async def _write_detail_records_in_tx(
             columns=CDR_DETAILS_COPY_COLUMNS,
         )
 
-    sql = _UPSERT_DETAILS_FROM_STAGE_SQL if upsert else _INSERT_DETAILS_FROM_STAGE_DO_NOTHING_SQL
-    affected = int(await conn.fetchval(sql) or 0)
-    if refresh_stats:
-        await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
+    if upsert:
+        affected = int(await conn.fetchval(_UPSERT_DETAILS_FROM_STAGE_SQL) or 0)
+        if refresh_stats:
+            await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
+    else:
+        ins_rows = await conn.fetch(_INSERT_DETAILS_FROM_STAGE_DO_NOTHING_SQL)
+        deltas = {str(r["month_key"]): int(r["cnt"]) for r in ins_rows if int(r["cnt"] or 0) > 0}
+        affected = sum(deltas.values())
+        if refresh_stats and deltas:
+            await increment_monthly_stats(conn, view_key=VIEW_KEY_DETAILS, deltas=deltas)
     return affected, months
 
 
@@ -802,18 +811,20 @@ async def handle_recalculate_details_action(
     ctx: CollectorContext,
 ) -> dict[str, Any]:
     raw_month = payload.get(MONTH_CONTROL_ID) if isinstance(payload, dict) else None
+    skip_calltrace = bool(payload.get("skip_calltrace")) if isinstance(payload, dict) else False
     month_key = str(raw_month).strip() if raw_month else None
     stats = await recalculate_cdr_details(ctx.pool, month_key=month_key)
 
-    from blocks.rtu_cdr.calltrace_service import (
-        enrich_missing_calltraces_safe,
-        reset_calltrace_attempts,
-    )
+    if not skip_calltrace:
+        from blocks.rtu_cdr.calltrace_service import (
+            enrich_missing_calltraces_safe,
+            reset_calltrace_attempts,
+        )
 
-    await reset_calltrace_attempts(ctx.pool, month_key=month_key)
-    ct_stats = await enrich_missing_calltraces_safe(ctx.pool, month_key=month_key, notify=False)
-    if ct_stats is not None:
-        stats["calltrace_updated_rows"] = ct_stats.get("updated_rows", 0)
+        await reset_calltrace_attempts(ctx.pool, month_key=month_key)
+        ct_stats = await enrich_missing_calltraces_safe(ctx.pool, month_key=month_key, notify=False)
+        if ct_stats is not None:
+            stats["calltrace_updated_rows"] = ct_stats.get("updated_rows", 0)
 
     await ctx.notify_updated(
         sync_status="ok",

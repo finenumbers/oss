@@ -11,6 +11,7 @@ import asyncpg
 
 from app.core.block_contract import BlockDefinition
 from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
+from app.db import enqueue_worker_command_with_pool
 from app.core.xlsx_import import (
     XlsxImportError,
     clean_xlsx_decimal,
@@ -232,6 +233,46 @@ async def _notify_rtu_cdr_details_current_month(pool: asyncpg.Pool) -> None:
         )
 
 
+async def _enqueue_rtu_cdr_details_current_month_recalc(pool: asyncpg.Pool) -> int | None:
+    """Enqueue a deduplicated worker command to recalculate current-month RTU CDR details."""
+    try:
+        from blocks.rtu_cdr.details_service import RTU_CDR_DETAILS_BLOCK_ID
+        from blocks.rtu_cdr.month_scope import MONTH_CONTROL_ID, current_utc_month_key
+
+        async with pool.acquire() as conn:
+            has_details = await conn.fetchval(
+                "SELECT to_regclass('block_rtu_cdr.cdr_details') IS NOT NULL"
+            )
+            has_commands = await conn.fetchval(
+                "SELECT to_regclass('core.sync_commands') IS NOT NULL"
+            )
+        if not has_details or not has_commands:
+            return None
+
+        curr_month = current_utc_month_key()
+        cmd_id, deduplicated = await enqueue_worker_command_with_pool(
+            pool,
+            RTU_CDR_DETAILS_BLOCK_ID,
+            "recalculate",
+            {MONTH_CONTROL_ID: curr_month, "skip_calltrace": True},
+            deduplicate=True,
+        )
+        logger.info(
+            "Queued worker recalculation of %s for %s after tariffs XLSX import (cmd_id=%d, deduplicated=%s)",
+            RTU_CDR_DETAILS_BLOCK_ID,
+            curr_month,
+            cmd_id,
+            deduplicated,
+        )
+        return cmd_id
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Failed to enqueue worker recalculation of block_rtu_cdr.cdr_details after tariffs import",
+            exc_info=True,
+        )
+        return None
+
+
 def parse_tariffs_xlsx_records(raw_bytes: bytes) -> list[TariffRecord]:
     """Parse and validate tariff rows from an uploaded XLSX file."""
     parsed_rows = parse_xlsx_table(
@@ -310,15 +351,18 @@ async def import_tariffs_xlsx(
         await conn.execute("ANALYZE block_variables.tariffs")
 
     await _notify_management_rtu_numbers(pool)
-    await _notify_rtu_cdr_details_current_month(pool)
+    recalc_cmd_id = await _enqueue_rtu_cdr_details_current_month_recalc(pool)
 
     if mode == "append":
         summary = f"Добавлено строк: {len(records)} (всего в таблице: {total})"
     else:
         summary = f"Таблица заменена: загружено {len(records)} строк"
     logger.info("Imported tariffs XLSX (mode=%s): imported=%d, total=%d", mode, len(records), total)
-    return {
+    result: dict[str, Any] = {
         "row_count": total,
         "imported": len(records),
         "summary": summary,
     }
+    if recalc_cmd_id is not None:
+        result["recalculate_command_id"] = recalc_cmd_id
+    return result

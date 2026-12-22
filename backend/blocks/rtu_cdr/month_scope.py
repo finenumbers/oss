@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import asyncpg
 
@@ -126,6 +126,69 @@ def make_aware_utc_month_scope_builder(column_name: str = "received_at") -> Extr
         return [f"{col_ident} >= {p_start}", f"{col_ident} < {p_end}"]
 
     return _build
+
+
+async def increment_monthly_stats(
+    conn: asyncpg.Connection,
+    *,
+    view_key: str,
+    deltas: Mapping[tuple[int, int] | str, int],
+) -> None:
+    """Atomically apply incremental monthly count deltas without scanning partitions or holding advisory locks."""
+    if view_key not in (VIEW_KEY_RAW, VIEW_KEY_DETAILS, VIEW_KEY_FILES):
+        raise ValueError(f"Unknown monthly_stats view_key: {view_key!r}")
+
+    aggregated: dict[str, int] = {}
+    for raw_key, raw_delta in deltas.items():
+        delta = int(raw_delta)
+        if delta == 0:
+            continue
+        if isinstance(raw_key, tuple):
+            y, m = int(raw_key[0]), int(raw_key[1])
+            if not (2000 <= y <= 2100 and 1 <= m <= 12):
+                continue
+            month_key = f"{y:04d}-{m:02d}"
+        else:
+            try:
+                _, _, month_key = parse_month_key(raw_key)
+            except QueryValidationError:
+                continue
+        aggregated[month_key] = aggregated.get(month_key, 0) + delta
+
+    for month_key in sorted(aggregated.keys()):
+        delta = aggregated[month_key]
+        if delta > 0:
+            await conn.execute(
+                """
+                INSERT INTO block_rtu_cdr.monthly_stats (view_key, month_key, row_count, updated_at)
+                VALUES ($1, $2, $3, NOW())
+                ON CONFLICT (view_key, month_key) DO UPDATE SET
+                    row_count = block_rtu_cdr.monthly_stats.row_count + EXCLUDED.row_count,
+                    updated_at = NOW()
+                """,
+                view_key,
+                month_key,
+                delta,
+            )
+        elif delta < 0:
+            remaining = await conn.fetchval(
+                """
+                UPDATE block_rtu_cdr.monthly_stats
+                SET row_count = GREATEST(0, row_count + $3),
+                    updated_at = NOW()
+                WHERE view_key = $1 AND month_key = $2
+                RETURNING row_count
+                """,
+                view_key,
+                month_key,
+                delta,
+            )
+            if remaining is not None and int(remaining) <= 0:
+                await conn.execute(
+                    "DELETE FROM block_rtu_cdr.monthly_stats WHERE view_key = $1 AND month_key = $2",
+                    view_key,
+                    month_key,
+                )
 
 
 async def refresh_monthly_stats_for_months(

@@ -36,7 +36,7 @@ from blocks.rtu_cdr.ftp_config import CsvParseOptions, RTU_CDR_GROUP_ID, parse_c
 from blocks.rtu_cdr.month_scope import (
     VIEW_KEY_FILES,
     VIEW_KEY_RAW,
-    refresh_monthly_stats_for_months,
+    increment_monthly_stats,
 )
 from blocks.rtu_cdr.schema import (
     RTU_CDR_COPY_COLUMNS,
@@ -60,9 +60,11 @@ WITH ins AS (
     SELECT {_COPY_COLUMNS_SQL}
     FROM _rtu_cdr_stage
     ON CONFLICT (cdr_date, cdr_id) DO NOTHING
-    RETURNING 1
+    RETURNING cdr_date
 )
-SELECT COUNT(*) FROM ins
+SELECT to_char(date_trunc('month', cdr_date), 'YYYY-MM') AS month_key, COUNT(*)::bigint AS cnt
+FROM ins
+GROUP BY 1
 """
 
 
@@ -384,10 +386,10 @@ async def register_received_file(
             )
             file_id = int(row["id"])
             rec_utc = row["received_at"].astimezone(timezone.utc)
-            await refresh_monthly_stats_for_months(
+            await increment_monthly_stats(
                 conn,
                 view_key=VIEW_KEY_FILES,
-                months=[(rec_utc.year, rec_utc.month)],
+                deltas={(rec_utc.year, rec_utc.month): 1},
             )
     return file_id
 
@@ -572,11 +574,6 @@ async def ingest_file_record(
                         dup_row["rows_total"],
                         f"Дубликат ранее загруженного файла #{dup_row['id']}",
                     )
-                    await refresh_monthly_stats_for_months(
-                        conn,
-                        view_key=VIEW_KEY_FILES,
-                        months=[file_month],
-                    )
                 return {
                     "status": "duplicate",
                     "file_id": file_id,
@@ -743,11 +740,6 @@ async def ingest_file_record(
                         len(parsed.rows),
                         f"Дубликат ранее загруженного файла #{dup_id}",
                     )
-                    await refresh_monthly_stats_for_months(
-                        conn,
-                        view_key=VIEW_KEY_FILES,
-                        months=[file_month],
-                    )
                     return {
                         "status": "duplicate",
                         "file_id": file_id,
@@ -773,12 +765,18 @@ async def ingest_file_record(
                         columns=RTU_CDR_COPY_COLUMNS,
                     )
 
-                loaded_count = int(await conn.fetchval(_INSERT_FROM_STAGE_SQL) or 0)
+                ins_rows = await conn.fetch(_INSERT_FROM_STAGE_SQL)
+                raw_deltas = {
+                    str(r["month_key"]): int(r["cnt"])
+                    for r in ins_rows
+                    if int(r["cnt"] or 0) > 0
+                }
+                loaded_count = sum(raw_deltas.values())
                 if loaded_count > 0:
-                    await refresh_monthly_stats_for_months(
+                    await increment_monthly_stats(
                         conn,
                         view_key=VIEW_KEY_RAW,
-                        months=months,
+                        deltas=raw_deltas,
                     )
                     await sync_cdr_details_for_file_in_tx(
                         conn,
@@ -789,11 +787,6 @@ async def ingest_file_record(
                         max_cdr_date=max_cdr_date,
                         ensure_partitions=False,
                     )
-                await refresh_monthly_stats_for_months(
-                    conn,
-                    view_key=VIEW_KEY_FILES,
-                    months=[file_month],
-                )
                 note = None
                 if loaded_count == 0 and len(parsed.rows) > 0:
                     note = "Все строки уже присутствуют в БД (дедупликация по cdr_id)"
@@ -996,6 +989,7 @@ async def collect_pending_rtu_cdr_files(
             or 0
         )
 
+    ctx.data_changed = inserted_any
     if inserted_any:
         await notify_rtu_cdr_details_updated(ctx.pool)
         await enrich_missing_calltraces_safe(ctx.pool, notify=True)

@@ -41,7 +41,7 @@
    ```bash
    docker exec finenumbers-oss-backend python -m app.core.secrets_crypto generate-key
    ```
-   - **Опционально (производительность):** `OSS_STATS_CACHE_TTL_SECONDS=15.0` управляет коротким кэшем агрегатов/итогов по месяцам (инвалидируется автоматически при росте `data_version`), а `OSS_*_CPUS` / `OSS_*_MEMORY` позволяют скорректировать лимиты контейнеров под нагрузку.
+   - **Опционально (производительность):** `OSS_STATS_CACHE_TTL_SECONDS=15.0` управляет коротким кэшем агрегатов/итогов по месяцам (инвалидируется автоматически при росте `data_version`), `OSS_*_CPUS` / `OSS_*_MEMORY` задают лимиты контейнеров, а `OSS_DB_SHM_SIZE` и `OSS_PG_*` (`shared_buffers`, `effective_cache_size`, `work_mem`, `maintenance_work_mem`, `max_wal_size`, `random_page_cost`, `idle_in_transaction_session_timeout`, `log_min_duration_statement`) позволяют настроить PostgreSQL 16 под доступную RAM сервера (для серверов с 16+ ГБ ОЗУ рекомендуется `OSS_DB_MEMORY=4g`, `OSS_PG_SHARED_BUFFERS=1GB`, `OSS_PG_EFFECTIVE_CACHE_SIZE=3GB`, `OSS_PG_MAINTENANCE_WORK_MEM=512MB`).
 4. Нажмите **Deploy the stack**.
 
 ---

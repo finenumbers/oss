@@ -31,6 +31,8 @@ def configure_logging() -> None:
         level=getattr(logging, settings.oss_log_level.upper(), logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def create_app(*, discover_blocks: bool = True, run_startup_hooks: bool = False) -> FastAPI:

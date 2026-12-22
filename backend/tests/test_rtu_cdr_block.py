@@ -1012,7 +1012,8 @@ async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
     assert det_prev_out["bill_minutes"] == 2
     assert det_prev_out["cost"] == 3.6
 
-    # Verify importing updated Tariffs XLSX auto-recalculates ONLY current UTC month (preserving previous month!)
+    # Verify importing updated Tariffs XLSX queues an async worker recalculate for ONLY current UTC month
+    # (preserving previous month and never blocking the HTTP request!)
     t_buf = io.BytesIO()
     t_wb = xlsxwriter.Workbook(t_buf, {"in_memory": True})
     t_ws = t_wb.add_worksheet("Тарификация")
@@ -1033,6 +1034,15 @@ async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
         data={"mode": "replace"},
     )
     assert imp_res.status_code == 200
+    imp_body = imp_res.json()
+    assert isinstance(imp_body.get("recalculate_command_id"), int)
+
+    from app.worker import BlockWorker
+
+    worker = BlockWorker()
+    worker.db = app.state.db
+    worker.registry = app.state.registry
+    await worker._process_pending_commands(wait=True)
 
     det_curr_after_tariff = await client.post(
         "/api/blocks/rtu_cdr_details/rows",
@@ -1087,11 +1097,6 @@ async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
     assert recalc_body["status"] == "queued"
     assert recalc_body["mode"] == "worker"
 
-    from app.worker import BlockWorker
-
-    worker = BlockWorker()
-    worker.db = app.state.db
-    worker.registry = app.state.registry
     await worker._process_pending_commands(wait=True)
 
     det_after = await client.post(

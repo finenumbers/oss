@@ -31,6 +31,9 @@ GEOIP_USER_AGENT = (
 )
 GEOIP_ARCHIVE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.zip$")
 GRCHC_BULK_TIMEOUT_SECONDS = 1800.0
+GRCHC_SWAP_LOCK_TIMEOUT = "5s"
+GRCHC_SWAP_MAX_ATTEMPTS = 6
+GRCHC_SWAP_RETRY_DELAY_SECONDS = 2.0
 MAX_GEOIP_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB hard safety cap per archive
 _GRCHC_LOAD_LOCK_KEY = "block_directories.grchc_ip"
 _DROP_STAGING_SQL = """
@@ -40,6 +43,110 @@ DROP TABLE IF EXISTS
     block_directories.grchc_asns_staging,
     block_directories.grchc_unfiltered_facets_staging
 """
+_SWAP_GRCHC_TABLES_SQL = """
+ALTER TABLE block_directories.grchc_ip_blocks RENAME TO grchc_ip_blocks_old;
+ALTER TABLE block_directories.grchc_locations RENAME TO grchc_locations_old;
+ALTER TABLE block_directories.grchc_asns RENAME TO grchc_asns_old;
+ALTER TABLE block_directories.grchc_unfiltered_facets RENAME TO grchc_unfiltered_facets_old;
+
+ALTER TABLE block_directories.grchc_ip_blocks_staging RENAME TO grchc_ip_blocks;
+ALTER TABLE block_directories.grchc_locations_staging RENAME TO grchc_locations;
+ALTER TABLE block_directories.grchc_asns_staging RENAME TO grchc_asns;
+ALTER TABLE block_directories.grchc_unfiltered_facets_staging RENAME TO grchc_unfiltered_facets;
+
+CREATE OR REPLACE VIEW block_directories.grchc_ip_view AS
+SELECT
+    b.id,
+    b.network,
+    b.ip_version,
+    l.country_iso_code,
+    l.country_name,
+    l.region_name,
+    l.city_name,
+    b.asn,
+    a.as_org
+FROM block_directories.grchc_ip_blocks b
+LEFT JOIN block_directories.grchc_locations l ON l.geoname_id = b.geoname_id
+LEFT JOIN block_directories.grchc_asns a ON a.asn = b.asn;
+
+DROP TABLE block_directories.grchc_ip_blocks_old;
+DROP TABLE block_directories.grchc_locations_old;
+DROP TABLE block_directories.grchc_asns_old;
+DROP TABLE block_directories.grchc_unfiltered_facets_old;
+
+ALTER INDEX block_directories.grchc_ip_blocks_staging_pkey RENAME TO grchc_ip_blocks_pkey;
+ALTER INDEX block_directories.grchc_locations_staging_pkey RENAME TO grchc_locations_pkey;
+ALTER INDEX block_directories.grchc_asns_staging_pkey RENAME TO grchc_asns_pkey;
+ALTER INDEX block_directories.idx_grchc_loc_country_iso_stg RENAME TO idx_grchc_loc_country_iso;
+ALTER INDEX block_directories.idx_grchc_loc_country_name_stg RENAME TO idx_grchc_loc_country_name;
+ALTER INDEX block_directories.idx_grchc_loc_region_name_stg RENAME TO idx_grchc_loc_region_name;
+ALTER INDEX block_directories.idx_grchc_loc_city_name_stg RENAME TO idx_grchc_loc_city_name;
+ALTER INDEX block_directories.idx_grchc_loc_country_trgm_stg RENAME TO idx_grchc_loc_country_trgm;
+ALTER INDEX block_directories.idx_grchc_loc_region_trgm_stg RENAME TO idx_grchc_loc_region_trgm;
+ALTER INDEX block_directories.idx_grchc_loc_city_trgm_stg RENAME TO idx_grchc_loc_city_trgm;
+ALTER INDEX block_directories.idx_grchc_asns_org_trgm_stg RENAME TO idx_grchc_asns_org_trgm;
+ALTER INDEX block_directories.idx_grchc_facets_col_cnt_stg RENAME TO idx_grchc_facets_col_cnt;
+ALTER INDEX block_directories.idx_grchc_facets_col_val_cnt_stg RENAME TO idx_grchc_facets_col_val_cnt;
+ALTER INDEX block_directories.idx_grchc_facets_val_trgm_stg RENAME TO idx_grchc_facets_val_trgm;
+ALTER INDEX block_directories.idx_grchc_ip_network_spgist_stg RENAME TO idx_grchc_ip_network_spgist;
+ALTER INDEX block_directories.idx_grchc_ip_geoname_stg RENAME TO idx_grchc_ip_geoname;
+ALTER INDEX block_directories.idx_grchc_ip_asn_stg RENAME TO idx_grchc_ip_asn;
+"""
+_UPSERT_GRCHC_SYNC_META_SQL = """
+INSERT INTO block_directories.grchc_sync_meta
+    (id, city_filename, city_filedate, asn_filename, asn_filedate, row_count, loaded_at)
+VALUES (1, $1, $2, $3, $4, $5, NOW())
+ON CONFLICT (id) DO UPDATE
+SET city_filename = EXCLUDED.city_filename,
+    city_filedate = EXCLUDED.city_filedate,
+    asn_filename = EXCLUDED.asn_filename,
+    asn_filedate = EXCLUDED.asn_filedate,
+    row_count = EXCLUDED.row_count,
+    loaded_at = NOW()
+"""
+
+
+async def _swap_grchc_staging_tables(
+    conn: asyncpg.Connection,
+    *,
+    city_filename: str,
+    city_filedate: str,
+    asn_filename: str,
+    asn_filedate: str,
+    total_rows: int,
+    lock_timeout: str = GRCHC_SWAP_LOCK_TIMEOUT,
+    max_attempts: int = GRCHC_SWAP_MAX_ATTEMPTS,
+    retry_delay_seconds: float = GRCHC_SWAP_RETRY_DELAY_SECONDS,
+) -> int:
+    """Atomically swap GRCHC staging tables with bounded lock_timeout retries to prevent reader pile-up."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            async with conn.transaction():
+                await conn.execute(f"SET LOCAL lock_timeout = '{lock_timeout}'")
+                await conn.execute(_SWAP_GRCHC_TABLES_SQL)
+                await conn.execute(
+                    _UPSERT_GRCHC_SYNC_META_SQL,
+                    city_filename,
+                    city_filedate,
+                    asn_filename,
+                    asn_filedate,
+                    total_rows,
+                )
+            return attempt
+        except asyncpg.exceptions.LockNotAvailableError:
+            if attempt >= attempts:
+                raise
+            logger.warning(
+                "GRCHC atomic swap hit lock_timeout (%s) on attempt %d/%d; retrying in %.1fs",
+                lock_timeout,
+                attempt,
+                attempts,
+                retry_delay_seconds,
+            )
+            if retry_delay_seconds > 0:
+                await asyncio.sleep(retry_delay_seconds)
+    return attempts
 
 
 def validate_geoip_archive_filename(raw_name: object) -> str:
@@ -567,10 +674,6 @@ async def load_grchc_zips_into_db(
                         "CREATE INDEX idx_grchc_ip_asn_stg ON block_directories.grchc_ip_blocks_staging (asn)",
                         timeout=GRCHC_BULK_TIMEOUT_SECONDS,
                     )
-                    await conn.execute(
-                        "CREATE INDEX idx_grchc_ip_version_stg ON block_directories.grchc_ip_blocks_staging (ip_version)",
-                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-                    )
                 finally:
                     if _conn_is_open(conn):
                         try:
@@ -578,79 +681,15 @@ async def load_grchc_zips_into_db(
                         except Exception:  # noqa: BLE001
                             pass
 
-                # 5. Atomic blue-green swap (< 20ms lock)
-                async with conn.transaction():
-                    await conn.execute(
-                        """
-                        ALTER TABLE block_directories.grchc_ip_blocks RENAME TO grchc_ip_blocks_old;
-                        ALTER TABLE block_directories.grchc_locations RENAME TO grchc_locations_old;
-                        ALTER TABLE block_directories.grchc_asns RENAME TO grchc_asns_old;
-                        ALTER TABLE block_directories.grchc_unfiltered_facets RENAME TO grchc_unfiltered_facets_old;
-
-                        ALTER TABLE block_directories.grchc_ip_blocks_staging RENAME TO grchc_ip_blocks;
-                        ALTER TABLE block_directories.grchc_locations_staging RENAME TO grchc_locations;
-                        ALTER TABLE block_directories.grchc_asns_staging RENAME TO grchc_asns;
-                        ALTER TABLE block_directories.grchc_unfiltered_facets_staging RENAME TO grchc_unfiltered_facets;
-
-                        CREATE OR REPLACE VIEW block_directories.grchc_ip_view AS
-                        SELECT
-                            b.id,
-                            b.network,
-                            b.ip_version,
-                            l.country_iso_code,
-                            l.country_name,
-                            l.region_name,
-                            l.city_name,
-                            b.asn,
-                            a.as_org
-                        FROM block_directories.grchc_ip_blocks b
-                        LEFT JOIN block_directories.grchc_locations l ON l.geoname_id = b.geoname_id
-                        LEFT JOIN block_directories.grchc_asns a ON a.asn = b.asn;
-
-                        DROP TABLE block_directories.grchc_ip_blocks_old;
-                        DROP TABLE block_directories.grchc_locations_old;
-                        DROP TABLE block_directories.grchc_asns_old;
-                        DROP TABLE block_directories.grchc_unfiltered_facets_old;
-
-                        ALTER INDEX block_directories.grchc_ip_blocks_staging_pkey RENAME TO grchc_ip_blocks_pkey;
-                        ALTER INDEX block_directories.grchc_locations_staging_pkey RENAME TO grchc_locations_pkey;
-                        ALTER INDEX block_directories.grchc_asns_staging_pkey RENAME TO grchc_asns_pkey;
-                        ALTER INDEX block_directories.idx_grchc_loc_country_iso_stg RENAME TO idx_grchc_loc_country_iso;
-                        ALTER INDEX block_directories.idx_grchc_loc_country_name_stg RENAME TO idx_grchc_loc_country_name;
-                        ALTER INDEX block_directories.idx_grchc_loc_region_name_stg RENAME TO idx_grchc_loc_region_name;
-                        ALTER INDEX block_directories.idx_grchc_loc_city_name_stg RENAME TO idx_grchc_loc_city_name;
-                        ALTER INDEX block_directories.idx_grchc_loc_country_trgm_stg RENAME TO idx_grchc_loc_country_trgm;
-                        ALTER INDEX block_directories.idx_grchc_loc_region_trgm_stg RENAME TO idx_grchc_loc_region_trgm;
-                        ALTER INDEX block_directories.idx_grchc_loc_city_trgm_stg RENAME TO idx_grchc_loc_city_trgm;
-                        ALTER INDEX block_directories.idx_grchc_asns_org_trgm_stg RENAME TO idx_grchc_asns_org_trgm;
-                        ALTER INDEX block_directories.idx_grchc_facets_col_cnt_stg RENAME TO idx_grchc_facets_col_cnt;
-                        ALTER INDEX block_directories.idx_grchc_facets_col_val_cnt_stg RENAME TO idx_grchc_facets_col_val_cnt;
-                        ALTER INDEX block_directories.idx_grchc_facets_val_trgm_stg RENAME TO idx_grchc_facets_val_trgm;
-                        ALTER INDEX block_directories.idx_grchc_ip_network_spgist_stg RENAME TO idx_grchc_ip_network_spgist;
-                        ALTER INDEX block_directories.idx_grchc_ip_geoname_stg RENAME TO idx_grchc_ip_geoname;
-                        ALTER INDEX block_directories.idx_grchc_ip_asn_stg RENAME TO idx_grchc_ip_asn;
-                        ALTER INDEX block_directories.idx_grchc_ip_version_stg RENAME TO idx_grchc_ip_version;
-                        """
-                    )
-                    await conn.execute(
-                        """
-                        INSERT INTO block_directories.grchc_sync_meta
-                            (id, city_filename, city_filedate, asn_filename, asn_filedate, row_count, loaded_at)
-                        VALUES (1, $1, $2, $3, $4, $5, NOW())
-                        ON CONFLICT (id) DO UPDATE
-                        SET city_filename = EXCLUDED.city_filename,
-                            city_filedate = EXCLUDED.city_filedate,
-                            asn_filename = EXCLUDED.asn_filename,
-                            asn_filedate = EXCLUDED.asn_filedate,
-                            row_count = EXCLUDED.row_count,
-                            loaded_at = NOW()
-                        """,
-                        city_filename,
-                        city_filedate,
-                        asn_filename,
-                        asn_filedate,
-                        total_rows,
-                    )
+                # 5. Atomic blue-green swap with bounded lock_timeout retries
+                await _swap_grchc_staging_tables(
+                    conn,
+                    city_filename=city_filename,
+                    city_filedate=city_filedate,
+                    asn_filename=asn_filename,
+                    asn_filedate=asn_filedate,
+                    total_rows=total_rows,
+                )
             except BaseException:
                 if _conn_is_open(conn):
                     try:
@@ -778,6 +817,7 @@ async def collect_grchc_ips(ctx: CollectorContext) -> int:
                     asn_filename,
                     meta_row["row_count"],
                 )
+                ctx.data_changed = False
                 return int(meta_row["row_count"])
 
             with tempfile.TemporaryDirectory(prefix="oss_geoip_") as tmp_dir:

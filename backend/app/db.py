@@ -91,9 +91,18 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at
 
 
 class Database:
-    def __init__(self, dsn: str, *, command_timeout: float | None = 30.0) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        command_timeout: float | None = 30.0,
+        min_size: int = 2,
+        max_size: int = 20,
+    ) -> None:
         self.dsn = dsn
         self.command_timeout = command_timeout
+        self.min_size = max(1, int(min_size))
+        self.max_size = max(self.min_size, int(max_size))
         self.pool: asyncpg.Pool | None = None
 
     async def connect(self) -> None:
@@ -101,8 +110,8 @@ class Database:
             return
         self.pool = await asyncpg.create_pool(
             dsn=self.dsn,
-            min_size=2,
-            max_size=20,
+            min_size=self.min_size,
+            max_size=self.max_size,
             command_timeout=self.command_timeout,
         )
         async with self.pool.acquire() as conn:
@@ -210,6 +219,52 @@ class Database:
             )
             await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
 
+    async def mark_block_sync_unchanged(
+        self,
+        block_id: str,
+        *,
+        row_count_estimate: int | None = None,
+        notify_status: bool = True,
+    ) -> int:
+        """Record a no-op collector run without bumping data_version or triggering row reloads.
+
+        When `notify_status=True`, emits a `status_only` PG NOTIFY so UI spinners reset
+        cleanly from `running`/`error` back to `ok`.
+        """
+        pool = self.require_pool()
+        now = datetime.now(timezone.utc)
+        async with pool.acquire() as conn:
+            version: int = await conn.fetchval(
+                """
+                INSERT INTO core.block_state (
+                    block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+                )
+                VALUES ($1, 0, 'ok', $2, NULL, COALESCE($3, 0), $2)
+                ON CONFLICT (block_id) DO UPDATE SET
+                    sync_status = 'ok',
+                    last_synced_at = $2,
+                    last_error = NULL,
+                    row_count_estimate = COALESCE($3, core.block_state.row_count_estimate),
+                    updated_at = $2
+                RETURNING data_version
+                """,
+                block_id,
+                now,
+                row_count_estimate,
+            )
+            if notify_status:
+                payload = json.dumps(
+                    {
+                        "block_id": block_id,
+                        "sync_status": "ok",
+                        "last_error": None,
+                        "status_only": True,
+                        "ts": now.isoformat(),
+                    }
+                )
+                await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+            return int(version)
+
     async def enqueue_worker_command_ex(
         self,
         block_id: str,
@@ -219,46 +274,13 @@ class Database:
         deduplicate: bool = False,
     ) -> tuple[int, bool]:
         pool = self.require_pool()
-        encoded = json.dumps(payload or {})
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                if deduplicate:
-                    await conn.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext($1))",
-                        f"sync_cmd:{block_id}:{action_id}",
-                    )
-                    existing_id = await conn.fetchval(
-                        """
-                        SELECT id
-                        FROM core.sync_commands
-                        WHERE block_id = $1
-                          AND action_id = $2
-                          AND status IN ('pending', 'running')
-                        ORDER BY id ASC
-                        LIMIT 1
-                        """,
-                        block_id,
-                        action_id,
-                    )
-                    if existing_id is not None:
-                        return int(existing_id), True
-
-                cmd_id: int = await conn.fetchval(
-                    """
-                    INSERT INTO core.sync_commands (block_id, action_id, payload)
-                    VALUES ($1, $2, $3::jsonb)
-                    RETURNING id
-                    """,
-                    block_id,
-                    action_id,
-                    encoded,
-                )
-                await conn.execute(
-                    "SELECT pg_notify($1, $2)",
-                    WORKER_COMMAND_CHANNEL,
-                    json.dumps({"id": cmd_id, "block_id": block_id, "action_id": action_id}),
-                )
-                return int(cmd_id), False
+        return await enqueue_worker_command_with_pool(
+            pool,
+            block_id,
+            action_id,
+            payload,
+            deduplicate=deduplicate,
+        )
 
     async def enqueue_worker_command(
         self,
@@ -268,3 +290,56 @@ class Database:
     ) -> int:
         cmd_id, _ = await self.enqueue_worker_command_ex(block_id, action_id, payload, deduplicate=False)
         return cmd_id
+
+
+async def enqueue_worker_command_with_pool(
+    pool: asyncpg.Pool,
+    block_id: str,
+    action_id: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    deduplicate: bool = False,
+) -> tuple[int, bool]:
+    """Enqueue an async worker command with optional payload-aware deduplication."""
+    encoded = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if deduplicate:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"sync_cmd:{block_id}:{action_id}:{encoded}",
+                )
+                existing_id = await conn.fetchval(
+                    """
+                    SELECT id
+                    FROM core.sync_commands
+                    WHERE block_id = $1
+                      AND action_id = $2
+                      AND payload = $3::jsonb
+                      AND status IN ('pending', 'running')
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    block_id,
+                    action_id,
+                    encoded,
+                )
+                if existing_id is not None:
+                    return int(existing_id), True
+
+            cmd_id: int = await conn.fetchval(
+                """
+                INSERT INTO core.sync_commands (block_id, action_id, payload)
+                VALUES ($1, $2, $3::jsonb)
+                RETURNING id
+                """,
+                block_id,
+                action_id,
+                encoded,
+            )
+            await conn.execute(
+                "SELECT pg_notify($1, $2)",
+                WORKER_COMMAND_CHANNEL,
+                json.dumps({"id": cmd_id, "block_id": block_id, "action_id": action_id}),
+            )
+            return int(cmd_id), False

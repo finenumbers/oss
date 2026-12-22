@@ -17,6 +17,7 @@ from blocks.smg_cdr.scope import (
     NODE_CONTROL_ID,
     UNASSIGNED_NODE_VALUE,
     VIEW_KEY_DETAILS,
+    increment_monthly_node_stats,
     rebuild_monthly_node_stats,
     refresh_monthly_node_stats_for_slices,
 )
@@ -77,9 +78,14 @@ WITH ins AS (
     SELECT {_COPY_COLUMNS_SQL}
     FROM _smg_cdr_details_stage
     ON CONFLICT (call_time, source_marker, record_uid) DO NOTHING
-    RETURNING 1
+    RETURNING call_time, source_marker
 )
-SELECT COUNT(*) FROM ins
+SELECT
+    to_char(date_trunc('month', call_time), 'YYYY-MM') AS month_key,
+    source_marker,
+    COUNT(*)::bigint AS cnt
+FROM ins
+GROUP BY 1, 2
 """
 
 _UPSERT_DETAILS_SQL = f"""
@@ -310,14 +316,28 @@ async def _write_smg_detail_records_in_tx(
             columns=SMG_CDR_DETAILS_COPY_COLUMNS,
         )
 
-    sql = _UPSERT_DETAILS_SQL if upsert else _INSERT_DETAILS_DO_NOTHING_SQL
-    affected = int(await conn.fetchval(sql) or 0)
-    if refresh_stats:
-        await refresh_monthly_node_stats_for_slices(
-            conn,
-            view_key=VIEW_KEY_DETAILS,
-            months=months,
-        )
+    if upsert:
+        affected = int(await conn.fetchval(_UPSERT_DETAILS_SQL) or 0)
+        if refresh_stats:
+            await refresh_monthly_node_stats_for_slices(
+                conn,
+                view_key=VIEW_KEY_DETAILS,
+                months=months,
+            )
+    else:
+        ins_rows = await conn.fetch(_INSERT_DETAILS_DO_NOTHING_SQL)
+        deltas = {
+            (str(r["month_key"]), str(r["source_marker"] or "")): int(r["cnt"])
+            for r in ins_rows
+            if int(r["cnt"] or 0) > 0
+        }
+        affected = sum(deltas.values())
+        if refresh_stats and deltas:
+            await increment_monthly_node_stats(
+                conn,
+                view_key=VIEW_KEY_DETAILS,
+                deltas=deltas,
+            )
     return affected, months
 
 

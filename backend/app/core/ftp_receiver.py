@@ -633,7 +633,7 @@ class MultiAccountFtpService:
         *,
         base_spool_dir: Path | str | None = None,
     ) -> None:
-        self.db = Database(settings.database_url, command_timeout=30.0)
+        self.db = Database(settings.database_url, command_timeout=30.0, min_size=1, max_size=6)
         self.base_spool_dir = Path(base_spool_dir) if base_spool_dir is not None else Path(settings.oss_ftp_spool_dir)
         self.base_spool_dir.mkdir(parents=True, exist_ok=True)
         self._specs: tuple[FtpAccountSpec, ...] = (

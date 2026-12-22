@@ -351,6 +351,7 @@ class CollectorContext:
     pool: asyncpg.Pool
     notify_updated: Callable[..., Awaitable[int]]
     live_cache: dict[str, Any] | None = None
+    data_changed: bool = True
 
 
 CollectorHandler = Callable[[CollectorContext], Awaitable[int | None]]

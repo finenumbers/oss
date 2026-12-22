@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
@@ -144,6 +144,73 @@ def make_smg_files_scope_builder(
         return clauses
 
     return _build
+
+
+async def increment_monthly_node_stats(
+    conn: asyncpg.Connection,
+    *,
+    view_key: str,
+    deltas: Mapping[tuple[str, str], int],
+) -> None:
+    """Atomically apply incremental `(month_key, source_marker)` row count deltas without scanning partitions."""
+    if view_key not in (VIEW_KEY_RAW, VIEW_KEY_DETAILS, VIEW_KEY_FILES):
+        raise ValueError(f"Unknown SMG monthly_node_stats view_key: {view_key!r}")
+
+    aggregated: dict[tuple[str, str], int] = {}
+    for (raw_month, raw_marker), raw_delta in deltas.items():
+        delta = int(raw_delta)
+        if delta == 0:
+            continue
+        try:
+            _, _, month_key = parse_month_key(raw_month)
+        except QueryValidationError:
+            continue
+        marker = str(raw_marker or "")
+        key = (month_key, marker)
+        aggregated[key] = aggregated.get(key, 0) + delta
+
+    for month_key, marker in sorted(aggregated.keys()):
+        delta = aggregated[(month_key, marker)]
+        if delta > 0:
+            await conn.execute(
+                """
+                INSERT INTO block_smg_cdr.monthly_node_stats (
+                    view_key, month_key, source_marker, row_count, updated_at
+                )
+                VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                    row_count = block_smg_cdr.monthly_node_stats.row_count + EXCLUDED.row_count,
+                    updated_at = NOW()
+                """,
+                view_key,
+                month_key,
+                marker,
+                delta,
+            )
+        elif delta < 0:
+            remaining = await conn.fetchval(
+                """
+                UPDATE block_smg_cdr.monthly_node_stats
+                SET row_count = GREATEST(0, row_count + $4),
+                    updated_at = NOW()
+                WHERE view_key = $1 AND month_key = $2 AND source_marker = $3
+                RETURNING row_count
+                """,
+                view_key,
+                month_key,
+                marker,
+                delta,
+            )
+            if remaining is not None and int(remaining) <= 0:
+                await conn.execute(
+                    """
+                    DELETE FROM block_smg_cdr.monthly_node_stats
+                    WHERE view_key = $1 AND month_key = $2 AND source_marker = $3
+                    """,
+                    view_key,
+                    month_key,
+                    marker,
+                )
 
 
 async def refresh_monthly_node_stats_for_slices(

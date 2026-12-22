@@ -53,8 +53,8 @@ from blocks.smg_cdr.scope import (
     VIEW_KEY_DETAILS,
     VIEW_KEY_FILES,
     VIEW_KEY_RAW,
+    increment_monthly_node_stats,
     rebuild_monthly_node_stats,
-    refresh_monthly_node_stats_for_slices,
 )
 
 logger = logging.getLogger("oss.smg_cdr.ingest")
@@ -71,9 +71,14 @@ WITH ins AS (
     SELECT {_COPY_COLUMNS_SQL}
     FROM _smg_cdr_stage
     ON CONFLICT (call_time, source_marker, record_uid) DO NOTHING
-    RETURNING 1
+    RETURNING call_time, source_marker
 )
-SELECT COUNT(*) FROM ins
+SELECT
+    to_char(date_trunc('month', call_time), 'YYYY-MM') AS month_key,
+    source_marker,
+    COUNT(*)::bigint AS cnt
+FROM ins
+GROUP BY 1, 2
 """
 
 # Matches Eltex SMG optional file-start banner, e.g. `SMG1016M. CDR. File started at '20261222101500'`
@@ -298,10 +303,11 @@ async def register_received_file(
             )
             file_id = int(row["id"])
             rec_utc = row["received_at"].astimezone(timezone.utc)
-            await refresh_monthly_node_stats_for_slices(
+            rec_month_key = f"{rec_utc.year:04d}-{rec_utc.month:02d}"
+            await increment_monthly_node_stats(
                 conn,
                 view_key=VIEW_KEY_FILES,
-                months=[(rec_utc.year, rec_utc.month)],
+                deltas={(rec_month_key, ""): 1},
             )
     return file_id
 
@@ -401,7 +407,7 @@ async def ingest_smg_file_record(
             UPDATE block_smg_cdr.ingested_files
             SET status = 'processing', error_message = NULL
             WHERE id = $1 AND status = ANY($2::text[])
-            RETURNING id, filename, spool_path, remote_ip, sha256, size_bytes, received_at
+            RETURNING id, filename, spool_path, remote_ip, sha256, size_bytes, received_at, source_marker
             """,
             file_id,
             list(allowed_statuses),
@@ -414,8 +420,22 @@ async def ingest_smg_file_record(
     remote_ip = str(file_row["remote_ip"]) if file_row["remote_ip"] is not None else None
     sha256 = str(file_row["sha256"])
     file_rec_utc = file_row["received_at"].astimezone(timezone.utc)
-    file_month = (file_rec_utc.year, file_rec_utc.month)
+    file_month_key = f"{file_rec_utc.year:04d}-{file_rec_utc.month:02d}"
+    prev_file_marker = str(file_row["source_marker"] or "")
     received_naive = file_rec_utc.replace(tzinfo=None)
+
+    async def _apply_file_marker_transition(conn: asyncpg.Connection, new_marker: str | None) -> None:
+        next_marker = str(new_marker or "")
+        if next_marker == prev_file_marker:
+            return
+        await increment_monthly_node_stats(
+            conn,
+            view_key=VIEW_KEY_FILES,
+            deltas={
+                (file_month_key, prev_file_marker): -1,
+                (file_month_key, next_marker): 1,
+            },
+        )
 
     try:
         # Early SHA-256 deduplication BEFORE reading/decompressing/parsing the file
@@ -481,11 +501,7 @@ async def ingest_smg_file_record(
                         dup_row["rows_total"],
                         f"Дубликат ранее загруженного файла #{dup_row['id']}",
                     )
-                    await refresh_monthly_node_stats_for_slices(
-                        conn,
-                        view_key=VIEW_KEY_FILES,
-                        months=[file_month],
-                    )
+                    await _apply_file_marker_transition(conn, dup_row["source_marker"])
                 return {
                     "status": "duplicate",
                     "file_id": file_id,
@@ -533,10 +549,9 @@ async def ingest_smg_file_record(
                         headers_preview,
                         headers_json,
                     )
-                    await refresh_monthly_node_stats_for_slices(
+                    await _apply_file_marker_transition(
                         conn,
-                        view_key=VIEW_KEY_FILES,
-                        months=[file_month],
+                        ip_source.marker if ip_source is not None else None,
                     )
             return {
                 "status": "empty",
@@ -629,11 +644,7 @@ async def ingest_smg_file_record(
                         len(parsed.rows),
                         err_msg,
                     )
-                    await refresh_monthly_node_stats_for_slices(
-                        conn,
-                        view_key=VIEW_KEY_FILES,
-                        months=[file_month],
-                    )
+                    await _apply_file_marker_transition(conn, marker_summary)
             logger.warning(
                 "Deferred SMG CDR file #%d (%s) as unknown_source: %s",
                 file_id,
@@ -749,11 +760,7 @@ async def ingest_smg_file_record(
                         len(parsed.rows),
                         f"Дубликат ранее загруженного файла #{dup_id}",
                     )
-                    await refresh_monthly_node_stats_for_slices(
-                        conn,
-                        view_key=VIEW_KEY_FILES,
-                        months=[file_month],
-                    )
+                    await _apply_file_marker_transition(conn, primary_source.marker)
                     return {
                         "status": "duplicate",
                         "file_id": file_id,
@@ -779,7 +786,13 @@ async def ingest_smg_file_record(
                         columns=SMG_CDR_COPY_COLUMNS,
                     )
 
-                loaded_count = int(await conn.fetchval(_INSERT_FROM_STAGE_SQL) or 0)
+                ins_rows = await conn.fetch(_INSERT_FROM_STAGE_SQL)
+                raw_deltas = {
+                    (str(r["month_key"]), str(r["source_marker"] or "")): int(r["cnt"])
+                    for r in ins_rows
+                    if int(r["cnt"] or 0) > 0
+                }
+                loaded_count = sum(raw_deltas.values())
                 note = None
                 if loaded_count == 0 and len(parsed.rows) > 0:
                     note = "Все строки уже присутствуют в БД (дедупликация по Sequence number / UniqueTag)"
@@ -823,10 +836,10 @@ async def ingest_smg_file_record(
                     note,
                 )
                 if loaded_count > 0:
-                    await refresh_monthly_node_stats_for_slices(
+                    await increment_monthly_node_stats(
                         conn,
                         view_key=VIEW_KEY_RAW,
-                        months=months,
+                        deltas=raw_deltas,
                     )
                     if has_details:
                         await sync_smg_cdr_details_for_file_in_tx(
@@ -836,11 +849,7 @@ async def ingest_smg_file_record(
                             max_call_time=max_call_time,
                             ensure_partitions=False,
                         )
-                await refresh_monthly_node_stats_for_slices(
-                    conn,
-                    view_key=VIEW_KEY_FILES,
-                    months=[file_month],
-                )
+                await _apply_file_marker_transition(conn, primary_source.marker)
 
         logger.info(
             "Ingested SMG CDR file #%d (%s, node=%r, marker=%r): rows=%d/%d, columns=%d, encoding=%s, delim=%r",
@@ -892,11 +901,6 @@ async def ingest_smg_file_record(
                     """,
                     file_id,
                     str(exc)[:1000],
-                )
-                await refresh_monthly_node_stats_for_slices(
-                    conn,
-                    view_key=VIEW_KEY_FILES,
-                    months=[file_month],
                 )
         return {
             "status": "error",
@@ -1076,6 +1080,7 @@ async def collect_pending_smg_cdr_files(
             or 0
         )
 
+    ctx.data_changed = inserted_any
     if inserted_any:
         await notify_smg_cdr_details_updated(ctx.pool)
 

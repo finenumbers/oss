@@ -21,9 +21,29 @@ import type {
 const FALLBACK_POLL_MS = 30_000;
 const SSE_COALESCE_MS = 350;
 const ACTION_HOLD_MS = 4_000;
-const MAX_SILENT_REFRESH_ROWS = 1000;
+export const MAX_SILENT_REFRESH_ROWS = 1000;
 const EMPTY_FILTERS: FilterMap = {};
 const EMPTY_CUSTOM_FILTERS: CustomFilterMap = {};
+
+export function shouldDeferAutoRefresh(params: {
+  autoUpdateEnabled: boolean;
+  interactionLocked: boolean;
+  documentHidden: boolean;
+  hasTableSelection: boolean;
+  loadedRowCount: number;
+}): boolean {
+  return (
+    !params.autoUpdateEnabled ||
+    params.interactionLocked ||
+    params.documentHidden ||
+    params.hasTableSelection ||
+    params.loadedRowCount > MAX_SILENT_REFRESH_ROWS
+  );
+}
+
+export function shouldHoldRunningAction(mode: string | undefined, actionId: string): boolean {
+  return mode === 'worker' || mode === 'async' || actionId === 'sync_now';
+}
 
 export function isFilterActive(filter: ColumnFilter | undefined): boolean {
   if (!filter) return false;
@@ -478,12 +498,16 @@ export function useBlockTable(
   executeFetchRef.current = executeFetch;
 
   const scheduleAutoRefresh = useCallback(() => {
-    if (
-      !autoUpdateRef.current ||
-      interactionLockedRef.current ||
-      document.visibilityState === 'hidden' ||
-      hasTextSelectionInsideTable()
-    ) {
+    const mustDefer = () =>
+      shouldDeferAutoRefresh({
+        autoUpdateEnabled: autoUpdateRef.current,
+        interactionLocked: interactionLockedRef.current,
+        documentHidden: document.visibilityState === 'hidden',
+        hasTableSelection: hasTextSelectionInsideTable(),
+        loadedRowCount: loadedCountRef.current,
+      });
+
+    if (mustDefer()) {
       pendingUpdateRef.current = true;
       setPendingUpdate(true);
       return;
@@ -493,12 +517,7 @@ export function useBlockTable(
     }
     coalesceTimerRef.current = window.setTimeout(() => {
       coalesceTimerRef.current = null;
-      if (
-        !autoUpdateRef.current ||
-        interactionLockedRef.current ||
-        document.visibilityState === 'hidden' ||
-        hasTextSelectionInsideTable()
-      ) {
+      if (mustDefer()) {
         pendingUpdateRef.current = true;
         setPendingUpdate(true);
         return;
@@ -598,6 +617,11 @@ export function useBlockTable(
     if (!blockId || isSseLive) return;
 
     const fallbackTimer = window.setInterval(() => {
+      if (loadedCountRef.current > MAX_SILENT_REFRESH_ROWS) {
+        pendingUpdateRef.current = true;
+        setPendingUpdate(true);
+        return;
+      }
       if (
         autoUpdateRef.current &&
         !interactionLockedRef.current &&
@@ -768,7 +792,11 @@ export function useBlockTable(
       }
       return;
     }
-    if (pendingUpdateRef.current && !interactionLockedRef.current) {
+    if (
+      pendingUpdateRef.current &&
+      !interactionLockedRef.current &&
+      loadedCountRef.current <= MAX_SILENT_REFRESH_ROWS
+    ) {
       void executeFetchRef.current('silent_refresh');
     }
   }, []);
@@ -784,7 +812,7 @@ export function useBlockTable(
       setRunningActionId(actionId);
       try {
         const res = await executeBlockAction(blockId, actionId, payload);
-        if (res.mode === 'async' || actionId === 'sync_now') {
+        if (shouldHoldRunningAction(res.mode, actionId)) {
           actionHoldTimerRef.current = window.setTimeout(() => {
             actionHoldTimerRef.current = null;
             setRunningActionId((curr) => (curr === actionId ? null : curr));
