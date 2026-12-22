@@ -109,6 +109,7 @@ ITOOLABS_DOMAINS_COLUMNS: tuple[ColumnSpec, ...] = (
         width=145,
         min_width=130,
         format="mono",
+        tz_aware=True,
     ),
 )
 

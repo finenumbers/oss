@@ -42,37 +42,37 @@ async def sync_marking_from_rtu(
     - Deletes rows whose `phone_number` no longer exists in RTU terminal equipment.
     """
     async with pool.acquire() as conn:
-        has_rtu_eq = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
-        if not has_rtu_eq:
-            current_total = int(await conn.fetchval("SELECT COUNT(*) FROM block_variables.marking") or 0)
-            return {"total": current_total, "upserted": 0, "deleted": 0}
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _MARKING_LOCK_KEY)
 
-        rtu_rows = await conn.fetch(
-            """
-            SELECT DISTINCT ON (BTRIM(endpoint_number))
-                BTRIM(endpoint_number) AS phone_number,
-                id AS equipment_id,
-                enabled,
-                NULLIF(BTRIM(description), '') AS client
-            FROM block_rtu.equipment
-            WHERE equipment_type_code = 6
-              AND endpoint_number IS NOT NULL
-              AND BTRIM(endpoint_number) <> ''
-            ORDER BY BTRIM(endpoint_number) ASC, enabled DESC, id ASC
-            """
-        )
-
-        # Avoid wiping marking on startup before RTU equipment has ever been synced
-        if not rtu_rows and not force_prune_on_empty:
-            rtu_synced = await conn.fetchval(
-                "SELECT last_synced_at IS NOT NULL FROM core.block_state WHERE block_id = 'rtu_equipment'"
-            )
-            if not rtu_synced:
+            has_rtu_eq = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
+            if not has_rtu_eq:
                 current_total = int(await conn.fetchval("SELECT COUNT(*) FROM block_variables.marking") or 0)
                 return {"total": current_total, "upserted": 0, "deleted": 0}
 
-        async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _MARKING_LOCK_KEY)
+            rtu_rows = await conn.fetch(
+                """
+                SELECT DISTINCT ON (BTRIM(endpoint_number))
+                    BTRIM(endpoint_number) AS phone_number,
+                    id AS equipment_id,
+                    enabled,
+                    NULLIF(BTRIM(description), '') AS client
+                FROM block_rtu.equipment
+                WHERE equipment_type_code = 6
+                  AND endpoint_number IS NOT NULL
+                  AND BTRIM(endpoint_number) <> ''
+                ORDER BY BTRIM(endpoint_number) ASC, enabled DESC, id ASC
+                """
+            )
+
+            # Avoid wiping marking on startup before RTU equipment has ever been synced
+            if not rtu_rows and not force_prune_on_empty:
+                rtu_synced = await conn.fetchval(
+                    "SELECT last_synced_at IS NOT NULL FROM core.block_state WHERE block_id = 'rtu_equipment'"
+                )
+                if not rtu_synced:
+                    current_total = int(await conn.fetchval("SELECT COUNT(*) FROM block_variables.marking") or 0)
+                    return {"total": current_total, "upserted": 0, "deleted": 0}
 
             if not rtu_rows:
                 del_tag = await conn.execute("DELETE FROM block_variables.marking")
@@ -135,34 +135,35 @@ async def sync_marking_and_notify(pool: asyncpg.Pool) -> dict[str, int] | None:
     stats = await sync_marking_from_rtu(pool, force_prune_on_empty=True)
     now = datetime.now(timezone.utc)
     async with pool.acquire() as conn:
-        version: int = await conn.fetchval(
-            """
-            INSERT INTO core.block_state (
-                block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+        async with conn.transaction():
+            version: int = await conn.fetchval(
+                """
+                INSERT INTO core.block_state (
+                    block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+                )
+                VALUES ('variables_marking', 1, 'ok', $1, NULL, $2, $1)
+                ON CONFLICT (block_id) DO UPDATE SET
+                    data_version = core.block_state.data_version + 1,
+                    sync_status = 'ok',
+                    last_synced_at = $1,
+                    last_error = NULL,
+                    row_count_estimate = $2,
+                    updated_at = $1
+                RETURNING data_version
+                """,
+                now,
+                stats["total"],
             )
-            VALUES ('variables_marking', 1, 'ok', $1, NULL, $2, $1)
-            ON CONFLICT (block_id) DO UPDATE SET
-                data_version = core.block_state.data_version + 1,
-                sync_status = 'ok',
-                last_synced_at = $1,
-                last_error = NULL,
-                row_count_estimate = $2,
-                updated_at = $1
-            RETURNING data_version
-            """,
-            now,
-            stats["total"],
-        )
-        payload = json.dumps(
-            {
-                "block_id": "variables_marking",
-                "version": version,
-                "sync_status": "ok",
-                "last_error": None,
-                "ts": now.isoformat(),
-            }
-        )
-        await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+            payload = json.dumps(
+                {
+                    "block_id": "variables_marking",
+                    "version": version,
+                    "sync_status": "ok",
+                    "last_error": None,
+                    "ts": now.isoformat(),
+                }
+            )
+            await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
     return stats
 
 

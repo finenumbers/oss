@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import logging
@@ -14,6 +15,8 @@ from app.core.block_contract import CollectorContext
 
 logger = logging.getLogger("oss.directories.numbering")
 NUMBERING_BULK_TIMEOUT_SECONDS = 300.0
+_NUMBERING_LOCK_KEY = "block_directories.numbering_resource"
+_MAX_INN_LENGTH = 20
 
 NUMBERING_CSV_URLS: tuple[tuple[str, str], ...] = (
     ("ABC-3xx.csv", "https://opendata.digital.gov.ru/downloads/ABC-3xx.csv"),
@@ -133,38 +136,50 @@ def parse_numbering_csv(raw_bytes: bytes, source_file: str) -> list[NumberingRec
         if len(raw_row) < 6:
             return
 
-        code_raw = _clean_cell(raw_row[col_idx["code"] or 0])
-        from_raw = _clean_cell(raw_row[col_idx["range_from"] or 1])
-        to_raw = _clean_cell(raw_row[col_idx["range_to"] or 2])
-        cap_raw = _clean_cell(raw_row[col_idx["capacity"] or 3])
+        code_idx = col_idx["code"] if col_idx["code"] is not None else 0
+        from_idx = col_idx["range_from"] if col_idx["range_from"] is not None else 1
+        to_idx = col_idx["range_to"] if col_idx["range_to"] is not None else 2
+        cap_idx = col_idx["capacity"] if col_idx["capacity"] is not None else 3
+        op_idx = col_idx["operator"] if col_idx["operator"] is not None else 4
+
+        code_raw = _clean_cell(raw_row[code_idx]) if code_idx < len(raw_row) else ""
+        from_raw = _clean_cell(raw_row[from_idx]) if from_idx < len(raw_row) else ""
+        to_raw = _clean_cell(raw_row[to_idx]) if to_idx < len(raw_row) else ""
+        cap_raw = _clean_cell(raw_row[cap_idx]) if cap_idx < len(raw_row) else ""
 
         if not (code_raw.isdigit() and from_raw.isdigit() and to_raw.isdigit()):
             return
+        if len(code_raw) > 3 or len(from_raw) > 7 or len(to_raw) > 7:
+            return
 
-        code = code_raw.zfill(3)[-3:]
-        range_from = from_raw.zfill(7)[-7:]
-        range_to = to_raw.zfill(7)[-7:]
+        code = code_raw.zfill(3)
+        range_from = from_raw.zfill(7)
+        range_to = to_raw.zfill(7)
+        from_int = int(range_from)
+        to_int = int(range_to)
+        if from_int > to_int:
+            return
         try:
             capacity = int(cap_raw)
+            if capacity <= 0:
+                capacity = to_int - from_int + 1
         except ValueError:
-            capacity = int(range_to) - int(range_from) + 1
+            capacity = to_int - from_int + 1
 
         # Handle occasional rows with unescaped semicolons in territory/operator:
         # INN is always the rightmost column when present.
         row = raw_row
         if len(row) > expected_len and expected_len >= 7:
             inn_val = _clean_cell(row[-1])
-            op_idx = col_idx["operator"] or 4
-            operator = _clean_cell(row[op_idx])
+            operator = _clean_cell(row[op_idx]) if op_idx < len(row) else ""
             middle_start = op_idx + 1
             if col_idx["region"] is not None and col_idx["gar_territory"] is not None:
-                region_val = _clean_cell(row[middle_start])
+                region_val = _clean_cell(row[middle_start]) if middle_start < len(row) else ""
                 gar_val = "; ".join(c.strip() for c in row[middle_start + 1 : -1] if c.strip())
             else:
                 region_val = ""
                 gar_val = "; ".join(c.strip() for c in row[middle_start:-1] if c.strip())
         else:
-            op_idx = col_idx["operator"] or 4
             operator = _clean_cell(row[op_idx]) if op_idx < len(row) else ""
             reg_idx = col_idx["region"]
             gar_idx = col_idx["gar_territory"]
@@ -182,6 +197,8 @@ def parse_numbering_csv(raw_bytes: bytes, source_file: str) -> list[NumberingRec
 
         if inn_val == "-":
             inn_val = ""
+        elif len(inn_val) > _MAX_INN_LENGTH:
+            inn_val = inn_val[:_MAX_INN_LENGTH]
 
         full_from = int(f"{code}{range_from}")
         full_to = int(f"{code}{range_to}")
@@ -229,7 +246,8 @@ async def fetch_all_numbering_csvs() -> list[NumberingRecord]:
                 path = local_dir / filename
                 if not path.is_file():
                     raise FileNotFoundError(f"Expected local CSV file missing: {path}")
-                parsed = parse_numbering_csv(path.read_bytes(), filename)
+                raw_local = await asyncio.to_thread(path.read_bytes)
+                parsed = await asyncio.to_thread(parse_numbering_csv, raw_local, filename)
                 if not parsed:
                     raise RuntimeError(f"Local CSV {path} parsed 0 valid rows")
                 logger.info("Parsed local %s: %d rows", filename, len(parsed))
@@ -257,9 +275,34 @@ async def fetch_all_numbering_csvs() -> list[NumberingRecord]:
     ) as client:
         for filename, url in NUMBERING_CSV_URLS:
             logger.info("Downloading %s from %s", filename, url)
-            resp = await client.get(url)
-            resp.raise_for_status()
-            parsed = parse_numbering_csv(resp.content, filename)
+            resp: httpx.Response | None = None
+            for attempt in range(3):
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code >= 500 and attempt < 2:
+                        logger.warning(
+                            "Transient HTTP %d downloading %s (attempt %d/3); retrying...",
+                            resp.status_code,
+                            filename,
+                            attempt + 1,
+                        )
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    resp.raise_for_status()
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    if attempt < 2:
+                        logger.warning(
+                            "Transient network error downloading %s (attempt %d/3): %s; retrying...",
+                            filename,
+                            attempt + 1,
+                            exc,
+                        )
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    raise
+            assert resp is not None
+            parsed = await asyncio.to_thread(parse_numbering_csv, resp.content, filename)
             if not parsed:
                 raise RuntimeError(f"Downloaded {filename} from {url}, but parsed 0 valid rows")
             logger.info("Parsed %s: %d rows", filename, len(parsed))
@@ -272,14 +315,24 @@ async def replace_numbering_table(
     pool: asyncpg.Pool,
     records: Sequence[NumberingRecord],
 ) -> int:
-    """Atomically replace block_directories.numbering_resource via TRUNCATE + COPY."""
+    """Atomically replace block_directories.numbering_resource via advisory-locked DELETE + COPY (MVCC-safe)."""
     if not records:
         raise ValueError(
-            "Список записей реестра нумерации пуст (0 строк) — TRUNCATE рабочей таблицы отменён."
+            "Список записей реестра нумерации пуст (0 строк) — замена рабочей таблицы отменена."
         )
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("TRUNCATE TABLE block_directories.numbering_resource RESTART IDENTITY")
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                _NUMBERING_LOCK_KEY,
+            )
+            await conn.execute(
+                "DELETE FROM block_directories.numbering_resource",
+                timeout=NUMBERING_BULK_TIMEOUT_SECONDS,
+            )
+            await conn.execute(
+                "SELECT setval(pg_get_serial_sequence('block_directories.numbering_resource', 'id'), 1, false)"
+            )
             batch_size = 50_000
             for start in range(0, len(records), batch_size):
                 batch = records[start : start + batch_size]

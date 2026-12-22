@@ -243,161 +243,163 @@ def lookup_mask_pricing(
 async def rebuild_rtu_numbers(pool: asyncpg.Pool) -> dict[str, int]:
     """Rebuild `block_management.rtu_numbers` from RTU equipment, Tariffs, Masks, and Numbering."""
     async with pool.acquire() as conn:
-        has_mgmt = await conn.fetchval("SELECT to_regclass('block_management.rtu_numbers') IS NOT NULL")
-        if not has_mgmt:
-            return {"total": 0}
-
-        has_rtu = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
-        if not has_rtu:
-            return {"total": 0}
-
-        eq_rows = await conn.fetch(
-            """
-            SELECT
-                id,
-                enabled,
-                name,
-                NULLIF(BTRIM(description), '') AS description,
-                BTRIM(endpoint_number) AS endpoint_number,
-                dst_capacity
-            FROM block_rtu.equipment
-            WHERE equipment_type_code = 6
-              AND endpoint_number IS NOT NULL
-              AND BTRIM(endpoint_number) <> ''
-            ORDER BY BTRIM(endpoint_number) ASC, id ASC
-            """
-        )
-
-        has_tariffs = await conn.fetchval("SELECT to_regclass('block_variables.tariffs') IS NOT NULL")
-        tariff_rows = (
-            await conn.fetch(
-                """
-                SELECT id, direction, region, abc, numbering, tariff_type
-                FROM block_variables.tariffs
-                ORDER BY id ASC
-                """
-            )
-            if has_tariffs
-            else []
-        )
-
-        has_masks = await conn.fetchval("SELECT to_regclass('block_variables.masks') IS NOT NULL")
-        mask_rows = (
-            await conn.fetch(
-                """
-                SELECT digits, category, abc, mask, mask_type, purchase_price, premium_price
-                FROM block_variables.masks
-                """
-            )
-            if has_masks
-            else []
-        )
-
-        # Single indexed batched lookup against block_directories.numbering_resource
-        nr_by_n10: dict[str, tuple[str | None, str | None]] = {}
-        has_nr = await conn.fetchval(
-            "SELECT to_regclass('block_directories.numbering_resource') IS NOT NULL"
-        )
-        if has_nr and eq_rows:
-            unique_n10 = sorted(
-                {
-                    str(r["endpoint_number"])[1:]
-                    for r in eq_rows
-                    if _RU_11_RE.match(str(r["endpoint_number"]))
-                }
-            )
-            if unique_n10:
-                nr_rows = await conn.fetch(
-                    """
-                    SELECT u.n10, nr.operator, nr.gar_territory
-                    FROM unnest($1::text[]) AS u(n10)
-                    LEFT JOIN LATERAL (
-                        SELECT operator, gar_territory
-                        FROM block_directories.numbering_resource
-                        WHERE code = left(u.n10, 3)
-                          AND full_from <= u.n10::bigint
-                          AND full_to >= u.n10::bigint
-                        ORDER BY (full_to - full_from) ASC, id ASC
-                        LIMIT 1
-                    ) AS nr ON TRUE
-                    """,
-                    unique_n10,
-                )
-                for nr in nr_rows:
-                    op = (nr["operator"] or "").strip() or None
-                    geo = (nr["gar_territory"] or "").strip() or None
-                    nr_by_n10[str(nr["n10"])] = (op, geo)
-
-        tariffs_index = build_tariff_prefix_index(tariff_rows)
-        masks_index = build_masks_index(mask_rows)
-
-        records: list[tuple[Any, ...]] = []
-        for eq in eq_rows:
-            eq_id = int(eq["id"])
-            full_number = str(eq["endpoint_number"])
-            tariff = match_tariff_prefix(full_number, tariffs_index)
-
-            if tariff is not None:
-                city, region = resolve_tariff_city_region(tariff["direction"], tariff["region"])
-                tariff_numbering = int(tariff["numbering"]) if tariff["numbering"] is not None else None
-                tariff_type = str(tariff["tariff_type"]) if tariff["tariff_type"] is not None else None
-                tariff_abc = str(tariff["abc"]).strip() if tariff["abc"] is not None else None
-            else:
-                city, region = None, None
-                tariff_numbering = None
-                tariff_type = None
-                tariff_abc = None
-
-            abc_formatted, local_digits, local_formatted, bare_code = format_abc_and_local(
-                full_number,
-                tariff_numbering,
-                tariff_type,
-            )
-
-            mask = compute_canonical_mask(local_digits)
-            mask_category = map_tariff_type_to_mask_category(tariff_type)
-            mask_type, sale_price, premium_price = lookup_mask_pricing(
-                masks_index,
-                digits=len(local_digits) if local_digits else None,
-                category=mask_category,
-                mask=mask,
-                tariff_abc=tariff_abc,
-                abc_formatted=abc_formatted,
-                bare_code=bare_code,
-            )
-
-            operator: str | None = None
-            geography: str | None = None
-            if _RU_11_RE.match(full_number):
-                operator, geography = nr_by_n10.get(full_number[1:], (None, None))
-
-            status = "Активно" if bool(eq["enabled"]) else "Неактивно"
-            sort_key = f"{abc_formatted or ''}|{local_digits or full_number}|{eq_id:010d}"
-
-            records.append(
-                (
-                    sort_key,
-                    eq_id,
-                    full_number,
-                    city,
-                    region,
-                    abc_formatted,
-                    local_formatted,
-                    eq["description"],
-                    int(eq["dst_capacity"]) if eq["dst_capacity"] is not None else None,
-                    mask,
-                    mask_type,
-                    sale_price,
-                    premium_price,
-                    operator,
-                    geography,
-                    str(eq["name"]),
-                    status,
-                )
-            )
-
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _RTU_NUMBERS_LOCK_KEY)
+
+            has_mgmt = await conn.fetchval("SELECT to_regclass('block_management.rtu_numbers') IS NOT NULL")
+            if not has_mgmt:
+                return {"total": 0}
+
+            has_rtu = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
+            if not has_rtu:
+                return {"total": 0}
+
+            eq_rows = await conn.fetch(
+                """
+                SELECT
+                    id,
+                    enabled,
+                    name,
+                    NULLIF(BTRIM(description), '') AS description,
+                    BTRIM(endpoint_number) AS endpoint_number,
+                    dst_capacity
+                FROM block_rtu.equipment
+                WHERE equipment_type_code = 6
+                  AND endpoint_number IS NOT NULL
+                  AND BTRIM(endpoint_number) <> ''
+                ORDER BY BTRIM(endpoint_number) ASC, id ASC
+                """
+            )
+
+            has_tariffs = await conn.fetchval("SELECT to_regclass('block_variables.tariffs') IS NOT NULL")
+            tariff_rows = (
+                await conn.fetch(
+                    """
+                    SELECT id, direction, region, abc, numbering, tariff_type
+                    FROM block_variables.tariffs
+                    ORDER BY id ASC
+                    """
+                )
+                if has_tariffs
+                else []
+            )
+
+            has_masks = await conn.fetchval("SELECT to_regclass('block_variables.masks') IS NOT NULL")
+            mask_rows = (
+                await conn.fetch(
+                    """
+                    SELECT digits, category, abc, mask, mask_type, purchase_price, premium_price
+                    FROM block_variables.masks
+                    ORDER BY id ASC
+                    """
+                )
+                if has_masks
+                else []
+            )
+
+            # Single indexed batched lookup against block_directories.numbering_resource
+            nr_by_n10: dict[str, tuple[str | None, str | None]] = {}
+            has_nr = await conn.fetchval(
+                "SELECT to_regclass('block_directories.numbering_resource') IS NOT NULL"
+            )
+            if has_nr and eq_rows:
+                unique_n10 = sorted(
+                    {
+                        str(r["endpoint_number"])[1:]
+                        for r in eq_rows
+                        if _RU_11_RE.match(str(r["endpoint_number"]))
+                    }
+                )
+                if unique_n10:
+                    nr_rows = await conn.fetch(
+                        """
+                        SELECT u.n10, nr.operator, nr.gar_territory
+                        FROM unnest($1::text[]) AS u(n10)
+                        LEFT JOIN LATERAL (
+                            SELECT operator, gar_territory
+                            FROM block_directories.numbering_resource
+                            WHERE code = left(u.n10, 3)
+                              AND full_from <= u.n10::bigint
+                              AND full_to >= u.n10::bigint
+                            ORDER BY (full_to - full_from) ASC, id ASC
+                            LIMIT 1
+                        ) AS nr ON TRUE
+                        """,
+                        unique_n10,
+                    )
+                    for nr in nr_rows:
+                        op = (nr["operator"] or "").strip() or None
+                        geo = (nr["gar_territory"] or "").strip() or None
+                        nr_by_n10[str(nr["n10"])] = (op, geo)
+
+            tariffs_index = build_tariff_prefix_index(tariff_rows)
+            masks_index = build_masks_index(mask_rows)
+
+            records: list[tuple[Any, ...]] = []
+            for eq in eq_rows:
+                eq_id = int(eq["id"])
+                full_number = str(eq["endpoint_number"])
+                tariff = match_tariff_prefix(full_number, tariffs_index)
+
+                if tariff is not None:
+                    city, region = resolve_tariff_city_region(tariff["direction"], tariff["region"])
+                    tariff_numbering = int(tariff["numbering"]) if tariff["numbering"] is not None else None
+                    tariff_type = str(tariff["tariff_type"]) if tariff["tariff_type"] is not None else None
+                    tariff_abc = str(tariff["abc"]).strip() if tariff["abc"] is not None else None
+                else:
+                    city, region = None, None
+                    tariff_numbering = None
+                    tariff_type = None
+                    tariff_abc = None
+
+                abc_formatted, local_digits, local_formatted, bare_code = format_abc_and_local(
+                    full_number,
+                    tariff_numbering,
+                    tariff_type,
+                )
+
+                mask = compute_canonical_mask(local_digits)
+                mask_category = map_tariff_type_to_mask_category(tariff_type)
+                mask_type, sale_price, premium_price = lookup_mask_pricing(
+                    masks_index,
+                    digits=len(local_digits) if local_digits else None,
+                    category=mask_category,
+                    mask=mask,
+                    tariff_abc=tariff_abc,
+                    abc_formatted=abc_formatted,
+                    bare_code=bare_code,
+                )
+
+                operator: str | None = None
+                geography: str | None = None
+                if _RU_11_RE.match(full_number):
+                    operator, geography = nr_by_n10.get(full_number[1:], (None, None))
+
+                status = "Активно" if bool(eq["enabled"]) else "Неактивно"
+                sort_key = f"{abc_formatted or ''}|{local_digits or full_number}|{eq_id:010d}"
+
+                records.append(
+                    (
+                        sort_key,
+                        eq_id,
+                        full_number,
+                        city,
+                        region,
+                        abc_formatted,
+                        local_formatted,
+                        eq["description"],
+                        int(eq["dst_capacity"]) if eq["dst_capacity"] is not None else None,
+                        mask,
+                        mask_type,
+                        sale_price,
+                        premium_price,
+                        operator,
+                        geography,
+                        str(eq["name"]),
+                        status,
+                    )
+                )
+
             await conn.execute("DELETE FROM block_management.rtu_numbers")
             if records:
                 await conn.copy_records_to_table(
@@ -429,34 +431,35 @@ async def rebuild_rtu_numbers_and_notify(pool: asyncpg.Pool) -> dict[str, int] |
     stats = await rebuild_rtu_numbers(pool)
     now = datetime.now(timezone.utc)
     async with pool.acquire() as conn:
-        version: int = await conn.fetchval(
-            """
-            INSERT INTO core.block_state (
-                block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+        async with conn.transaction():
+            version: int = await conn.fetchval(
+                """
+                INSERT INTO core.block_state (
+                    block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+                )
+                VALUES ('management_rtu_numbers', 1, 'ok', $1, NULL, $2, $1)
+                ON CONFLICT (block_id) DO UPDATE SET
+                    data_version = core.block_state.data_version + 1,
+                    sync_status = 'ok',
+                    last_synced_at = $1,
+                    last_error = NULL,
+                    row_count_estimate = $2,
+                    updated_at = $1
+                RETURNING data_version
+                """,
+                now,
+                stats["total"],
             )
-            VALUES ('management_rtu_numbers', 1, 'ok', $1, NULL, $2, $1)
-            ON CONFLICT (block_id) DO UPDATE SET
-                data_version = core.block_state.data_version + 1,
-                sync_status = 'ok',
-                last_synced_at = $1,
-                last_error = NULL,
-                row_count_estimate = $2,
-                updated_at = $1
-            RETURNING data_version
-            """,
-            now,
-            stats["total"],
-        )
-        payload = json.dumps(
-            {
-                "block_id": "management_rtu_numbers",
-                "version": version,
-                "sync_status": "ok",
-                "last_error": None,
-                "ts": now.isoformat(),
-            }
-        )
-        await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+            payload = json.dumps(
+                {
+                    "block_id": "management_rtu_numbers",
+                    "version": version,
+                    "sync_status": "ok",
+                    "last_error": None,
+                    "ts": now.isoformat(),
+                }
+            )
+            await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
     return stats
 
 

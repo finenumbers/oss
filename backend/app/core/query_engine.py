@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -139,28 +139,38 @@ def _parse_bound(col: ColumnSpec, raw: str | int | float) -> Any:
         text = str(raw).strip()
         for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
             try:
-                return datetime.strptime(text[:10], fmt).date()
+                return datetime.strptime(text, fmt).date()
             except ValueError:
                 continue
+        iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
         try:
-            return date.fromisoformat(text[:10])
+            return datetime.fromisoformat(iso_candidate).date()
         except ValueError as exc:
             raise QueryValidationError(
                 f"Column '{col.key}' expects date DD.MM.YYYY or YYYY-MM-DD, got {raw!r}"
             ) from exc
     if col.type == "datetime":
         text = str(raw).strip()
+        parsed_dt: datetime | None = None
         for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y"):
             try:
-                return datetime.strptime(text, fmt)
+                parsed_dt = datetime.strptime(text, fmt)
+                break
             except ValueError:
                 continue
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        try:
-            return datetime.fromisoformat(text)
-        except ValueError as exc:
-            raise QueryValidationError(f"Column '{col.key}' expects ISO or DD.MM.YYYY datetime, got {raw!r}") from exc
+        if parsed_dt is None:
+            iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+            try:
+                parsed_dt = datetime.fromisoformat(iso_text)
+            except ValueError as exc:
+                raise QueryValidationError(f"Column '{col.key}' expects ISO or DD.MM.YYYY datetime, got {raw!r}") from exc
+        if col.tz_aware:
+            if parsed_dt.tzinfo is None:
+                return parsed_dt.replace(tzinfo=timezone.utc)
+            return parsed_dt.astimezone(timezone.utc)
+        if parsed_dt.tzinfo is not None:
+            return parsed_dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed_dt
     return str(raw)
 
 
@@ -316,6 +326,12 @@ class QueryEngine:
             flt.max_value is not None and str(flt.max_value).strip() != ""
         ):
             return None
+        if (
+            flt.contains is not None
+            and flt.contains.strip() != ""
+            and col.type in ("boolean", "date", "datetime")
+        ):
+            return None
 
         cache_has_col = await conn.fetchval(
             f"SELECT EXISTS(SELECT 1 FROM {facets_cache_tbl} WHERE col_key = $1)",
@@ -337,6 +353,11 @@ class QueryEngine:
             if has_values:
                 if col.type == "integer":
                     str_vals = [str(_parse_bound(col, v)) for v in (flt.values or [])]
+                elif col.type == "boolean":
+                    str_vals = [
+                        "true" if _parse_bool_value(col, v) else "false"
+                        for v in (flt.values or [])
+                    ]
                 else:
                     str_vals = [str(v) for v in (flt.values or [])]
                 c_params.append(str_vals)
@@ -411,57 +432,58 @@ class QueryEngine:
         total_count_sql = f"SELECT COUNT(*) FROM {block.qualified_table} {scope_where_sql}"
 
         async with pool.acquire() as conn:
-            records = await conn.fetch(rows_sql, *params, limit + 1, req.offset)
-            state_row = await conn.fetchrow(
-                """
-                SELECT data_version, sync_status, last_synced_at, last_error, row_count_estimate
-                FROM core.block_state
-                WHERE block_id = $1
-                """,
-                block.id,
-            )
-            filtered_total: int | None
-            table_total: int | None
-            if req.include_totals:
-                cached_total = (
-                    int(state_row["row_count_estimate"])
-                    if state_row and state_row["row_count_estimate"]
-                    else 0
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                records = await conn.fetch(rows_sql, *params, limit + 1, req.offset)
+                state_row = await conn.fetchrow(
+                    """
+                    SELECT data_version, sync_status, last_synced_at, last_error, row_count_estimate
+                    FROM core.block_state
+                    WHERE block_id = $1
+                    """,
+                    block.id,
                 )
-                use_cached = (
-                    block.use_cached_total_count
-                    and cached_total > 0
-                    and block.scope_where_builder is None
-                )
+                filtered_total: int | None
+                table_total: int | None
+                if req.include_totals:
+                    cached_total = (
+                        int(state_row["row_count_estimate"])
+                        if state_row and state_row["row_count_estimate"]
+                        else 0
+                    )
+                    use_cached = (
+                        block.use_cached_total_count
+                        and cached_total > 0
+                        and block.scope_where_builder is None
+                    )
 
-                if where_sql == scope_where_sql and params == scope_params:
-                    if use_cached:
+                    if where_sql == scope_where_sql and params == scope_params:
+                        if use_cached:
+                            filtered_total = cached_total
+                            table_total = cached_total
+                        else:
+                            filtered_total = await conn.fetchval(filtered_count_sql, *params)
+                            table_total = filtered_total
+                    elif where_sql:
+                        cached_filtered = await self._try_cached_single_column_count(conn, block, req)
+                        filtered_total = (
+                            cached_filtered
+                            if cached_filtered is not None
+                            else await conn.fetchval(filtered_count_sql, *params)
+                        )
+                        table_total = (
+                            cached_total
+                            if use_cached
+                            else await conn.fetchval(total_count_sql, *scope_params)
+                        )
+                    elif use_cached:
                         filtered_total = cached_total
                         table_total = cached_total
                     else:
                         filtered_total = await conn.fetchval(filtered_count_sql, *params)
                         table_total = filtered_total
-                elif where_sql:
-                    cached_filtered = await self._try_cached_single_column_count(conn, block, req)
-                    filtered_total = (
-                        cached_filtered
-                        if cached_filtered is not None
-                        else await conn.fetchval(filtered_count_sql, *params)
-                    )
-                    table_total = (
-                        cached_total
-                        if use_cached
-                        else await conn.fetchval(total_count_sql, *scope_params)
-                    )
-                elif use_cached:
-                    filtered_total = cached_total
-                    table_total = cached_total
                 else:
-                    filtered_total = await conn.fetchval(filtered_count_sql, *params)
-                    table_total = filtered_total
-            else:
-                filtered_total = None
-                table_total = None
+                    filtered_total = None
+                    table_total = None
 
         has_more = len(records) > limit
         page_records = records[:limit]
@@ -547,7 +569,17 @@ class QueryEngine:
         async with pool.acquire() as conn:
             facets_cache_tbl = block.qualified_unfiltered_facets_table
             used_cache = False
-            if col.facetable and not base_where and facets_cache_tbl is not None:
+            can_use_facet_cache = (
+                col.facetable
+                and not base_where
+                and facets_cache_tbl is not None
+                and not (
+                    req.facet_search
+                    and req.facet_search.strip()
+                    and col.type in ("boolean", "date", "datetime")
+                )
+            )
+            if can_use_facet_cache:
                 cache_has_col = await conn.fetchval(
                     f"SELECT EXISTS(SELECT 1 FROM {facets_cache_tbl} WHERE col_key = $1)",
                     col.key,

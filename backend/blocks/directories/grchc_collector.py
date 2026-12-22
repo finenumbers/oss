@@ -13,7 +13,7 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 from urllib.parse import quote
 
 import asyncpg
@@ -31,6 +31,15 @@ GEOIP_USER_AGENT = (
 )
 GEOIP_ARCHIVE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.zip$")
 GRCHC_BULK_TIMEOUT_SECONDS = 1800.0
+MAX_GEOIP_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB hard safety cap per archive
+_GRCHC_LOAD_LOCK_KEY = "block_directories.grchc_ip"
+_DROP_STAGING_SQL = """
+DROP TABLE IF EXISTS
+    block_directories.grchc_ip_blocks_staging,
+    block_directories.grchc_locations_staging,
+    block_directories.grchc_asns_staging,
+    block_directories.grchc_unfiltered_facets_staging
+"""
 
 
 def validate_geoip_archive_filename(raw_name: object) -> str:
@@ -61,6 +70,11 @@ def safe_geoip_archive_dest(tmp_path: Path, raw_name: object) -> tuple[str, Path
 LocationRecord = tuple[int, str | None, str | None, str | None, str | None]
 
 
+def _conn_is_open(conn: Any) -> bool:
+    is_closed = getattr(conn, "is_closed", None)
+    return not (callable(is_closed) and is_closed())
+
+
 def _clean_opt(val: str | None) -> str | None:
     if val is None:
         return None
@@ -86,6 +100,8 @@ def _cidr_to_range(cidr_str: str, af: int, bits: int) -> tuple[int, int]:
         return ip_int, ip_int
     ip_part = cidr_str[:slash]
     prefix_len = int(cidr_str[slash + 1 :])
+    if prefix_len < 0 or prefix_len > bits:
+        raise ValueError(f"Invalid CIDR prefix length {prefix_len} for {bits}-bit address: {cidr_str!r}")
     raw_int = int.from_bytes(socket.inet_pton(af, ip_part), "big")
     host_bits = bits - prefix_len
     if host_bits <= 0:
@@ -248,7 +264,7 @@ def parse_asn_from_zip(
                         asn_orgs[asn_num] = org
                     try:
                         s, e = _cidr_to_range(cidr_str, af, bits)
-                    except OSError:
+                    except (OSError, ValueError):
                         continue
                     target.append((s, e, asn_num))
 
@@ -405,243 +421,251 @@ async def load_grchc_zips_into_db(
         total_rows = row_id
 
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            DROP TABLE IF EXISTS
-                block_directories.grchc_ip_blocks_staging,
-                block_directories.grchc_locations_staging,
-                block_directories.grchc_asns_staging,
-                block_directories.grchc_unfiltered_facets_staging
-            """
-        )
+        await conn.execute("SELECT pg_advisory_lock(hashtext($1))", _GRCHC_LOAD_LOCK_KEY)
+        try:
+            try:
+                await conn.execute(_DROP_STAGING_SQL)
 
-        await conn.execute(
-            """
-            CREATE TABLE block_directories.grchc_locations_staging (
-                geoname_id INTEGER PRIMARY KEY,
-                country_iso_code VARCHAR(8),
-                country_name TEXT,
-                region_name TEXT,
-                city_name TEXT
-            );
-            CREATE TABLE block_directories.grchc_asns_staging (
-                asn INTEGER PRIMARY KEY,
-                as_org TEXT
-            );
-            CREATE TABLE block_directories.grchc_ip_blocks_staging (
-                id BIGINT NOT NULL,
-                ip_version VARCHAR(4) NOT NULL,
-                network CIDR NOT NULL,
-                geoname_id INTEGER,
-                asn INTEGER
-            );
-            CREATE TABLE block_directories.grchc_unfiltered_facets_staging (
-                col_key VARCHAR(32) NOT NULL,
-                val TEXT,
-                cnt BIGINT NOT NULL
-            );
-            """
-        )
+                await conn.execute(
+                    """
+                    CREATE TABLE block_directories.grchc_locations_staging (
+                        geoname_id INTEGER PRIMARY KEY,
+                        country_iso_code VARCHAR(8),
+                        country_name TEXT,
+                        region_name TEXT,
+                        city_name TEXT
+                    );
+                    CREATE TABLE block_directories.grchc_asns_staging (
+                        asn INTEGER PRIMARY KEY,
+                        as_org TEXT
+                    );
+                    CREATE TABLE block_directories.grchc_ip_blocks_staging (
+                        id BIGINT NOT NULL,
+                        ip_version VARCHAR(4) NOT NULL,
+                        network CIDR NOT NULL,
+                        geoname_id INTEGER,
+                        asn INTEGER
+                    );
+                    CREATE TABLE block_directories.grchc_unfiltered_facets_staging (
+                        col_key VARCHAR(32) NOT NULL,
+                        val TEXT,
+                        cnt BIGINT NOT NULL
+                    );
+                    """
+                )
 
-        # 1. Load dictionary tables
-        await conn.copy_records_to_table(
-            "grchc_locations_staging",
-            schema_name="block_directories",
-            records=list(locations.values()),
-            columns=("geoname_id", "country_iso_code", "country_name", "region_name", "city_name"),
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        await conn.copy_records_to_table(
-            "grchc_asns_staging",
-            schema_name="block_directories",
-            records=list(asn_orgs.items()),
-            columns=("asn", "as_org"),
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
+                # 1. Load dictionary tables
+                await conn.copy_records_to_table(
+                    "grchc_locations_staging",
+                    schema_name="block_directories",
+                    records=list(locations.values()),
+                    columns=("geoname_id", "country_iso_code", "country_name", "region_name", "city_name"),
+                    timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                )
+                await conn.copy_records_to_table(
+                    "grchc_asns_staging",
+                    schema_name="block_directories",
+                    records=list(asn_orgs.items()),
+                    columns=("asn", "as_org"),
+                    timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                )
 
-        # 2. Stream-COPY all IPv4 + IPv6 blocks
-        await conn.copy_to_table(
-            "grchc_ip_blocks_staging",
-            schema_name="block_directories",
-            source=ip_blocks_copy_stream(),
-            columns=("id", "ip_version", "network", "geoname_id", "asn"),
-            format="text",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        if total_rows == 0:
+                # 2. Stream-COPY all IPv4 + IPv6 blocks
+                await conn.copy_to_table(
+                    "grchc_ip_blocks_staging",
+                    schema_name="block_directories",
+                    source=ip_blocks_copy_stream(),
+                    columns=("id", "ip_version", "network", "geoname_id", "asn"),
+                    format="text",
+                    timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                )
+                if total_rows == 0:
+                    raise RuntimeError(
+                        f"Архив {city_zip_path.name} не содержит ни одной валидной IP-подсети (0 строк) — "
+                        "замена рабочих таблиц ГРЧЦ отменена."
+                    )
+                logger.info(
+                    "Finished COPY of %d rows into grchc_ip_blocks_staging; building facets and indexes...",
+                    total_rows,
+                )
+
+                # 3. Compute and load pre-aggregated unfiltered facets in <0.5s
+                facet_rows = await asyncio.to_thread(
+                    _compute_unfiltered_facets,
+                    ver_counts,
+                    gid_counts,
+                    asn_counts,
+                    locations,
+                    asn_orgs,
+                )
+
+                async def facets_copy_stream() -> AsyncIterator[bytes]:
+                    buf: list[str] = []
+                    for col_key, val, cnt in facet_rows:
+                        buf.append(f"{col_key}\t{_escape_copy_text(val)}\t{cnt}\n")
+                        if len(buf) >= 25_000:
+                            yield "".join(buf).encode("utf-8")
+                            buf.clear()
+                    if buf:
+                        yield "".join(buf).encode("utf-8")
+
+                await conn.copy_to_table(
+                    "grchc_unfiltered_facets_staging",
+                    schema_name="block_directories",
+                    source=facets_copy_stream(),
+                    columns=("col_key", "val", "cnt"),
+                    format="text",
+                    timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                )
+
+                # Free Python memory before PostgreSQL index builds
+                locations.clear()
+                asn_orgs.clear()
+                v4_asn_idx.starts.clear()
+                v4_asn_idx.ends.clear()
+                v4_asn_idx.asns.clear()
+                v6_asn_idx.starts.clear()
+                v6_asn_idx.ends.clear()
+                v6_asn_idx.asns.clear()
+                facet_rows.clear()
+
+                # 4. Build indexes on staging tables while live tables remain online
+                await conn.execute("SET maintenance_work_mem = '512MB'")
+                try:
+                    await conn.execute(
+                        """
+                        CREATE INDEX idx_grchc_loc_country_iso_stg ON block_directories.grchc_locations_staging (country_iso_code);
+                        CREATE INDEX idx_grchc_loc_country_trgm_stg ON block_directories.grchc_locations_staging USING gin (country_name gin_trgm_ops);
+                        CREATE INDEX idx_grchc_loc_region_trgm_stg ON block_directories.grchc_locations_staging USING gin (region_name gin_trgm_ops);
+                        CREATE INDEX idx_grchc_loc_city_trgm_stg ON block_directories.grchc_locations_staging USING gin (city_name gin_trgm_ops);
+                        CREATE INDEX idx_grchc_asns_org_trgm_stg ON block_directories.grchc_asns_staging USING gin (as_org gin_trgm_ops);
+                        CREATE INDEX idx_grchc_facets_col_cnt_stg ON block_directories.grchc_unfiltered_facets_staging (col_key, cnt DESC, val ASC);
+                        CREATE INDEX idx_grchc_facets_val_trgm_stg ON block_directories.grchc_unfiltered_facets_staging USING gin (val gin_trgm_ops);
+                        """,
+                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                    )
+
+                    logger.info("Building PK and SP-GiST/B-tree indexes on grchc_ip_blocks_staging...")
+                    await conn.execute(
+                        "ALTER TABLE block_directories.grchc_ip_blocks_staging ADD PRIMARY KEY (id)",
+                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                    )
+                    await conn.execute(
+                        "CREATE INDEX idx_grchc_ip_network_spgist_stg "
+                        "ON block_directories.grchc_ip_blocks_staging USING spgist (network inet_ops)",
+                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                    )
+                    await conn.execute(
+                        "CREATE INDEX idx_grchc_ip_geoname_stg ON block_directories.grchc_ip_blocks_staging (geoname_id)",
+                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                    )
+                    await conn.execute(
+                        "CREATE INDEX idx_grchc_ip_asn_stg ON block_directories.grchc_ip_blocks_staging (asn)",
+                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                    )
+                    await conn.execute(
+                        "CREATE INDEX idx_grchc_ip_version_stg ON block_directories.grchc_ip_blocks_staging (ip_version)",
+                        timeout=GRCHC_BULK_TIMEOUT_SECONDS,
+                    )
+                finally:
+                    if _conn_is_open(conn):
+                        try:
+                            await conn.execute("RESET maintenance_work_mem")
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                # 5. Atomic blue-green swap (< 20ms lock)
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        ALTER TABLE block_directories.grchc_ip_blocks RENAME TO grchc_ip_blocks_old;
+                        ALTER TABLE block_directories.grchc_locations RENAME TO grchc_locations_old;
+                        ALTER TABLE block_directories.grchc_asns RENAME TO grchc_asns_old;
+                        ALTER TABLE block_directories.grchc_unfiltered_facets RENAME TO grchc_unfiltered_facets_old;
+
+                        ALTER TABLE block_directories.grchc_ip_blocks_staging RENAME TO grchc_ip_blocks;
+                        ALTER TABLE block_directories.grchc_locations_staging RENAME TO grchc_locations;
+                        ALTER TABLE block_directories.grchc_asns_staging RENAME TO grchc_asns;
+                        ALTER TABLE block_directories.grchc_unfiltered_facets_staging RENAME TO grchc_unfiltered_facets;
+
+                        CREATE OR REPLACE VIEW block_directories.grchc_ip_view AS
+                        SELECT
+                            b.id,
+                            b.network,
+                            b.ip_version,
+                            l.country_iso_code,
+                            l.country_name,
+                            l.region_name,
+                            l.city_name,
+                            b.asn,
+                            a.as_org
+                        FROM block_directories.grchc_ip_blocks b
+                        LEFT JOIN block_directories.grchc_locations l ON l.geoname_id = b.geoname_id
+                        LEFT JOIN block_directories.grchc_asns a ON a.asn = b.asn;
+
+                        DROP TABLE block_directories.grchc_ip_blocks_old;
+                        DROP TABLE block_directories.grchc_locations_old;
+                        DROP TABLE block_directories.grchc_asns_old;
+                        DROP TABLE block_directories.grchc_unfiltered_facets_old;
+
+                        ALTER INDEX block_directories.grchc_ip_blocks_staging_pkey RENAME TO grchc_ip_blocks_pkey;
+                        ALTER INDEX block_directories.grchc_locations_staging_pkey RENAME TO grchc_locations_pkey;
+                        ALTER INDEX block_directories.grchc_asns_staging_pkey RENAME TO grchc_asns_pkey;
+                        ALTER INDEX block_directories.idx_grchc_loc_country_iso_stg RENAME TO idx_grchc_loc_country_iso;
+                        ALTER INDEX block_directories.idx_grchc_loc_country_trgm_stg RENAME TO idx_grchc_loc_country_trgm;
+                        ALTER INDEX block_directories.idx_grchc_loc_region_trgm_stg RENAME TO idx_grchc_loc_region_trgm;
+                        ALTER INDEX block_directories.idx_grchc_loc_city_trgm_stg RENAME TO idx_grchc_loc_city_trgm;
+                        ALTER INDEX block_directories.idx_grchc_asns_org_trgm_stg RENAME TO idx_grchc_asns_org_trgm;
+                        ALTER INDEX block_directories.idx_grchc_facets_col_cnt_stg RENAME TO idx_grchc_facets_col_cnt;
+                        ALTER INDEX block_directories.idx_grchc_facets_val_trgm_stg RENAME TO idx_grchc_facets_val_trgm;
+                        ALTER INDEX block_directories.idx_grchc_ip_network_spgist_stg RENAME TO idx_grchc_ip_network_spgist;
+                        ALTER INDEX block_directories.idx_grchc_ip_geoname_stg RENAME TO idx_grchc_ip_geoname;
+                        ALTER INDEX block_directories.idx_grchc_ip_asn_stg RENAME TO idx_grchc_ip_asn;
+                        ALTER INDEX block_directories.idx_grchc_ip_version_stg RENAME TO idx_grchc_ip_version;
+                        """
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO block_directories.grchc_sync_meta
+                            (id, city_filename, city_filedate, asn_filename, asn_filedate, row_count, loaded_at)
+                        VALUES (1, $1, $2, $3, $4, $5, NOW())
+                        ON CONFLICT (id) DO UPDATE
+                        SET city_filename = EXCLUDED.city_filename,
+                            city_filedate = EXCLUDED.city_filedate,
+                            asn_filename = EXCLUDED.asn_filename,
+                            asn_filedate = EXCLUDED.asn_filedate,
+                            row_count = EXCLUDED.row_count,
+                            loaded_at = NOW()
+                        """,
+                        city_filename,
+                        city_filedate,
+                        asn_filename,
+                        asn_filedate,
+                        total_rows,
+                    )
+            except BaseException:
+                if _conn_is_open(conn):
+                    try:
+                        await conn.execute(_DROP_STAGING_SQL)
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+
             await conn.execute(
                 """
-                DROP TABLE IF EXISTS
-                    block_directories.grchc_ip_blocks_staging,
-                    block_directories.grchc_locations_staging,
-                    block_directories.grchc_asns_staging,
-                    block_directories.grchc_unfiltered_facets_staging
-                """
-            )
-            raise RuntimeError(
-                f"Архив {city_zip_path.name} не содержит ни одной валидной IP-подсети (0 строк) — "
-                "замена рабочих таблиц ГРЧЦ отменена."
-            )
-        logger.info("Finished COPY of %d rows into grchc_ip_blocks_staging; building facets and indexes...", total_rows)
-
-        # 3. Compute and load pre-aggregated unfiltered facets in <0.5s
-        facet_rows = await asyncio.to_thread(
-            _compute_unfiltered_facets,
-            ver_counts,
-            gid_counts,
-            asn_counts,
-            locations,
-            asn_orgs,
-        )
-
-        async def facets_copy_stream() -> AsyncIterator[bytes]:
-            buf: list[str] = []
-            for col_key, val, cnt in facet_rows:
-                buf.append(f"{col_key}\t{_escape_copy_text(val)}\t{cnt}\n")
-                if len(buf) >= 25_000:
-                    yield "".join(buf).encode("utf-8")
-                    buf.clear()
-            if buf:
-                yield "".join(buf).encode("utf-8")
-
-        await conn.copy_to_table(
-            "grchc_unfiltered_facets_staging",
-            schema_name="block_directories",
-            source=facets_copy_stream(),
-            columns=("col_key", "val", "cnt"),
-            format="text",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-
-        # Free Python memory before PostgreSQL index builds
-        locations.clear()
-        asn_orgs.clear()
-        v4_asn_idx.starts.clear()
-        v4_asn_idx.ends.clear()
-        v4_asn_idx.asns.clear()
-        v6_asn_idx.starts.clear()
-        v6_asn_idx.ends.clear()
-        v6_asn_idx.asns.clear()
-        facet_rows.clear()
-
-        # 4. Build indexes on staging tables while live tables remain online
-        await conn.execute("SET maintenance_work_mem = '512MB'")
-        await conn.execute(
-            """
-            CREATE INDEX idx_grchc_loc_country_iso_stg ON block_directories.grchc_locations_staging (country_iso_code);
-            CREATE INDEX idx_grchc_loc_country_trgm_stg ON block_directories.grchc_locations_staging USING gin (country_name gin_trgm_ops);
-            CREATE INDEX idx_grchc_loc_region_trgm_stg ON block_directories.grchc_locations_staging USING gin (region_name gin_trgm_ops);
-            CREATE INDEX idx_grchc_loc_city_trgm_stg ON block_directories.grchc_locations_staging USING gin (city_name gin_trgm_ops);
-            CREATE INDEX idx_grchc_asns_org_trgm_stg ON block_directories.grchc_asns_staging USING gin (as_org gin_trgm_ops);
-            CREATE INDEX idx_grchc_facets_col_cnt_stg ON block_directories.grchc_unfiltered_facets_staging (col_key, cnt DESC, val ASC);
-            CREATE INDEX idx_grchc_facets_val_trgm_stg ON block_directories.grchc_unfiltered_facets_staging USING gin (val gin_trgm_ops);
-            """,
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-
-        logger.info("Building PK and SP-GiST/B-tree indexes on grchc_ip_blocks_staging...")
-        await conn.execute(
-            "ALTER TABLE block_directories.grchc_ip_blocks_staging ADD PRIMARY KEY (id)",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        await conn.execute(
-            "CREATE INDEX idx_grchc_ip_network_spgist_stg "
-            "ON block_directories.grchc_ip_blocks_staging USING spgist (network inet_ops)",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        await conn.execute(
-            "CREATE INDEX idx_grchc_ip_geoname_stg ON block_directories.grchc_ip_blocks_staging (geoname_id)",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        await conn.execute(
-            "CREATE INDEX idx_grchc_ip_asn_stg ON block_directories.grchc_ip_blocks_staging (asn)",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        await conn.execute(
-            "CREATE INDEX idx_grchc_ip_version_stg ON block_directories.grchc_ip_blocks_staging (ip_version)",
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
-        await conn.execute("RESET maintenance_work_mem")
-
-        # 5. Atomic blue-green swap (< 20ms lock)
-        async with conn.transaction():
-            await conn.execute(
-                """
-                ALTER TABLE block_directories.grchc_ip_blocks RENAME TO grchc_ip_blocks_old;
-                ALTER TABLE block_directories.grchc_locations RENAME TO grchc_locations_old;
-                ALTER TABLE block_directories.grchc_asns RENAME TO grchc_asns_old;
-                ALTER TABLE block_directories.grchc_unfiltered_facets RENAME TO grchc_unfiltered_facets_old;
-
-                ALTER TABLE block_directories.grchc_ip_blocks_staging RENAME TO grchc_ip_blocks;
-                ALTER TABLE block_directories.grchc_locations_staging RENAME TO grchc_locations;
-                ALTER TABLE block_directories.grchc_asns_staging RENAME TO grchc_asns;
-                ALTER TABLE block_directories.grchc_unfiltered_facets_staging RENAME TO grchc_unfiltered_facets;
-
-                CREATE OR REPLACE VIEW block_directories.grchc_ip_view AS
-                SELECT
-                    b.id,
-                    b.network,
-                    b.ip_version,
-                    l.country_iso_code,
-                    l.country_name,
-                    l.region_name,
-                    l.city_name,
-                    b.asn,
-                    a.as_org
-                FROM block_directories.grchc_ip_blocks b
-                LEFT JOIN block_directories.grchc_locations l ON l.geoname_id = b.geoname_id
-                LEFT JOIN block_directories.grchc_asns a ON a.asn = b.asn;
-
-                DROP TABLE block_directories.grchc_ip_blocks_old;
-                DROP TABLE block_directories.grchc_locations_old;
-                DROP TABLE block_directories.grchc_asns_old;
-                DROP TABLE block_directories.grchc_unfiltered_facets_old;
-
-                ALTER INDEX block_directories.grchc_ip_blocks_staging_pkey RENAME TO grchc_ip_blocks_pkey;
-                ALTER INDEX block_directories.grchc_locations_staging_pkey RENAME TO grchc_locations_pkey;
-                ALTER INDEX block_directories.grchc_asns_staging_pkey RENAME TO grchc_asns_pkey;
-                ALTER INDEX block_directories.idx_grchc_loc_country_iso_stg RENAME TO idx_grchc_loc_country_iso;
-                ALTER INDEX block_directories.idx_grchc_loc_country_trgm_stg RENAME TO idx_grchc_loc_country_trgm;
-                ALTER INDEX block_directories.idx_grchc_loc_region_trgm_stg RENAME TO idx_grchc_loc_region_trgm;
-                ALTER INDEX block_directories.idx_grchc_loc_city_trgm_stg RENAME TO idx_grchc_loc_city_trgm;
-                ALTER INDEX block_directories.idx_grchc_asns_org_trgm_stg RENAME TO idx_grchc_asns_org_trgm;
-                ALTER INDEX block_directories.idx_grchc_facets_col_cnt_stg RENAME TO idx_grchc_facets_col_cnt;
-                ALTER INDEX block_directories.idx_grchc_facets_val_trgm_stg RENAME TO idx_grchc_facets_val_trgm;
-                ALTER INDEX block_directories.idx_grchc_ip_network_spgist_stg RENAME TO idx_grchc_ip_network_spgist;
-                ALTER INDEX block_directories.idx_grchc_ip_geoname_stg RENAME TO idx_grchc_ip_geoname;
-                ALTER INDEX block_directories.idx_grchc_ip_asn_stg RENAME TO idx_grchc_ip_asn;
-                ALTER INDEX block_directories.idx_grchc_ip_version_stg RENAME TO idx_grchc_ip_version;
-                """
-            )
-            await conn.execute(
-                """
-                INSERT INTO block_directories.grchc_sync_meta
-                    (id, city_filename, city_filedate, asn_filename, asn_filedate, row_count, loaded_at)
-                VALUES (1, $1, $2, $3, $4, $5, NOW())
-                ON CONFLICT (id) DO UPDATE
-                SET city_filename = EXCLUDED.city_filename,
-                    city_filedate = EXCLUDED.city_filedate,
-                    asn_filename = EXCLUDED.asn_filename,
-                    asn_filedate = EXCLUDED.asn_filedate,
-                    row_count = EXCLUDED.row_count,
-                    loaded_at = NOW()
+                ANALYZE block_directories.grchc_locations;
+                ANALYZE block_directories.grchc_asns;
+                ANALYZE block_directories.grchc_ip_blocks;
+                ANALYZE block_directories.grchc_unfiltered_facets;
                 """,
-                city_filename,
-                city_filedate,
-                asn_filename,
-                asn_filedate,
-                total_rows,
+                timeout=GRCHC_BULK_TIMEOUT_SECONDS,
             )
-
-        await conn.execute(
-            """
-            ANALYZE block_directories.grchc_locations;
-            ANALYZE block_directories.grchc_asns;
-            ANALYZE block_directories.grchc_ip_blocks;
-            ANALYZE block_directories.grchc_unfiltered_facets;
-            """,
-            timeout=GRCHC_BULK_TIMEOUT_SECONDS,
-        )
+        finally:
+            if _conn_is_open(conn):
+                try:
+                    await conn.execute("SELECT pg_advisory_unlock(hashtext($1))", _GRCHC_LOAD_LOCK_KEY)
+                except Exception:  # noqa: BLE001
+                    pass
 
     logger.info("Atomically swapped %d rows into block_directories.grchc_ip_blocks", total_rows)
     return total_rows
@@ -707,12 +731,22 @@ async def collect_grchc_ips(ctx: CollectorContext) -> int:
             files_resp = await client.get(f"{GEOIP_BASE_URL}/api/files")
             files_resp.raise_for_status()
             files_meta = files_resp.json()
+            if (
+                not isinstance(files_meta, dict)
+                or not isinstance(files_meta.get("city"), dict)
+                or not isinstance(files_meta.get("asn"), dict)
+                or not isinstance(files_meta["city"].get("csv"), dict)
+                or not isinstance(files_meta["asn"].get("csv"), dict)
+            ):
+                raise RuntimeError(
+                    "Некорректный формат ответа /api/files от geoip.noc.gov.ru (отсутствуют разделы city.csv / asn.csv)."
+                )
 
             city_info = files_meta["city"]["csv"]
             asn_info = files_meta["asn"]["csv"]
-            city_filename = validate_geoip_archive_filename(city_info["filename"])
+            city_filename = validate_geoip_archive_filename(city_info.get("filename"))
             city_filedate = str(city_info.get("filedate") or "")
-            asn_filename = validate_geoip_archive_filename(asn_info["filename"])
+            asn_filename = validate_geoip_archive_filename(asn_info.get("filename"))
             asn_filedate = str(asn_info.get("filedate") or "")
 
             # Skip redundant ~113MB download if exact same release is already loaded
@@ -748,8 +782,15 @@ async def collect_grchc_ips(ctx: CollectorContext) -> int:
                     encoded_fname = quote(fname, safe="")
                     async with client.stream("GET", f"{GEOIP_BASE_URL}/api/files/{encoded_fname}") as resp:
                         resp.raise_for_status()
+                        downloaded_bytes = 0
                         with dest.open("wb") as out_f:
                             async for chunk in resp.aiter_bytes(1024 * 1024):
+                                downloaded_bytes += len(chunk)
+                                if downloaded_bytes > MAX_GEOIP_ARCHIVE_BYTES:
+                                    raise RuntimeError(
+                                        f"Размер архива ГРЧЦ {fname} превышает допустимый лимит "
+                                        f"({MAX_GEOIP_ARCHIVE_BYTES // (1024 * 1024)} МБ)."
+                                    )
                                 out_f.write(chunk)
                     logger.info("Downloaded %s (%d bytes)", fname, dest.stat().st_size)
 

@@ -627,9 +627,14 @@ def default_ftp_account_specs() -> tuple[FtpAccountSpec, ...]:
 class MultiAccountFtpService:
     """Async DB bridge + multi-account pyftpdlib receiver running in `finenumbers-oss-ftp`."""
 
-    def __init__(self, specs: Sequence[FtpAccountSpec] | None = None) -> None:
+    def __init__(
+        self,
+        specs: Sequence[FtpAccountSpec] | None = None,
+        *,
+        base_spool_dir: Path | str | None = None,
+    ) -> None:
         self.db = Database(settings.database_url, command_timeout=30.0)
-        self.base_spool_dir = Path(settings.oss_ftp_spool_dir)
+        self.base_spool_dir = Path(base_spool_dir) if base_spool_dir is not None else Path(settings.oss_ftp_spool_dir)
         self.base_spool_dir.mkdir(parents=True, exist_ok=True)
         self._specs: tuple[FtpAccountSpec, ...] = (
             tuple(specs) if specs is not None else default_ftp_account_specs()

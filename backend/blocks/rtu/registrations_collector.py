@@ -12,6 +12,8 @@ from blocks.rtu.client import RtuMttSoapClient, load_rtu_config
 
 logger = logging.getLogger("oss.rtu.registrations")
 
+_REGISTRATIONS_LOCK_KEY = "block_rtu.registrations"
+
 STATE_REGISTERED = "Зарегистрирован"
 STATE_UNREGISTERED = "Не зарегистрирован"
 
@@ -83,6 +85,11 @@ def extract_ip_host(address: Any) -> str | None:
     raw = _clean_str(address)
     if raw is None:
         return None
+    # Strip optional SIP URI parameters such as `;transport=udp`
+    if ";" in raw:
+        raw = raw.split(";", 1)[0].strip()
+        if not raw:
+            return None
 
     if raw.startswith("["):
         end_idx = raw.find("]")
@@ -309,11 +316,18 @@ def build_registration_records(
         session = best_by_eq_key.get(row_key)
         if session is not None:
             consumed_keys.add(row_key)
-        elif phone_number in orphan_by_number:
-            orphan_key = orphan_by_number[phone_number]
-            if orphan_key not in consumed_keys:
-                session = best_by_eq_key[orphan_key]
-                consumed_keys.add(orphan_key)
+        else:
+            for cand_num in (
+                phone_number,
+                _clean_str(trunk.get("reg_login")),
+                _clean_str(trunk.get("endpoint_number")),
+            ):
+                if cand_num and cand_num in orphan_by_number:
+                    orphan_key = orphan_by_number[cand_num]
+                    if orphan_key not in consumed_keys:
+                        session = best_by_eq_key[orphan_key]
+                        consumed_keys.add(orphan_key)
+                        break
 
         records.append(
             _make_record(
@@ -461,10 +475,11 @@ async def load_rtu_registrations_into_db(
     *,
     records: Sequence[tuple[Any, ...]],
 ) -> int:
-    """Atomically replace `block_rtu.registrations` inside a single transaction."""
+    """Atomically replace `block_rtu.registrations` inside a transaction without blocking MVCC readers."""
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("TRUNCATE TABLE block_rtu.registrations")
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _REGISTRATIONS_LOCK_KEY)
+            await conn.execute("DELETE FROM block_rtu.registrations")
             if records:
                 await conn.copy_records_to_table(
                     "registrations",
@@ -487,7 +502,7 @@ async def load_rtu_registrations_into_db(
                         "enabled",
                     ),
                 )
-            await conn.execute("ANALYZE block_rtu.registrations;")
+        await conn.execute("ANALYZE block_rtu.registrations")
     return len(records)
 
 

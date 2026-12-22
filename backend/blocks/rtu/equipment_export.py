@@ -12,6 +12,7 @@ import xlsxwriter
 
 from app.config import settings
 from app.core.block_contract import BlockDefinition
+from app.core.query_engine import QueryValidationError
 from app.core.xlsx_export import TableExportRequest, export_block_to_xlsx, get_xlsx_export_semaphore
 
 
@@ -20,8 +21,13 @@ def _has_active_filters(req: TableExportRequest) -> bool:
         return True
     if any(flt.is_active() for flt in req.filters.values()):
         return True
-    if any(v is not None and str(v).strip() != "" for v in req.custom_filters.values()):
-        return True
+    for v in req.custom_filters.values():
+        if v is None or v is False:
+            continue
+        if isinstance(v, (list, tuple, set, dict)) and not v:
+            continue
+        if str(v).strip() != "":
+            return True
     return False
 
 
@@ -156,8 +162,11 @@ async def export_rtu_equipment_xlsx(
       XLSX structure (`Группы`, `Оконечное оборудование`, `Шлюзы`).
     - With active filters/search: exports the currently selected filtered view via standard exporter.
     """
+    if not block.export_xlsx_enabled:
+        raise QueryValidationError(f"Экспорт XLSX отключен для раздела «{block.title}»")
+
     if _has_active_filters(req):
-        effective_block, _selected = block.resolve_view(req.view)
+        effective_block, _selected = await block.resolve_effective(pool, req.view)
         return await export_block_to_xlsx(pool, effective_block, req)
 
     export_timeout = max(float(settings.oss_xlsx_export_timeout_seconds), 30.0)

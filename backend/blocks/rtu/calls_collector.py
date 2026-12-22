@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from contextlib import suppress
 from datetime import datetime
 from typing import Any, Mapping, Sequence
@@ -44,13 +45,17 @@ _ZERO_TIMESTAMPS: frozenset[str] = frozenset(
 
 _API_DATETIME_FORMATS: tuple[str, ...] = (
     "%d.%m.%Y %H:%M:%S",
+    "%d.%m.%Y %H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
     "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S.%f",
 )
 
 _HHMMSS_RE = re.compile(r"^(\d+):([0-5]\d):([0-5]\d)$")
 _NUMBER_SPLIT_RE = re.compile(r"[;,\s]+")
 _LIVE_SESSION_CACHE_KEY = "rtu_calls_soap_session"
+_LIVE_SESSION_TTL_SECONDS = 1800.0
 
 
 def _clean_str(val: Any) -> str | None:
@@ -400,6 +405,10 @@ class _RtuCallsLiveSession:
         self.pupr_hi = pupr_hi
         self.pkomm_hi = pkomm_hi
         self.state_lookup = state_lookup
+        self.opened_at = time.monotonic()
+
+    def is_expired(self, ttl_seconds: float = _LIVE_SESSION_TTL_SECONDS) -> bool:
+        return (time.monotonic() - self.opened_at) >= ttl_seconds
 
     async def aclose(self) -> None:
         await self.client.__aexit__(None, None, None)
@@ -458,14 +467,43 @@ async def collect_rtu_active_calls(ctx: CollectorContext) -> int:
     live_cache = ctx.live_cache
     if live_cache is not None:
         session = live_cache.get(_LIVE_SESSION_CACHE_KEY)
-        if not isinstance(session, _RtuCallsLiveSession) or session.config != cfg:
+        reused = (
+            isinstance(session, _RtuCallsLiveSession)
+            and session.config == cfg
+            and not session.is_expired()
+        )
+        if not reused:
             if isinstance(session, _RtuCallsLiveSession):
+                live_cache.pop(_LIVE_SESSION_CACHE_KEY, None)
                 with suppress(Exception):
                     await session.aclose()
             session = await _open_calls_session(cfg)
             live_cache[_LIVE_SESSION_CACHE_KEY] = session
-        pupr_rows, pkomm_rows = await _fetch_from_session(session)
-        state_lookup = session.state_lookup
+        assert isinstance(session, _RtuCallsLiveSession)
+        try:
+            pupr_rows, pkomm_rows = await _fetch_from_session(session)
+            state_lookup = session.state_lookup
+        except Exception:
+            # Always evict and close a broken cached SOAP session so subsequent polls recover cleanly.
+            if live_cache.get(_LIVE_SESSION_CACHE_KEY) is session:
+                live_cache.pop(_LIVE_SESSION_CACHE_KEY, None)
+            with suppress(Exception):
+                await session.aclose()
+            if not reused:
+                raise
+            # One transparent reconnect attempt when a long-lived cached session went stale
+            logger.debug("Reused RTU calls SOAP session failed; reopening once")
+            session = await _open_calls_session(cfg)
+            live_cache[_LIVE_SESSION_CACHE_KEY] = session
+            try:
+                pupr_rows, pkomm_rows = await _fetch_from_session(session)
+                state_lookup = session.state_lookup
+            except Exception:
+                if live_cache.get(_LIVE_SESSION_CACHE_KEY) is session:
+                    live_cache.pop(_LIVE_SESSION_CACHE_KEY, None)
+                with suppress(Exception):
+                    await session.aclose()
+                raise
     else:
         session = await _open_calls_session(cfg)
         try:

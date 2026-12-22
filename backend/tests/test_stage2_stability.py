@@ -232,9 +232,7 @@ async def test_ftp_service_exits_when_ftp_thread_crashes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    svc = MultiAccountFtpService(specs=())
-    svc.base_spool_dir = tmp_path / "spool"
-    svc.base_spool_dir.mkdir(parents=True, exist_ok=True)
+    svc = MultiAccountFtpService(specs=(), base_spool_dir=tmp_path / "spool")
 
     class _CrashingServer:
         ioloop = None

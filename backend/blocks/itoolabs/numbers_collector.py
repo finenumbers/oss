@@ -178,11 +178,13 @@ async def collect_itoolabs_numbers(
     cfg = await load_itoolabs_config(ctx.pool)
 
     async with ItooLabsBossClient(cfg, transport=transport) as client:
-        global_telnums, all_domains, gateways_map = await asyncio.gather(
+        raw_global_telnums, raw_all_domains, gateways_map = await asyncio.gather(
             client.list_telnums(),
             client.list_domains(),
             client.list_gateways_map(),
         )
+        global_telnums = list(dict.fromkeys(raw_global_telnums))
+        all_domains = list(dict.fromkeys(raw_all_domains))
 
         sem = asyncio.Semaphore(cfg.max_concurrency)
 
@@ -228,15 +230,24 @@ async def collect_itoolabs_numbers(
         # 4. Build unified `(telnum, domain)` pairs (excluding system domains)
         pairs: dict[tuple[str, str | None], None] = {}
         for num in global_telnums:
+            clean_num = _clean_str(num)
+            if not clean_num:
+                continue
             g_info = global_info_by_num.get(num) or {}
             allocated = _clean_str(g_info.get("allocatedTo"))
             if allocated and allocated in system_domains:
                 continue
-            pairs[(num, allocated)] = None
+            pairs[(clean_num, allocated)] = None
 
         for dom, nums in domain_telnums_map.items():
+            clean_dom = _clean_str(dom)
+            if not clean_dom:
+                continue
             for num in nums:
-                pairs[(num, dom)] = None
+                clean_num = _clean_str(num)
+                if not clean_num:
+                    continue
+                pairs[(clean_num, clean_dom)] = None
 
         # 5. Fetch per-domain number details for all assigned numbers
         async def _build_record(num: str, dom: str | None) -> tuple[Any, ...]:
@@ -253,7 +264,12 @@ async def collect_itoolabs_numbers(
                 gateways_map=gateways_map,
             )
 
-        records = await asyncio.gather(*(_build_record(num, dom) for num, dom in pairs))
+        raw_records = await asyncio.gather(*(_build_record(num, dom) for num, dom in pairs))
+
+    dedup_by_key: dict[str, tuple[Any, ...]] = {}
+    for rec in raw_records:
+        dedup_by_key[str(rec[0])] = rec
+    records = list(dedup_by_key.values())
 
     loaded = await load_itoolabs_numbers_into_db(ctx.pool, records=records)
     logger.info(

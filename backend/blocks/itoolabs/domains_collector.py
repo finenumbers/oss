@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
@@ -48,13 +49,16 @@ def _clean_int(val: Any) -> int | None:
     if isinstance(val, int):
         return val
     if isinstance(val, float):
-        return int(val)
+        return int(val) if math.isfinite(val) else None
     s = _clean_str(val)
     if s is None:
         return None
     try:
-        return int(float(s))
-    except ValueError:
+        f = float(s)
+        if not math.isfinite(f):
+            return None
+        return int(f)
+    except (ValueError, OverflowError):
         return None
 
 
@@ -66,7 +70,7 @@ def _parse_unix_timestamp(val: Any) -> datetime | None:
         ts = float(val)
     except (TypeError, ValueError):
         return None
-    if ts <= 0:
+    if not math.isfinite(ts) or ts <= 0:
         return None
     if ts > 1e11:
         ts /= 1000.0
@@ -197,11 +201,12 @@ async def collect_itoolabs_domains(
     cfg = await load_itoolabs_config(ctx.pool)
 
     async with ItooLabsBossClient(cfg, transport=transport) as client:
-        domain_names, routes_map, dialplans_map = await asyncio.gather(
+        raw_domain_names, routes_map, dialplans_map = await asyncio.gather(
             client.list_domains(),
             client.list_routes_map(),
             client.list_dialplans_map(),
         )
+        domain_names = list(dict.fromkeys(raw_domain_names))
 
         sem = asyncio.Semaphore(cfg.max_concurrency)
 
@@ -221,7 +226,11 @@ async def collect_itoolabs_domains(
 
         fetched = await asyncio.gather(*(_fetch_one(d) for d in domain_names))
 
-    records = [rec for rec in fetched if rec is not None]
+    dedup_by_name: dict[str, tuple[Any, ...]] = {}
+    for rec in fetched:
+        if rec is not None:
+            dedup_by_name[str(rec[0])] = rec
+    records = list(dedup_by_name.values())
     loaded = await load_itoolabs_domains_into_db(ctx.pool, records=records)
     logger.info(
         "Loaded %d non-system iTooLabs domains (total returned by API: %d)",

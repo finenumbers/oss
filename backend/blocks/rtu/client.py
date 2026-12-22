@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
+import logging
 import socket
 import ssl
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from app.core.block_contract import ConnectionTestResult
 from app.core.settings_store import get_group_settings_raw
 
 RTU_GROUP_ID = "rtu"
+logger = logging.getLogger("oss.rtu.client")
 
 _FORBIDDEN_SSRF_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -866,6 +868,7 @@ class RtuMttSoapClient:
         page_size: int = 500,
         max_rows: int | None = None,
         dedup_key: str | None = None,
+        max_pages: int = 2000,
         node: str | int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream all rows of a table via paginated `selectRowset` calls (strictly read-only)."""
@@ -873,12 +876,23 @@ class RtuMttSoapClient:
             raise ValueError("page_size должен быть положительным целым числом.")
         if max_rows is not None and max_rows < 0:
             raise ValueError("max_rows не может быть отрицательным.")
+        if max_pages <= 0:
+            raise ValueError("max_pages должен быть положительным целым числом.")
 
         offset = 0
         yielded = 0
+        pages_fetched = 0
         seen_pks: set[str] = set()
         while True:
             if max_rows is not None and yielded >= max_rows:
+                return
+            if pages_fetched >= max_pages:
+                logger.warning(
+                    "RTU iter_rowset(%s) reached max_pages=%d safety cap (yielded=%d); stopping pagination",
+                    table_hi,
+                    max_pages,
+                    yielded,
+                )
                 return
             current_limit = page_size
             if max_rows is not None:
@@ -893,8 +907,10 @@ class RtuMttSoapClient:
                 columns=columns,
                 node=node,
             )
+            pages_fetched += 1
             if not batch:
                 return
+            page_new_rows = 0
             for row in batch:
                 if max_rows is not None and yielded >= max_rows:
                     return
@@ -905,8 +921,17 @@ class RtuMttSoapClient:
                         if pk_str in seen_pks:
                             continue
                         seen_pks.add(pk_str)
+                page_new_rows += 1
                 yield row
                 yielded += 1
+            if dedup_key is not None and page_new_rows == 0:
+                logger.warning(
+                    "RTU iter_rowset(%s) page at offset=%d contained only duplicate %r keys; stopping pagination",
+                    table_hi,
+                    offset,
+                    dedup_key,
+                )
+                return
             if len(batch) < current_limit:
                 return
             offset += len(batch)

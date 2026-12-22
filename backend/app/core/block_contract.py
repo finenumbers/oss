@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import inspect
 import re
 from dataclasses import dataclass, field, replace
@@ -44,6 +45,7 @@ class ColumnSpec:
     sortable: bool = True
     format: str | None = None
     link_template: str | None = None
+    tz_aware: bool = False
 
     def __post_init__(self) -> None:
         validate_identifier(self.key, "column key")
@@ -374,6 +376,15 @@ ToolbarBadgesLoader = Callable[
 ToolbarOptionsLoader = Callable[..., Awaitable[dict[str, list[dict[str, Any]]]]]
 
 
+@functools.lru_cache(maxsize=128)
+def _loader_accepts_filters(loader: ToolbarOptionsLoader) -> bool:
+    sig = inspect.signature(loader)
+    params = list(sig.parameters.values())
+    return len(params) >= 3 or any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+    )
+
+
 async def invoke_toolbar_options_loader(
     loader: ToolbarOptionsLoader | None,
     pool: asyncpg.Pool,
@@ -383,12 +394,7 @@ async def invoke_toolbar_options_loader(
     """Invoke a 2-arg `(pool, block)` or 3-arg `(pool, block, custom_filters)` toolbar options loader."""
     if loader is None:
         return None
-    sig = inspect.signature(loader)
-    params = list(sig.parameters.values())
-    accepts_filters = len(params) >= 3 or any(
-        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
-    )
-    if accepts_filters:
+    if _loader_accepts_filters(loader):
         return await loader(pool, block, custom_filters or {})
     return await loader(pool, block)
 DynamicColumnsResolver = Callable[
@@ -525,6 +531,22 @@ class BlockDefinition:
             validate_identifier(self.unfiltered_facets_table, "unfiltered_facets_table")
         if not self.columns:
             raise ValueError(f"Block {self.id!r} must define at least one column")
+        if self.page_size < 1:
+            raise ValueError(f"Block {self.id!r} page_size must be >= 1, got {self.page_size}")
+
+        action_ids = [a.id for a in self.actions]
+        if len(action_ids) != len(set(action_ids)):
+            raise ValueError(f"Block {self.id!r} has duplicate action ids")
+        action_id_set = set(action_ids)
+        for handler_action_id in self.action_handlers:
+            if handler_action_id not in action_id_set:
+                raise ValueError(
+                    f"Block {self.id!r} action_handlers references unknown action {handler_action_id!r}"
+                )
+
+        control_ids = [tc.id for tc in self.toolbar_controls]
+        if len(control_ids) != len(set(control_ids)):
+            raise ValueError(f"Block {self.id!r} has duplicate toolbar_control ids")
 
         keys = [c.key for c in self.columns]
         if len(keys) != len(set(keys)):
@@ -632,9 +654,24 @@ class BlockDefinition:
 
         assert selected is not None
         selected_col_keys = {c.key for c in selected.columns}
+        same_table = selected.table_name == self.table_name
         effective_sort_overrides = {
             k: v for k, v in self.sort_column_overrides.items() if k in selected_col_keys
         }
+        effective_null_overrides = (
+            {k: v for k, v in self.null_predicate_overrides.items() if k in selected_col_keys}
+            if same_table
+            else {}
+        )
+        effective_row_gap = self.row_gap
+        if effective_row_gap is not None:
+            gap_cols = (
+                effective_row_gap.from_column,
+                effective_row_gap.to_column,
+                effective_row_gap.prefix_column,
+            )
+            if not same_table or any(c is not None and c not in selected_col_keys for c in gap_cols):
+                effective_row_gap = None
         if selected.global_search_columns is not None:
             effective_search_cols: tuple[str, ...] | None = selected.global_search_columns
         elif self.global_search_columns is not None:
@@ -648,7 +685,7 @@ class BlockDefinition:
             if selected.global_search_extra_columns is not None
             else (
                 self.global_search_extra_columns
-                if selected.table_name == self.table_name
+                if same_table
                 else ()
             )
         )
@@ -665,11 +702,16 @@ class BlockDefinition:
             default_sort_column=selected.default_sort_column,
             default_sort_dir=selected.default_sort_dir,
             sort_column_overrides=effective_sort_overrides,
+            null_predicate_overrides=effective_null_overrides,
+            row_gap=effective_row_gap,
             global_search_columns=effective_search_cols,
             global_search_extra_columns=effective_search_extra,
             global_search_placeholder=effective_search_placeholder,
             use_cached_total_count=(
-                self.use_cached_total_count if selected.table_name == self.table_name else False
+                self.use_cached_total_count if same_table else False
+            ),
+            unfiltered_facets_table=(
+                self.unfiltered_facets_table if same_table else None
             ),
             row_highlights=(
                 selected.row_highlights
@@ -709,10 +751,34 @@ class BlockDefinition:
                     if effective.default_sort_column in col_keys
                     else None
                 )
+                eff_sort_overrides = {
+                    k: v for k, v in effective.sort_column_overrides.items() if k in col_keys
+                }
+                eff_null_overrides = {
+                    k: v for k, v in effective.null_predicate_overrides.items() if k in col_keys
+                }
+                eff_search_cols = (
+                    tuple(k for k in effective.global_search_columns if k in col_keys)
+                    if effective.global_search_columns is not None
+                    else None
+                )
+                eff_row_gap = effective.row_gap
+                if eff_row_gap is not None:
+                    gap_cols = (
+                        eff_row_gap.from_column,
+                        eff_row_gap.to_column,
+                        eff_row_gap.prefix_column,
+                    )
+                    if any(c is not None and c not in col_keys for c in gap_cols):
+                        eff_row_gap = None
                 effective = replace(
                     effective,
                     columns=resolved_cols,
                     default_sort_column=eff_sort,
+                    sort_column_overrides=eff_sort_overrides,
+                    null_predicate_overrides=eff_null_overrides,
+                    global_search_columns=eff_search_cols,
+                    row_gap=eff_row_gap,
                 )
         return effective, selected
 

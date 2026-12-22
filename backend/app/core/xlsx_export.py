@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import tempfile
@@ -28,6 +29,8 @@ from app.core.query_engine import (
 # Excel OOXML hard specification limits
 EXCEL_MAX_DATA_ROWS = 1_048_575
 EXCEL_MAX_HYPERLINKS = 65_530
+EXCEL_MAX_URL_LENGTH = 2_079
+EXCEL_MAX_CELL_CHARS = 32_767
 
 EXPORT_FETCH_BATCH_SIZE = 5_000
 LOCAL_PHONE_7_RE = re.compile(r"^\d{7}$")
@@ -140,6 +143,7 @@ async def export_block_to_xlsx(
     async with get_xlsx_export_semaphore():
         # Check exact row count first (using cached counts when available) to fail fast on huge unfiltered exports
         count_probe_req = TableQueryRequest(
+            view=req.view,
             global_search=req.global_search,
             filters=req.filters,
             custom_filters=req.custom_filters,
@@ -153,7 +157,11 @@ async def export_block_to_xlsx(
                 block.id,
             )
             cached_total = int(state_row["row_count_estimate"]) if state_row and state_row["row_count_estimate"] else 0
-            use_cached = block.use_cached_total_count and cached_total > 0
+            use_cached = (
+                block.use_cached_total_count
+                and cached_total > 0
+                and block.scope_where_builder is None
+            )
 
             if where_sql:
                 cached_filtered = await query_engine._try_cached_single_column_count(conn, block, count_probe_req)
@@ -195,7 +203,11 @@ async def export_block_to_xlsx(
         else:
             order_sql = f"ORDER BY {sort_ident} {dir_sql} NULLS LAST, {pk_ident} ASC"
 
-        rows_sql = f"SELECT {select_sql} FROM {block.qualified_table} {where_sql} {order_sql}"
+        limit_param_idx = len(params) + 1
+        rows_sql = (
+            f"SELECT {select_sql} FROM {block.qualified_table} {where_sql} {order_sql} "
+            f"LIMIT ${limit_param_idx}"
+        )
 
         fd, tmp_name = tempfile.mkstemp(prefix=f"oss_export_{block.id}_", suffix=".xlsx")
         os.close(fd)
@@ -319,11 +331,17 @@ async def export_block_to_xlsx(
                                 num_val = val
                             else:
                                 num_val = float(val)
-                            ws.write_number(r_idx, c_idx, num_val, fmt)
+                            if isinstance(num_val, float) and not math.isfinite(num_val):
+                                ws.write_string(r_idx, c_idx, str(val), fmt)
+                            else:
+                                ws.write_number(r_idx, c_idx, num_val, fmt)
                             continue
 
                         if col.type == "datetime" and isinstance(val, datetime):
-                            ws.write_string(r_idx, c_idx, val.strftime("%d.%m.%Y %H:%M:%S"), fmt)
+                            dt_display = (
+                                val.astimezone(timezone.utc) if val.tzinfo is not None else val
+                            )
+                            ws.write_string(r_idx, c_idx, dt_display.strftime("%d.%m.%Y %H:%M:%S"), fmt)
                             continue
 
                         if col.type == "date" and isinstance(val, date):
@@ -334,11 +352,13 @@ async def export_block_to_xlsx(
                         if not text:
                             ws.write_blank(r_idx, c_idx, None, fmt)
                             continue
+                        if len(text) > EXCEL_MAX_CELL_CHARS:
+                            text = text[:EXCEL_MAX_CELL_CHARS]
 
                         if col.link_template and hyperlink_count < EXCEL_MAX_HYPERLINKS:
                             url = _build_link_url(text, col.link_template)
                             lfmt = link_formats[c_idx]
-                            if url and lfmt is not None:
+                            if url and len(url) <= EXCEL_MAX_URL_LENGTH and lfmt is not None:
                                 ws.write_url(r_idx, c_idx, url, lfmt, string=text)
                                 hyperlink_count += 1
                                 continue
@@ -348,11 +368,21 @@ async def export_block_to_xlsx(
             # Stream rows from PostgreSQL via server-side cursor in bounded batches
             async with pool.acquire() as conn:
                 async with conn.transaction(readonly=True):
-                    cursor = await conn.cursor(rows_sql, *params, timeout=export_timeout)
+                    cursor = await conn.cursor(
+                        rows_sql,
+                        *params,
+                        max_rows + 1,
+                        timeout=export_timeout,
+                    )
                     while True:
                         batch = await cursor.fetch(EXPORT_FETCH_BATCH_SIZE, timeout=export_timeout)
                         if not batch:
                             break
+                        if written_rows + len(batch) > max_rows:
+                            raise QueryValidationError(
+                                f"Слишком много строк для экспорта в XLSX (более {_format_count_ru(max_rows)}). "
+                                f"Сузьте поисковую выдачу фильтрами (максимум {_format_count_ru(max_rows)} строк)."
+                            )
                         await asyncio.to_thread(write_batch, batch)
 
             ws.autofilter(0, 0, written_rows, col_count - 1)

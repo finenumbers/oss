@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -269,10 +270,24 @@ class ItooLabsBossClient:
         self._config = config
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        self._validated_targets: dict[tuple[str, str, int], float] = {}
+
+    async def _validate_url_cached(self, url: str) -> None:
+        parsed = urlsplit(url)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key = (scheme, host, port)
+        now = time.monotonic()
+        cached_at = self._validated_targets.get(key)
+        if cached_at is not None and (now - cached_at) < 30.0:
+            return
+        await validate_itoolabs_url_target(url)
+        self._validated_targets[key] = time.monotonic()
 
     async def __aenter__(self) -> ItooLabsBossClient:
         if self._transport is None:
-            await validate_itoolabs_url_target(self._config.base_url)
+            await self._validate_url_cached(self._config.base_url)
 
         client_kwargs: dict[str, Any] = {
             "base_url": self._config.base_url,
@@ -288,7 +303,7 @@ class ItooLabsBossClient:
             client_kwargs["transport"] = self._transport
         else:
             async def _guard_request(request: httpx.Request) -> None:
-                await validate_itoolabs_url_target(str(request.url))
+                await self._validate_url_cached(str(request.url))
 
             client_kwargs["event_hooks"] = {"request": [_guard_request]}
             client_kwargs["verify"] = self._config.verify_ssl
@@ -373,6 +388,20 @@ class ItooLabsBossClient:
                     f"Сервер iTooLabs вернул перенаправление (HTTP {status} -> {location or 'unknown'}). "
                     "Проверьте корректность URL хоста (схему https:// и домен).",
                     status_code=status,
+                )
+            if status == 429:
+                if attempt < retries:
+                    retry_after_raw = (resp.headers.get("retry-after") or "").strip()
+                    delay = 0.5 * (attempt + 1)
+                    try:
+                        delay = min(max(float(retry_after_raw), 0.1), 5.0)
+                    except ValueError:
+                        pass
+                    await asyncio.sleep(delay)
+                    continue
+                raise ItooLabsApiError(
+                    f"Превышен лимит запросов к iTooLabs API (HTTP 429) при запросе {url}.",
+                    status_code=429,
                 )
             if status >= 500:
                 if attempt < retries:

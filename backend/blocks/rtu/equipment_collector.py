@@ -16,6 +16,7 @@ EQUIPMENT_TYPE_TERMINAL = 6
 PROTOCOL_H323 = 0
 
 _GROUP_SEP_RE = re.compile(r"[;,]+")
+_EQUIPMENT_LOCK_KEY = "block_rtu.equipment"
 
 
 def _clean_str(val: Any) -> str | None:
@@ -219,10 +220,12 @@ async def load_rtu_equipment_into_db(
     incoming_group_records: Sequence[tuple[Any, ...]],
     equipment_records: Sequence[tuple[Any, ...]],
 ) -> int:
-    """Atomically replace block_rtu.incoming_groups and block_rtu.equipment inside one transaction."""
+    """Atomically replace block_rtu.incoming_groups and block_rtu.equipment without blocking MVCC readers."""
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("TRUNCATE TABLE block_rtu.incoming_groups, block_rtu.equipment")
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _EQUIPMENT_LOCK_KEY)
+            await conn.execute("DELETE FROM block_rtu.incoming_groups")
+            await conn.execute("DELETE FROM block_rtu.equipment")
 
             if incoming_group_records:
                 await conn.copy_records_to_table(
@@ -267,7 +270,7 @@ async def load_rtu_equipment_into_db(
                     ),
                 )
 
-            await conn.execute("ANALYZE block_rtu.incoming_groups; ANALYZE block_rtu.equipment;")
+        await conn.execute("ANALYZE block_rtu.incoming_groups; ANALYZE block_rtu.equipment;")
 
     try:
         from blocks.variables.marking_service import sync_marking_and_notify
