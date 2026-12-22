@@ -8,7 +8,8 @@ interface IpLookupInputProps {
 }
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const IPV4_PORT_RE = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{1,5}$/;
+const IPV4_PORT_RE = /^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):([1-9]\d{0,4})$/;
+const IPV6_BRACKET_PORT_RE = /^\[([^\]]+)\]:([1-9]\d{0,4})$/;
 const HEX_GROUP_RE = /^[0-9a-fA-F]{1,4}$/;
 const CIDR_PREFIX_RE = /^(0|[1-9]\d{0,2})$/;
 
@@ -66,8 +67,17 @@ export function normalizeIpOrCidr(raw: string): string | null {
   let text = raw.trim();
   if (!text) return '';
 
+  const ipv6PortMatch = IPV6_BRACKET_PORT_RE.exec(text);
+  if (ipv6PortMatch) {
+    const port = Number(ipv6PortMatch[2]);
+    if (port < 1 || port > 65535) return null;
+    return isValidIpv6(ipv6PortMatch[1]) ? ipv6PortMatch[1] : null;
+  }
+
   const portMatch = IPV4_PORT_RE.exec(text);
   if (portMatch) {
+    const port = Number(portMatch[2]);
+    if (port < 1 || port > 65535) return null;
     text = portMatch[1];
   }
 
@@ -128,7 +138,7 @@ export const IpLookupInput: React.FC<IpLookupInputProps> = ({
       className={`oss-ip-lookup ${isActive ? 'is-active' : ''} ${isIncomplete ? 'is-incomplete' : ''}`}
       title={
         isIncomplete
-          ? 'Введите полный IPv4/IPv6 адрес или подсеть CIDR (например, 77.88.8.8 или 77.88.8.0/22)'
+          ? 'Введите полный IPv4/IPv6 адрес или подсеть CIDR (например, 192.0.2.10 или 198.51.100.0/24)'
           : 'Поиск подсети по точному вхождению IPv4/IPv6 или пересечению с CIDR'
       }
     >
@@ -138,8 +148,19 @@ export const IpLookupInput: React.FC<IpLookupInputProps> = ({
         className="oss-ip-lookup-input"
         value={draft}
         onChange={(e) => handleInputChange(e.target.value)}
-        placeholder={placeholder ?? '77.88.8.8 или 77.88.8.0/22'}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && draft) {
+            e.preventDefault();
+            if (isIncomplete && value) {
+              setDraft(value);
+            } else {
+              handleClear();
+            }
+          }
+        }}
+        placeholder={placeholder ?? '192.0.2.10 или 198.51.100.0/24'}
         aria-label={label}
+        aria-invalid={isIncomplete || undefined}
         spellCheck={false}
       />
       {draft && (

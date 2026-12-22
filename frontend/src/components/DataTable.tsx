@@ -41,6 +41,75 @@ interface DataTableProps {
 const groupedNumberFmt = new Intl.NumberFormat('ru-RU');
 const LOCAL_PHONE_7_RE = /^\d{7}$/;
 
+// Strictly matches --table-row-height: 20px in tokens.css (project-wide invariant)
+export const TABLE_ROW_HEIGHT = 20;
+export const VIRTUALIZE_MIN_ROWS = 80;
+export const VIRTUAL_OVERSCAN_ROWS = 15;
+const DEFAULT_VIEWPORT_HEIGHT = 800;
+
+export interface VirtualRange {
+  virtualized: boolean;
+  startIndex: number;
+  endIndex: number;
+  topSpacerHeight: number;
+  bottomSpacerHeight: number;
+}
+
+export function computeVirtualRange(params: {
+  totalRows: number;
+  scrollTop: number;
+  viewportHeight: number;
+  headerHeight?: number;
+  rowHeight?: number;
+  overscan?: number;
+  minRowsToVirtualize?: number;
+}): VirtualRange {
+  const {
+    totalRows,
+    scrollTop,
+    viewportHeight,
+    headerHeight = 0,
+    rowHeight = TABLE_ROW_HEIGHT,
+    overscan = VIRTUAL_OVERSCAN_ROWS,
+    minRowsToVirtualize = VIRTUALIZE_MIN_ROWS,
+  } = params;
+
+  if (totalRows <= 0) {
+    return {
+      virtualized: false,
+      startIndex: 0,
+      endIndex: 0,
+      topSpacerHeight: 0,
+      bottomSpacerHeight: 0,
+    };
+  }
+
+  if (totalRows < minRowsToVirtualize) {
+    return {
+      virtualized: false,
+      startIndex: 0,
+      endIndex: totalRows,
+      topSpacerHeight: 0,
+      bottomSpacerHeight: 0,
+    };
+  }
+
+  const effectiveViewportH = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT;
+  const effectiveScrollTop = Math.max(0, scrollTop - Math.max(0, headerHeight));
+  const rawStart = Math.floor(effectiveScrollTop / rowHeight) - overscan;
+  const startIndex = Math.max(0, Math.min(totalRows, rawStart));
+  const visibleCount = Math.ceil(effectiveViewportH / rowHeight) + overscan * 2;
+  const endIndex = Math.max(startIndex, Math.min(totalRows, startIndex + visibleCount));
+
+  return {
+    virtualized: true,
+    startIndex,
+    endIndex,
+    topSpacerHeight: startIndex * rowHeight,
+    bottomSpacerHeight: Math.max(0, totalRows - endIndex) * rowHeight,
+  };
+}
+
 export function formatCellValue(value: unknown, col: ColumnSpec): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return value ? 'Да' : 'Нет';
@@ -230,12 +299,18 @@ export const DataTable: React.FC<DataTableProps> = ({
   onPopoverLockChange,
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const theadRef = useRef<HTMLTableSectionElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const onLoadMoreRef = useRef(onLoadMore);
   onLoadMoreRef.current = onLoadMore;
   const [openPopover, setOpenPopover] = useState<OpenPopoverState | null>(null);
   const openPopoverRef = useRef<OpenPopoverState | null>(null);
   openPopoverRef.current = openPopover;
+  const [scrollMetrics, setScrollMetrics] = useState({
+    scrollTop: 0,
+    viewportHeight: DEFAULT_VIEWPORT_HEIGHT,
+    headerHeight: 0,
+  });
 
   // Close popover and reset scroll when switching blocks or logical views
   useEffect(() => {
@@ -244,7 +319,75 @@ export const DataTable: React.FC<DataTableProps> = ({
       viewportRef.current.scrollTop = 0;
       viewportRef.current.scrollLeft = 0;
     }
+    setScrollMetrics((prev) =>
+      prev.scrollTop === 0 ? prev : { ...prev, scrollTop: 0 },
+    );
   }, [meta.id, meta.active_view]);
+
+  // Measure viewport & track vertical scroll (rAF-throttled) for fixed-20px row virtualization
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+
+    let rafId: number | null = null;
+    const syncMetrics = () => {
+      rafId = null;
+      const nextTop = viewport.scrollTop;
+      const nextHeight = viewport.clientHeight || DEFAULT_VIEWPORT_HEIGHT;
+      const nextHeader = theadRef.current?.offsetHeight ?? 0;
+      setScrollMetrics((prev) => {
+        if (
+          prev.viewportHeight === nextHeight &&
+          prev.headerHeight === nextHeader &&
+          Math.floor(prev.scrollTop / TABLE_ROW_HEIGHT) === Math.floor(nextTop / TABLE_ROW_HEIGHT)
+        ) {
+          return prev;
+        }
+        return {
+          scrollTop: nextTop,
+          viewportHeight: nextHeight,
+          headerHeight: nextHeader,
+        };
+      });
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(syncMetrics);
+    };
+
+    syncMetrics();
+    viewport.addEventListener('scroll', scheduleSync, { passive: true });
+    window.addEventListener('resize', scheduleSync, { passive: true });
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(scheduleSync);
+      resizeObserver.observe(viewport);
+    }
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      viewport.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+      resizeObserver?.disconnect();
+    };
+  }, [meta.id, meta.active_view]);
+
+  // Clamp scrollTop if filtered result set shrinks shorter than current scroll position
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const maxBodyScroll = rows.length * TABLE_ROW_HEIGHT;
+    if (viewport.scrollTop > maxBodyScroll) {
+      viewport.scrollTop = 0;
+      setScrollMetrics((prev) =>
+        prev.scrollTop === 0 ? prev : { ...prev, scrollTop: 0 },
+      );
+    }
+  }, [rows.length]);
 
   // Notify table hook so SSE refreshes pause while popover is open
   useEffect(() => {
@@ -306,6 +449,16 @@ export const DataTable: React.FC<DataTableProps> = ({
     meta.columns.some((c) => c.key === 'abc') &&
     meta.columns.some((c) => c.key === 'local_number');
 
+  const virtualRange = computeVirtualRange({
+    totalRows: rows.length,
+    scrollTop: scrollMetrics.scrollTop,
+    viewportHeight: scrollMetrics.viewportHeight,
+    headerHeight: scrollMetrics.headerHeight,
+  });
+  const visibleRows = virtualRange.virtualized
+    ? rows.slice(virtualRange.startIndex, virtualRange.endIndex)
+    : rows;
+
   return (
     <div ref={viewportRef} className="oss-table-viewport">
       <table className="oss-table">
@@ -320,7 +473,7 @@ export const DataTable: React.FC<DataTableProps> = ({
             />
           ))}
         </colgroup>
-        <thead className="oss-thead">
+        <thead ref={theadRef} className="oss-thead">
           <tr>
             {meta.columns.map((col) => {
               const filtered = isFilterActive(filters[col.key]);
@@ -380,13 +533,22 @@ export const DataTable: React.FC<DataTableProps> = ({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, index) => {
+          {virtualRange.topSpacerHeight > 0 && (
+            <tr className="oss-virtual-spacer" aria-hidden="true">
+              <td
+                colSpan={meta.columns.length}
+                style={{ height: virtualRange.topSpacerHeight }}
+              />
+            </tr>
+          )}
+          {visibleRows.map((row, localIndex) => {
+            const absIndex = virtualRange.startIndex + localIndex;
             const pkValue = row[meta.pk_column];
             const rowKey =
               pkValue !== null && pkValue !== undefined && pkValue !== ''
                 ? String(pkValue)
-                : `row-${index}`;
-            const nextRow = index + 1 < rows.length ? rows[index + 1] : undefined;
+                : `row-${absIndex}`;
+            const nextRow = absIndex + 1 < rows.length ? rows[absIndex + 1] : undefined;
             const gapAfter = Boolean(nextRow && hasRowGap(row, nextRow, meta.row_gap));
             const rowTone = resolveRowTone(row, meta.row_highlights);
             return (
@@ -401,6 +563,14 @@ export const DataTable: React.FC<DataTableProps> = ({
               />
             );
           })}
+          {virtualRange.bottomSpacerHeight > 0 && (
+            <tr className="oss-virtual-spacer" aria-hidden="true">
+              <td
+                colSpan={meta.columns.length}
+                style={{ height: virtualRange.bottomSpacerHeight }}
+              />
+            </tr>
+          )}
           {!loading && rows.length === 0 && (
             <tr>
               <td colSpan={meta.columns.length} className="oss-empty-row">
@@ -429,6 +599,7 @@ export const DataTable: React.FC<DataTableProps> = ({
 
       {openPopover && (
         <ColumnPopover
+          key={`${meta.id}:${meta.active_view ?? ''}:${openPopover.column.key}`}
           blockId={meta.id}
           activeView={meta.active_view ?? undefined}
           column={openPopover.column}

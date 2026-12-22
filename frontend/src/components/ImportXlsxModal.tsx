@@ -10,6 +10,13 @@ interface ImportXlsxModalProps {
   onImported: () => void;
 }
 
+function formatFileSizeRu(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+}
+
 export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
   open,
   meta,
@@ -18,11 +25,16 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadingRef = useRef(false);
   const titleId = useId();
   const formId = useId();
 
   const modes = meta?.import_xlsx_modes ?? [];
   const defaultMode = modes[0]?.id ?? 'replace';
+  const defaultModeRef = useRef(defaultMode);
+  defaultModeRef.current = defaultMode;
+  const metaId = meta?.id ?? null;
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedMode, setSelectedMode] = useState<string>(defaultMode);
@@ -30,14 +42,16 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resultMessage, setResultMessage] = useState<string | null>(null);
+  uploadingRef.current = uploading;
 
+  // Reset form state only when opening the modal or switching blocks (never on background meta refreshes).
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
-    if (open && meta) {
+    if (open && metaId) {
       setSelectedFile(null);
-      setSelectedMode(meta.import_xlsx_modes?.[0]?.id ?? 'replace');
+      setSelectedMode(defaultModeRef.current);
       setDragActive(false);
       setError(null);
       setResultMessage(null);
@@ -48,9 +62,19 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
         dialog.showModal();
       }
     } else if (dialog.open) {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+      setUploading(false);
       dialog.close();
     }
-  }, [open, meta]);
+  }, [open, metaId]);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+    };
+  }, []);
 
   // Light-dismiss fallback for browsers without native <dialog closedby="any">
   useEffect(() => {
@@ -64,10 +88,10 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
 
     let pressedOutside = false;
     const onPointerDown = (e: PointerEvent) => {
-      pressedOutside = isOutside(e);
+      pressedOutside = !uploadingRef.current && isOutside(e);
     };
     const onPointerUp = (e: PointerEvent) => {
-      if (pressedOutside && isOutside(e) && dialog.open) {
+      if (pressedOutside && !uploadingRef.current && isOutside(e) && dialog.open) {
         dialog.close();
       }
       pressedOutside = false;
@@ -82,6 +106,7 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
   }, []);
 
   const handleClose = () => {
+    if (uploadingRef.current) return;
     const dialog = dialogRef.current;
     if (dialog?.open) {
       dialog.close();
@@ -91,6 +116,7 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
   };
 
   const acceptFile = (file: File | null) => {
+    if (uploadingRef.current) return;
     setError(null);
     setResultMessage(null);
     if (!file) {
@@ -102,22 +128,32 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
       setError('Поддерживаются только файлы Excel в формате .xlsx.');
       return;
     }
+    if (file.size === 0) {
+      setSelectedFile(null);
+      setError('Выбран пустой файл .xlsx.');
+      return;
+    }
     setSelectedFile(file);
   };
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!meta) return;
+    if (!meta || uploadingRef.current) return;
     if (!selectedFile) {
       setError('Выберите файл .xlsx для загрузки.');
       return;
     }
 
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+
     setUploading(true);
     setError(null);
     setResultMessage(null);
     try {
-      const res = await importBlockXlsx(meta.id, selectedFile, selectedMode);
+      const res = await importBlockXlsx(meta.id, selectedFile, selectedMode, controller.signal);
+      if (controller.signal.aborted) return;
       setResultMessage(
         res.summary || `Файл загружен. Всего строк в таблице: ${res.row_count ?? '—'}.`,
       );
@@ -127,9 +163,13 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
       }
       onImported();
     } catch (err: unknown) {
+      if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Не удалось импортировать файл XLSX');
     } finally {
-      setUploading(false);
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+        setUploading(false);
+      }
     }
   };
 
@@ -138,8 +178,13 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
       ref={dialogRef}
       className="oss-settings-dialog oss-import-dialog"
       aria-labelledby={titleId}
+      onCancel={(e) => {
+        if (uploadingRef.current) {
+          e.preventDefault();
+        }
+      }}
       onClose={onClose}
-      {...({ closedby: 'any' } as Record<string, string>)}
+      {...({ closedby: uploading ? 'none' : 'any' } as Record<string, string>)}
     >
       <div className="oss-dialog-header">
         <div className="oss-dialog-title-wrap">
@@ -154,6 +199,7 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
           type="button"
           className="oss-icon-btn oss-dialog-close-btn"
           onClick={handleClose}
+          disabled={uploading}
           title="Закрыть (Esc)"
           aria-label="Закрыть окно импорта XLSX"
         >
@@ -182,12 +228,19 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
             className={`oss-import-dropzone${dragActive ? ' is-drag-active' : ''}${selectedFile ? ' has-file' : ''}`}
             onDragOver={(e) => {
               e.preventDefault();
-              setDragActive(true);
+              if (!uploading) {
+                setDragActive(true);
+              }
             }}
-            onDragLeave={() => setDragActive(false)}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragActive(false);
+              }
+            }}
             onDrop={(e) => {
               e.preventDefault();
               setDragActive(false);
+              if (uploading) return;
               const file = e.dataTransfer.files?.[0] ?? null;
               acceptFile(file);
             }}
@@ -205,7 +258,7 @@ export const ImportXlsxModal: React.FC<ImportXlsxModalProps> = ({
             </span>
             <span className="oss-import-dropzone-sub">
               {selectedFile
-                ? `${Math.max(1, Math.round(selectedFile.size / 1024))} КБ — готов к загрузке`
+                ? `${formatFileSizeRu(selectedFile.size)} — готов к загрузке`
                 : 'Рекомендуется сначала выгрузить актуальный шаблон через «Экспорт XLSX»'}
             </span>
           </label>

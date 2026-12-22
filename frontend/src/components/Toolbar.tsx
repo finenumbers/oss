@@ -171,7 +171,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   (ctrl.kind === 'month_select' ? 'Выбор месяца (UTC)' : ctrl.label);
                 return (
                   <select
-                    key={ctrl.id}
+                    key={`${meta.id}:${meta.active_view ?? ''}:${ctrl.id}`}
                     className={`oss-view-select${ctrl.kind === 'month_select' ? ' oss-month-select' : ' oss-scope-select'}`}
                     value={selectedVal}
                     disabled={options.length === 0}
@@ -193,14 +193,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               })()
             ) : ctrl.kind === 'phone_mask_10' ? (
               <PhoneMaskInput
-                key={ctrl.id}
+                key={`${meta.id}:${meta.active_view ?? ''}:${ctrl.id}`}
                 label={ctrl.label}
                 value={customFilters[ctrl.id] ?? ''}
                 onChange={(val) => onCustomFilterChange(ctrl.id, val)}
               />
             ) : ctrl.kind === 'ip_lookup' ? (
               <IpLookupInput
-                key={ctrl.id}
+                key={`${meta.id}:${meta.active_view ?? ''}:${ctrl.id}`}
                 label={ctrl.label}
                 placeholder={ctrl.placeholder}
                 value={customFilters[ctrl.id] ?? ''}
@@ -215,7 +215,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 const hasAlertCount = hasBadge && badgeCount > 0;
                 return (
                   <label
-                    key={ctrl.id}
+                    key={`${meta.id}:${meta.active_view ?? ''}:${ctrl.id}`}
                     className={`oss-toolbar-toggle tone-${tone}${checked ? ' is-active' : ''}${hasAlertCount ? ' has-alert' : ''}`}
                     title={ctrl.label}
                   >
@@ -362,30 +362,41 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
       {hasAnyFilter && (
         <div className="oss-filter-bar">
-          {activeCustomEntries.map((ctrl) => (
-            <span key={ctrl.id} className="oss-chip">
-              {ctrl.kind === 'checkbox_toggle' ? (
-                <span className="oss-chip-key">{ctrl.label}</span>
-              ) : (
-                <>
-                  <span className="oss-chip-key">{ctrl.label}:</span>{' '}
-                  {ctrl.kind === 'phone_mask_10'
-                    ? formatPhoneMaskChip(customFilters[ctrl.id] ?? '')
-                    : customFilters[ctrl.id]}
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => onCustomFilterChange(ctrl.id, '')}
-                aria-label={`Сбросить ${ctrl.label}`}
-              >
-                ×
-              </button>
-            </span>
-          ))}
+          {activeCustomEntries.map((ctrl) => {
+            const formattedCustomVal =
+              ctrl.kind === 'phone_mask_10'
+                ? formatPhoneMaskChip(customFilters[ctrl.id] ?? '')
+                : (customFilters[ctrl.id] ?? '');
+            const chipTitle =
+              ctrl.kind === 'checkbox_toggle'
+                ? ctrl.label
+                : `${ctrl.label}: ${formattedCustomVal}`;
+            return (
+              <span key={ctrl.id} className="oss-chip">
+                <span className="oss-chip-text" title={chipTitle}>
+                  {ctrl.kind === 'checkbox_toggle' ? (
+                    <span className="oss-chip-key">{ctrl.label}</span>
+                  ) : (
+                    <>
+                      <span className="oss-chip-key">{ctrl.label}:</span> {formattedCustomVal}
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onCustomFilterChange(ctrl.id, '')}
+                  aria-label={`Сбросить ${ctrl.label}`}
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
           {showGlobalSearch && globalSearch.trim() && (
             <span className="oss-chip">
-              <span className="oss-chip-key">Поиск:</span> {globalSearch.trim()}
+              <span className="oss-chip-text" title={`Поиск: ${globalSearch.trim()}`}>
+                <span className="oss-chip-key">Поиск:</span> {globalSearch.trim()}
+              </span>
               <button type="button" onClick={() => onGlobalSearchChange('')} aria-label="Сбросить поиск">
                 ×
               </button>
@@ -394,10 +405,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           {activeFilterEntries.map(([colKey, flt]) => {
             const colSpec = colByKey.get(colKey);
             const colLabel = colSpec?.label ?? colKey;
+            const summary = summarizeFilter(flt, colSpec?.type, colSpec?.format);
             return (
               <span key={colKey} className="oss-chip">
-                <span className="oss-chip-key">{colLabel}:</span>{' '}
-                {summarizeFilter(flt, colSpec?.type, colSpec?.format)}
+                <span className="oss-chip-text" title={`${colLabel}: ${summary}`}>
+                  <span className="oss-chip-key">{colLabel}:</span> {summary}
+                </span>
                 <button
                   type="button"
                   onClick={() => onClearColumnFilter(colKey)}

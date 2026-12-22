@@ -32,8 +32,18 @@ interface ColumnPopoverProps {
 }
 
 const POPOVER_WIDTH = 272;
+const POPOVER_MAX_HEIGHT = 430;
 const FACET_PAGE_SIZE = 50;
 const countFmt = new Intl.NumberFormat('ru-RU');
+const LOCAL_PHONE_7_RE = /^\d{7}$/;
+
+export interface PopoverPosition {
+  left: number;
+  top?: number;
+  bottom?: number;
+  width: number;
+  maxHeight: number;
+}
 
 export function formatFacetValue(
   value: string,
@@ -45,8 +55,21 @@ export function formatFacetValue(
     if (lower === 'true') return 'Да';
     if (lower === 'false') return 'Нет';
   }
+  if (columnFormat === 'phone_local_7' || columnFormat === 'phone_local_7_bold') {
+    const str = value.trim();
+    if (LOCAL_PHONE_7_RE.test(str)) {
+      return `${str.slice(0, 3)}-${str.slice(3, 5)}-${str.slice(5, 7)}`;
+    }
+    return str;
+  }
   if (columnFormat === 'decimal_2') {
     return formatDecimal2(value);
+  }
+  if (columnFormat === 'thousands') {
+    const num = Number(value.trim());
+    if (Number.isFinite(num)) {
+      return countFmt.format(num);
+    }
   }
   if (columnType === 'date') {
     return formatIsoDateToRu(value);
@@ -57,20 +80,40 @@ export function formatFacetValue(
   return value;
 }
 
-function computePopoverPosition(rect: DOMRect): { left: number; top: number } {
-  const viewportW = window.innerWidth;
-  const viewportH = window.innerHeight;
+export function computePopoverPosition(
+  rect: Pick<DOMRect, 'left' | 'top' | 'bottom'>,
+  viewportW: number = window.innerWidth,
+  viewportH: number = window.innerHeight,
+): PopoverPosition {
+  const margin = 8;
+  const width = Math.max(200, Math.min(POPOVER_WIDTH, viewportW - margin * 2));
   let left = rect.left;
-  if (left + POPOVER_WIDTH > viewportW - 8) {
-    left = Math.max(8, viewportW - POPOVER_WIDTH - 8);
+  if (left + width > viewportW - margin) {
+    left = Math.max(margin, viewportW - width - margin);
   }
-  if (left < 8) {
-    left = 8;
+  if (left < margin) {
+    left = margin;
   }
-  const maxHeight = Math.min(440, viewportH - rect.bottom - 12);
-  const openUpward = maxHeight < 220 && rect.top > 260;
-  const top = openUpward ? Math.max(8, rect.top - 360) : rect.bottom + 2;
-  return { left, top };
+
+  const spaceBelow = viewportH - rect.bottom - margin - 2;
+  const spaceAbove = rect.top - margin - 2;
+  const openUpward = spaceBelow < 220 && spaceAbove > spaceBelow;
+
+  if (openUpward) {
+    return {
+      left,
+      bottom: Math.max(margin, viewportH - rect.top + 2),
+      width,
+      maxHeight: Math.max(140, Math.min(POPOVER_MAX_HEIGHT, spaceAbove)),
+    };
+  }
+
+  return {
+    left,
+    top: Math.max(margin, rect.bottom + 2),
+    width,
+    maxHeight: Math.max(140, Math.min(POPOVER_MAX_HEIGHT, spaceBelow)),
+  };
 }
 
 export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
@@ -91,8 +134,10 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
 }) => {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const firstSortBtnRef = useRef<HTMLButtonElement | null>(null);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
   const queryVersionRef = useRef(0);
+  const nextFacetOffsetRef = useRef(0);
 
   const [containsText, setContainsText] = useState(currentFilter?.contains ?? '');
   const [facetSearch, setFacetSearch] = useState(currentFilter?.contains ?? '');
@@ -111,15 +156,17 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
   const [loadingMoreFacets, setLoadingMoreFacets] = useState(false);
   const [facetError, setFacetError] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-  const [position, setPosition] = useState<{ left: number; top: number }>(() =>
+  const [position, setPosition] = useState<PopoverPosition>(() =>
     computePopoverPosition(anchorRect),
   );
 
   const supportsRange =
-    column.type === 'integer' ||
-    column.type === 'number' ||
-    column.type === 'date' ||
-    column.type === 'datetime';
+    column.filterable &&
+    (column.type === 'integer' ||
+      column.type === 'number' ||
+      column.type === 'date' ||
+      column.type === 'datetime');
+  const showFacets = column.filterable && column.facetable;
 
   useEffect(() => {
     setPosition(computePopoverPosition(anchorRect));
@@ -167,14 +214,18 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
   }, [anchorEl, scrollContainer, onClose]);
 
   useEffect(() => {
-    searchInputRef.current?.focus();
+    if (column.filterable) {
+      searchInputRef.current?.focus();
+    } else {
+      firstSortBtnRef.current?.focus();
+    }
     return () => {
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;
     };
-  }, []);
+  }, [column.filterable]);
 
-  // Dismiss on Escape or click outside
+  // Dismiss on Escape or click outside (ignoring anchorEl so header click toggles cleanly)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -183,9 +234,11 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
       }
     };
     const onMouseDown = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        onClose();
-      }
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (anchorEl?.contains(target)) return;
+      onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('mousedown', onMouseDown);
@@ -193,21 +246,25 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('mousedown', onMouseDown);
     };
-  }, [onClose]);
+  }, [anchorEl, onClose]);
 
   // Debounce server facet search when user types
   useEffect(() => {
+    if (!showFacets) return;
     if (facetSearch === containsText) return;
     const t = window.setTimeout(() => setFacetSearch(containsText), 200);
     return () => window.clearTimeout(t);
-  }, [containsText, facetSearch]);
+  }, [containsText, facetSearch, showFacets]);
+
+  const effectiveFacetSearch = showFacets ? facetSearch.trim() : '';
 
   // Fetch server-side mutual facets
   useEffect(() => {
-    if (!column.facetable && !supportsRange) return;
+    if (!showFacets && !supportsRange) return;
     const version = ++queryVersionRef.current;
     loadMoreAbortRef.current?.abort();
     loadMoreAbortRef.current = null;
+    nextFacetOffsetRef.current = 0;
     setLoadingMoreFacets(false);
     setLoadMoreError(null);
 
@@ -223,7 +280,7 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
         global_search: globalSearch || undefined,
         filters: allFilters,
         custom_filters: customFilters,
-        facet_search: facetSearch.trim() || undefined,
+        facet_search: effectiveFacetSearch || undefined,
         offset: 0,
         limit: FACET_PAGE_SIZE,
       },
@@ -231,6 +288,7 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
     )
       .then((res) => {
         if (controller.signal.aborted || version !== queryVersionRef.current) return;
+        nextFacetOffsetRef.current = res.offset + res.items.length;
         setItems(res.items);
         setBounds(res.bounds);
         setHasMore(res.has_more);
@@ -251,10 +309,20 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;
     };
-  }, [blockId, activeView, column.key, column.facetable, supportsRange, globalSearch, allFilters, customFilters, facetSearch]);
+  }, [
+    blockId,
+    activeView,
+    column.key,
+    showFacets,
+    supportsRange,
+    globalSearch,
+    allFilters,
+    customFilters,
+    effectiveFacetSearch,
+  ]);
 
   const handleLoadMoreFacets = () => {
-    if (loadingFacets || loadingMoreFacets || !hasMore) return;
+    if (!showFacets || loadingFacets || loadingMoreFacets || !hasMore) return;
     loadMoreAbortRef.current?.abort();
     const controller = new AbortController();
     loadMoreAbortRef.current = controller;
@@ -270,14 +338,15 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
         global_search: globalSearch || undefined,
         filters: allFilters,
         custom_filters: customFilters,
-        facet_search: facetSearch.trim() || undefined,
-        offset: items.length,
+        facet_search: effectiveFacetSearch || undefined,
+        offset: nextFacetOffsetRef.current,
         limit: FACET_PAGE_SIZE,
       },
       controller.signal,
     )
       .then((res) => {
         if (controller.signal.aborted || expectedVersion !== queryVersionRef.current) return;
+        nextFacetOffsetRef.current = res.offset + res.items.length;
         setItems((prev) => {
           const seen = new Set(prev.map((i) => (i.is_null ? '__NULL__' : `v:${i.value ?? ''}`)));
           const appended = res.items.filter(
@@ -369,9 +438,17 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
     <div
       ref={popoverRef}
       className="oss-popover"
-      style={{ left: position.left, top: position.top, width: POPOVER_WIDTH }}
+      style={{
+        left: position.left,
+        top: position.top,
+        bottom: position.bottom,
+        width: position.width,
+        maxHeight: position.maxHeight,
+      }}
       role="dialog"
-      aria-label={`Фильтр столбца ${column.label}`}
+      aria-label={
+        column.filterable ? `Фильтр столбца ${column.label}` : `Сортировка столбца ${column.label}`
+      }
     >
       <div className="oss-popover-header">
         <span className="oss-popover-title">{column.label}</span>
@@ -388,6 +465,7 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
       {column.sortable && (
         <div className="oss-popover-sort">
           <button
+            ref={firstSortBtnRef}
             type="button"
             className={`oss-sort-btn ${isSortAsc ? 'is-active' : ''}`}
             onClick={() => {
@@ -410,31 +488,33 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
         </div>
       )}
 
-      <div className="oss-popover-section">
-        <input
-          ref={searchInputRef}
-          type="text"
-          className="oss-popover-input"
-          value={containsText}
-          onChange={(e) => setContainsText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              commitFilter(true);
-            }
-          }}
-          placeholder="Поиск / подстрока (Enter)..."
-        />
-        {containsText.trim() && selectedValues.size > 0 && (
-          <button
-            type="button"
-            className="oss-popover-subaction"
-            onClick={() => commitFilter(true)}
-          >
-            Фильтр по подстроке «{containsText.trim()}»
-          </button>
-        )}
-      </div>
+      {column.filterable && (
+        <div className="oss-popover-section">
+          <input
+            ref={searchInputRef}
+            type="text"
+            className="oss-popover-input"
+            value={containsText}
+            onChange={(e) => setContainsText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitFilter(true);
+              }
+            }}
+            placeholder="Поиск / подстрока (Enter)..."
+          />
+          {containsText.trim() && selectedValues.size > 0 && (
+            <button
+              type="button"
+              className="oss-popover-subaction"
+              onClick={() => commitFilter(true)}
+            >
+              Фильтр по подстроке «{containsText.trim()}»
+            </button>
+          )}
+        </div>
+      )}
 
       {supportsRange && (
         <div className="oss-popover-range">
@@ -478,7 +558,7 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
         </div>
       )}
 
-      {column.facetable && (
+      {showFacets && (
         <div className="oss-popover-facets">
           <div className="oss-facets-meta">
             <span>Значения ({countFmt.format(distinctTotal)})</span>
@@ -571,14 +651,16 @@ export const ColumnPopover: React.FC<ColumnPopoverProps> = ({
         </div>
       )}
 
-      <div className="oss-popover-footer">
-        <button type="button" className="oss-btn" onClick={handleReset}>
-          Сбросить
-        </button>
-        <button type="button" className="oss-btn oss-btn-primary" onClick={() => commitFilter(false)}>
-          Применить
-        </button>
-      </div>
+      {column.filterable && (
+        <div className="oss-popover-footer">
+          <button type="button" className="oss-btn" onClick={handleReset}>
+            Сбросить
+          </button>
+          <button type="button" className="oss-btn oss-btn-primary" onClick={() => commitFilter(false)}>
+            Применить
+          </button>
+        </div>
+      )}
     </div>,
     document.body,
   );

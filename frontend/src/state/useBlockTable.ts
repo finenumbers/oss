@@ -101,7 +101,8 @@ export function useBlockTable(
   blockId: string | null,
   options?: UseBlockTableOptions,
 ): UseBlockTableResult {
-  const [meta, setMeta] = useState<BlockMeta | null>(null);
+  const [metaState, setMetaState] = useState<{ key: string; meta: BlockMeta } | null>(null);
+  const [metaLoadToken, setMetaLoadToken] = useState(0);
   const [viewSelection, setViewSelection] = useState<{ blockId: string; viewId: string } | null>(
     null,
   );
@@ -109,6 +110,8 @@ export function useBlockTable(
     blockId && viewSelection && viewSelection.blockId === blockId ? viewSelection.viewId : null;
   const requestedView =
     options?.requestedView !== undefined ? options.requestedView : internalRequestedView;
+  const metaRequestKey = blockId ? `${blockId}::${requestedView ?? '__default__'}` : '';
+  const meta = metaState && metaState.key === metaRequestKey ? metaState.meta : null;
   const [rows, setRows] = useState<RowRecord[]>([]);
   const [filteredTotal, setFilteredTotal] = useState(0);
   const [tableTotal, setTableTotal] = useState(0);
@@ -160,6 +163,7 @@ export function useBlockTable(
   onBlockStateHintRef.current = options?.onBlockStateHint;
   onInvalidViewRef.current = options?.onInvalidView;
   metaRef.current = meta;
+  loadedCountRef.current = rows.length;
   customFiltersStateRef.current = customFilters;
   lastSyncedAtRef.current = lastSyncedAt;
   lastErrorRef.current = lastError;
@@ -188,10 +192,6 @@ export function useBlockTable(
   useEffect(() => {
     autoUpdateRef.current = autoUpdateEnabled;
   }, [autoUpdateEnabled]);
-
-  useEffect(() => {
-    loadedCountRef.current = rows.length;
-  }, [rows.length]);
 
   useEffect(() => {
     if (debouncedSearch === globalSearch) return;
@@ -255,11 +255,12 @@ export function useBlockTable(
     pendingUpdateRef.current = false;
 
     if (!blockId) {
-      setMeta(null);
+      setMetaState(null);
       setLoading(false);
       return;
     }
 
+    const targetMetaKey = `${blockId}::${requestedView ?? '__default__'}`;
     const controller = new AbortController();
     setLoading(true);
     fetchBlockMeta(blockId, controller.signal, requestedView)
@@ -284,7 +285,9 @@ export function useBlockTable(
         setCustomFilters(initialCustom);
         setDebouncedCustomFilters(initialCustom);
         setToolbarOptions(initialOptions);
-        setMeta(m);
+        metaRef.current = m;
+        setMetaState({ key: targetMetaKey, meta: m });
+        setMetaLoadToken((t) => t + 1);
         setSort(m.default_sort);
         setSyncStatus(m.sync_status);
         setLastSyncedAt(m.last_synced_at);
@@ -303,6 +306,8 @@ export function useBlockTable(
           }
           return;
         }
+        metaRef.current = null;
+        setMetaState(null);
         setError(err instanceof Error ? err.message : 'Ошибка загрузки метаданных блока');
         setLoading(false);
       });
@@ -312,8 +317,9 @@ export function useBlockTable(
 
   const executeFetch = useCallback(
     async (mode: 'initial' | 'silent_refresh') => {
-      if (!blockId || !meta || meta.id !== blockId) return;
-      if (requestedView !== null && meta.active_view !== requestedView) return;
+      const currentMeta = metaRef.current;
+      if (!blockId || !currentMeta || currentMeta.id !== blockId) return;
+      if (requestedView !== null && currentMeta.active_view !== requestedView) return;
 
       activeAbortRef.current?.abort();
       // Always cancel any in-flight loadMore so loadingMore can never stay stuck true after requestSeq increments
@@ -340,8 +346,8 @@ export function useBlockTable(
 
       try {
         const metaPromise =
-          mode === 'silent_refresh' && meta.dynamic_columns
-            ? fetchBlockMeta(blockId, controller.signal, meta.active_view ?? requestedView).catch(
+          mode === 'silent_refresh' && currentMeta.dynamic_columns
+            ? fetchBlockMeta(blockId, controller.signal, currentMeta.active_view ?? requestedView).catch(
                 () => null,
               )
             : Promise.resolve(null);
@@ -350,7 +356,7 @@ export function useBlockTable(
           fetchBlockRows(
             blockId,
             {
-              view: meta.active_view ?? undefined,
+              view: currentMeta.active_view ?? undefined,
               global_search: gs || undefined,
               filters: flt,
               custom_filters: cflt,
@@ -365,10 +371,13 @@ export function useBlockTable(
         if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
 
         if (freshMeta && freshMeta.id === blockId) {
-          const prevSig = meta.columns.map((c) => `${c.key}:${c.label}`).join('|');
+          const prevSig = currentMeta.columns.map((c) => `${c.key}:${c.label}`).join('|');
           const nextSig = freshMeta.columns.map((c) => `${c.key}:${c.label}`).join('|');
           if (prevSig !== nextSig) {
-            setMeta(freshMeta);
+            metaRef.current = freshMeta;
+            setMetaState((prev) =>
+              prev && prev.key === metaRequestKey ? { key: prev.key, meta: freshMeta } : prev,
+            );
           }
         }
 
@@ -443,14 +452,27 @@ export function useBlockTable(
         }
       }
     },
-    [blockId, meta, requestedView],
+    [blockId, metaRequestKey, requestedView],
   );
 
-  // Trigger fresh server query whenever block meta, search, filters, custom filters, or sort change
+  // Trigger fresh server query whenever block/view metadata loads or search/filters/sort change.
+  // Depends on metaLoadToken rather than meta object identity so silent_refresh dynamic column updates
+  // do not trigger a redundant full 'initial' refetch.
   useEffect(() => {
-    if (!blockId || !meta || meta.id !== blockId) return;
+    const currentMeta = metaRef.current;
+    if (!blockId || !currentMeta || currentMeta.id !== blockId) return;
+    if (requestedView !== null && currentMeta.active_view !== requestedView) return;
     void executeFetch('initial');
-  }, [blockId, meta, debouncedSearch, filters, debouncedCustomFilters, sort, executeFetch]);
+  }, [
+    blockId,
+    requestedView,
+    metaLoadToken,
+    debouncedSearch,
+    filters,
+    debouncedCustomFilters,
+    sort,
+    executeFetch,
+  ]);
 
   const executeFetchRef = useRef(executeFetch);
   executeFetchRef.current = executeFetch;
@@ -471,7 +493,12 @@ export function useBlockTable(
     }
     coalesceTimerRef.current = window.setTimeout(() => {
       coalesceTimerRef.current = null;
-      if (interactionLockedRef.current || hasTextSelectionInsideTable()) {
+      if (
+        !autoUpdateRef.current ||
+        interactionLockedRef.current ||
+        document.visibilityState === 'hidden' ||
+        hasTextSelectionInsideTable()
+      ) {
         pendingUpdateRef.current = true;
         setPendingUpdate(true);
         return;
@@ -550,9 +577,12 @@ export function useBlockTable(
     };
   }, [blockId, clearActionHold]);
 
-  // Safety-net periodic sync ONLY when SSE is not live (connecting / reconnecting)
+  // Safety-net periodic sync ONLY when SSE is not live (connecting / reconnecting).
+  // Keyed on boolean isSseLive so transitions between 'connecting' and 'reconnecting'
+  // never reset the 30-second fallback interval.
+  const isSseLive = sseState === 'live';
   useEffect(() => {
-    if (!blockId || sseState === 'live') return;
+    if (!blockId || isSseLive) return;
 
     const fallbackTimer = window.setInterval(() => {
       if (
@@ -566,7 +596,7 @@ export function useBlockTable(
     }, FALLBACK_POLL_MS);
 
     return () => window.clearInterval(fallbackTimer);
-  }, [blockId, sseState]);
+  }, [blockId, isSseLive]);
 
   const loadMore = useCallback(() => {
     if (
@@ -610,8 +640,21 @@ export function useBlockTable(
         if (controller.signal.aborted || expectedSeq !== requestSeqRef.current) return;
         const pk = res.pk_column;
         setRows((prev) => {
-          const seen = new Set(prev.map((r) => String(r[pk])));
-          const appended = res.rows.filter((r) => !seen.has(String(r[pk])));
+          const seen = new Set<string>();
+          for (const r of prev) {
+            const pkVal = r[pk];
+            if (pkVal !== null && pkVal !== undefined && pkVal !== '') {
+              seen.add(String(pkVal));
+            }
+          }
+          const appended = res.rows.filter((r) => {
+            const pkVal = r[pk];
+            if (pkVal === null || pkVal === undefined || pkVal === '') return true;
+            const key = String(pkVal);
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
           return appended.length > 0 ? [...prev, ...appended] : prev;
         });
         if (typeof res.filtered_total === 'number') {
@@ -702,15 +745,20 @@ export function useBlockTable(
   );
 
   const toggleAutoUpdate = useCallback(() => {
-    setAutoUpdateEnabled((prev) => {
-      const next = !prev;
-      autoUpdateRef.current = next;
-      if (next && pendingUpdateRef.current && !interactionLockedRef.current) {
-        void executeFetch('silent_refresh');
+    const next = !autoUpdateRef.current;
+    autoUpdateRef.current = next;
+    setAutoUpdateEnabled(next);
+    if (!next) {
+      if (coalesceTimerRef.current !== null) {
+        window.clearTimeout(coalesceTimerRef.current);
+        coalesceTimerRef.current = null;
       }
-      return next;
-    });
-  }, [executeFetch]);
+      return;
+    }
+    if (pendingUpdateRef.current && !interactionLockedRef.current) {
+      void executeFetchRef.current('silent_refresh');
+    }
+  }, []);
 
   const manualRefresh = useCallback(() => {
     void executeFetch('silent_refresh');

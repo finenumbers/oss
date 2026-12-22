@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   fetchAuthStatus,
   fetchBlocks,
@@ -34,6 +34,10 @@ export const App: React.FC = () => {
 
   const [blocks, setBlocks] = useState<BlockSummary[]>([]);
   const [groups, setGroups] = useState<BlockGroupSummary[]>([]);
+  const blocksRef = useRef<BlockSummary[]>(blocks);
+  const groupsRef = useRef<BlockGroupSummary[]>(groups);
+  blocksRef.current = blocks;
+  groupsRef.current = groups;
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [settingsModalGroupId, setSettingsModalGroupId] = useState<string | null>(null);
@@ -215,29 +219,37 @@ export const App: React.FC = () => {
   }, [authPhase]);
 
   // Synchronize active block & logical view with browser Back/Forward and manual hash edits
+  const hasBlocks = blocks.length > 0;
   useEffect(() => {
-    if (authPhase !== 'authenticated' || blocks.length === 0) return;
+    if (authPhase !== 'authenticated' || !hasBlocks) return;
 
     const syncFromHash = () => {
+      const currentBlocks = blocksRef.current;
+      const currentGroups = groupsRef.current;
+      if (currentBlocks.length === 0) return;
+
       const parsed = parseLocationHash(window.location.hash);
       if (parsed.kind === 'settings') {
-        const matchedBlock = blocks.find((b) => b.group_id === parsed.groupId);
-        const matchedGroup = groups.find((g) => g.id === parsed.groupId);
+        const matchedBlock = currentBlocks.find((b) => b.group_id === parsed.groupId);
+        const matchedGroup = currentGroups.find((g) => g.id === parsed.groupId);
         if (matchedBlock) {
+          setImportModalOpen(false);
           setActiveBlockId(matchedBlock.id);
           setActiveViewId(null);
           setSettingsModalGroupId(matchedBlock.group_id);
           return;
         }
         if (matchedGroup) {
+          setImportModalOpen(false);
           setSettingsModalGroupId(matchedGroup.id);
           return;
         }
       }
       if (parsed.kind === 'block') {
-        const matched = blocks.find((b) => b.id === parsed.blockId);
+        const matched = currentBlocks.find((b) => b.id === parsed.blockId);
         if (matched) {
           setSettingsModalGroupId(null);
+          setImportModalOpen(false);
           setActiveBlockId(matched.id);
           setActiveViewId(parsed.viewId);
           return;
@@ -245,7 +257,8 @@ export const App: React.FC = () => {
       }
       if (parsed.kind === 'empty') {
         setSettingsModalGroupId(null);
-        setActiveBlockId(blocks[0].id);
+        setImportModalOpen(false);
+        setActiveBlockId(currentBlocks[0].id);
         setActiveViewId(null);
       }
     };
@@ -256,7 +269,7 @@ export const App: React.FC = () => {
       window.removeEventListener('hashchange', syncFromHash);
       window.removeEventListener('popstate', syncFromHash);
     };
-  }, [authPhase, blocks, groups]);
+  }, [authPhase, hasBlocks]);
 
   const handleAuthenticated = useCallback((username: string) => {
     setAuthUser(username);
@@ -288,6 +301,7 @@ export const App: React.FC = () => {
     (viewId: string) => {
       if (!activeBlockId) return;
       const normalized = viewId || null;
+      setImportModalOpen(false);
       setActiveViewId(normalized);
       const nextHash = formatBlockHash(activeBlockId, normalized);
       if (window.location.hash !== nextHash) {
@@ -360,6 +374,10 @@ export const App: React.FC = () => {
     }
   }, [authPhase, activeBlockId, activeViewId, table.meta]);
 
+  const { runAction: runTableAction } = table;
+  const customMonth = table.customFilters.month;
+  const customNode = table.customFilters.node;
+
   const handleRunAction = useCallback(
     (action: ActionSpec) => {
       if (action.confirm && !window.confirm(action.confirm)) {
@@ -368,15 +386,15 @@ export const App: React.FC = () => {
       let payload: Record<string, unknown> | undefined;
       if (action.id === 'recalculate') {
         const nextPayload: Record<string, unknown> = {};
-        if (table.customFilters.month) nextPayload.month = table.customFilters.month;
-        if (table.customFilters.node) nextPayload.node = table.customFilters.node;
+        if (customMonth) nextPayload.month = customMonth;
+        if (customNode) nextPayload.node = customNode;
         if (Object.keys(nextPayload).length > 0) {
           payload = nextPayload;
         }
       }
-      void table.runAction(action.id, payload);
+      void runTableAction(action.id, payload);
     },
-    [table],
+    [customMonth, customNode, runTableAction],
   );
 
   if (authPhase === 'checking') {
@@ -434,7 +452,7 @@ export const App: React.FC = () => {
       <div className="oss-workspace">
         {blocks.length === 0 ? (
           <EmptyWorkspace apiHealthy={apiHealthy} error={bootError} />
-        ) : table.meta ? (
+        ) : table.meta && table.meta.id === activeBlockId ? (
           <>
             <Toolbar
               meta={table.meta}

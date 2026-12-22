@@ -369,6 +369,12 @@ input {
   color: #991b1b;
 }
 
+.oss-toolbar-toggle.tone-warning.is-active {
+  border-color: #d97706;
+  background: #fffbeb;
+  color: #92400e;
+}
+
 .oss-toolbar-toggle-input {
   margin: 0;
   width: 13px;
@@ -379,6 +385,10 @@ input {
 
 .oss-toolbar-toggle.tone-danger .oss-toolbar-toggle-input {
   accent-color: #dc2626;
+}
+
+.oss-toolbar-toggle.tone-warning .oss-toolbar-toggle-input {
+  accent-color: #d97706;
 }
 
 .oss-toolbar-toggle-label {
@@ -408,6 +418,18 @@ input {
 }
 
 .oss-toggle-badge.tone-danger.is-zero {
+  background: #f1f5f9;
+  color: #64748b;
+  border-color: #cbd5e1;
+}
+
+.oss-toggle-badge.tone-warning {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+}
+
+.oss-toggle-badge.tone-warning.is-zero {
   background: #f1f5f9;
   color: #64748b;
   border-color: #cbd5e1;
@@ -708,15 +730,20 @@ input {
   align-items: center;
   gap: 4px;
   height: 20px;
-  padding: 0 5px 0 6px;
+  padding: 0 4px 0 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--bg-chip);
   font-size: var(--font-size-sm);
   max-width: 240px;
-  white-space: nowrap;
+  min-width: 0;
+}
+
+.oss-chip-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .oss-chip-key {
@@ -725,6 +752,7 @@ input {
 }
 
 .oss-chip button {
+  flex-shrink: 0;
   border: 0;
   background: transparent;
   padding: 0 2px;
@@ -758,6 +786,7 @@ input {
   overflow: auto;
   position: relative;
   background: var(--bg-surface);
+  contain: layout style;
 }
 
 .oss-table {
@@ -869,6 +898,10 @@ input {
   color: var(--accent);
 }
 
+.oss-tr {
+  height: var(--table-row-height);
+}
+
 .oss-tr:hover .oss-td {
   background: #f5f8fd;
 }
@@ -882,6 +915,17 @@ input {
 
 .oss-tr.is-tone-danger:hover .oss-td {
   background: #fee2e2;
+}
+
+.oss-tr.is-tone-warning .oss-td {
+  background: #fffbeb;
+  color: #92400e;
+  border-bottom-color: #fde68a;
+  border-right-color: #fef3c7;
+}
+
+.oss-tr.is-tone-warning:hover .oss-td {
+  background: #fef3c7;
 }
 
 .oss-tr.is-tone-muted .oss-td {
@@ -938,6 +982,14 @@ input {
 
 .oss-td:last-child {
   border-right: 0;
+}
+
+.oss-virtual-spacer td {
+  padding: 0;
+  border: 0;
+  margin: 0;
+  background: transparent;
+  pointer-events: none;
 }
 
 .oss-td.align-right,
@@ -1806,9 +1858,9 @@ dialog.oss-settings-dialog::backdrop {
 }
 
 .oss-settings-list-del:hover {
-  border-color: var(--danger);
-  color: var(--danger);
-  background: var(--bg-danger-subtle, #fef2f2);
+  border-color: var(--status-error);
+  color: var(--status-error);
+  background: #fef2f2;
 }
 
 .oss-settings-list-actions {

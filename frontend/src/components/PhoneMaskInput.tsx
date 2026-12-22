@@ -9,13 +9,46 @@ interface PhoneMaskInputProps {
 const EMPTY_MASK = '__________';
 const WILD_CHAR_RE = /[\s_*xXхХ]/;
 
-function normalizeMask(raw: string): string[] {
+export function normalizePhoneMask(raw: string): string[] {
   const padded = (raw || '').padEnd(10, '_').slice(0, 10);
   return padded.split('').map((ch) => (ch >= '0' && ch <= '9' ? ch : '_'));
 }
 
+export function applyPhoneMaskPaste(
+  currentDigits: readonly string[],
+  index: number,
+  rawText: string,
+): { digits: string[]; nextFocusIndex: number } | null {
+  const raw = rawText.trim();
+  if (!raw) return null;
+
+  // Support pasting full phones (+7/8 916 123-45-67) or partial masks with '_', '*', 'X', 'Х'
+  const normalizedWilds = raw.replace(/[*xXхХ]/g, '_');
+  const onlyDigitsAndWild = normalizedWilds.replace(/[^0-9_]/g, '');
+  if (!onlyDigitsAndWild) return null;
+
+  let chars = onlyDigitsAndWild.split('');
+  let startPos = Math.max(0, Math.min(9, index));
+
+  if (chars.length === 11 && (chars[0] === '7' || chars[0] === '8')) {
+    chars = chars.slice(1);
+    startPos = 0;
+  } else if (chars.length >= 10) {
+    startPos = 0;
+  }
+
+  const next = [...currentDigits];
+  let pos = startPos;
+  for (const ch of chars) {
+    if (pos > 9) break;
+    next[pos] = ch;
+    pos += 1;
+  }
+  return { digits: next, nextFocusIndex: Math.min(pos, 9) };
+}
+
 export function formatPhoneMaskChip(mask: string): string {
-  const d = normalizeMask(mask);
+  const d = normalizePhoneMask(mask);
   return `(${d[0]}${d[1]}${d[2]}) ${d[3]}${d[4]}${d[5]}-${d[6]}${d[7]}-${d[8]}${d[9]}`;
 }
 
@@ -25,7 +58,7 @@ export function hasActivePhoneMask(mask: string | undefined): boolean {
 
 export const PhoneMaskInput: React.FC<PhoneMaskInputProps> = ({ value, onChange, label }) => {
   const inputsRef = useRef<Array<HTMLInputElement | null>>([]);
-  const digits = normalizeMask(value);
+  const digits = normalizePhoneMask(value);
   // Keep synchronous ref so rapid sequential input/fill events before React re-renders never lose digits
   const digitsRef = useRef<string[]>(digits);
   const lastPropRef = useRef<string>(value);
@@ -73,9 +106,7 @@ export const PhoneMaskInput: React.FC<PhoneMaskInputProps> = ({ value, onChange,
 
     const cleaned = raw.replace(/[^0-9]/g, '');
     if (!cleaned) {
-      const next = [...digitsRef.current];
-      next[index] = '_';
-      emit(next);
+      // Ignore stray non-digit characters without wiping an already-filled box.
       return;
     }
 
@@ -89,6 +120,10 @@ export const PhoneMaskInput: React.FC<PhoneMaskInputProps> = ({ value, onChange,
   };
 
   const handleKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+
     // Allow overwriting an already-filled selected box with the exact same digit:
     // collapse selection to the end so the browser appends -> triggers onChange cleanly once.
     if (e.key >= '0' && e.key <= '9') {
@@ -155,38 +190,20 @@ export const PhoneMaskInput: React.FC<PhoneMaskInputProps> = ({ value, onChange,
     if (e.key === 'End') {
       e.preventDefault();
       focusBox(9);
+      return;
+    }
+
+    if (e.key.length === 1) {
+      e.preventDefault();
     }
   };
 
   const handlePaste = (index: number, e: React.ClipboardEvent<HTMLInputElement>) => {
     e.preventDefault();
-    const raw = e.clipboardData.getData('text').trim();
-    if (!raw) return;
-
-    // Support pasting full phones (+7/8 916 123-45-67) or partial masks with '_', '*', 'X', 'Х'
-    const normalizedWilds = raw.replace(/[*xXхХ]/g, '_');
-    const onlyDigitsAndWild = normalizedWilds.replace(/[^0-9_]/g, '');
-    if (!onlyDigitsAndWild) return;
-
-    let chars = onlyDigitsAndWild.split('');
-    if (
-      index === 0 &&
-      chars.length === 11 &&
-      (chars[0] === '7' || chars[0] === '8') &&
-      chars.every((c) => c !== '_')
-    ) {
-      chars = chars.slice(1);
-    }
-
-    const next = [...digitsRef.current];
-    let pos = index;
-    for (const ch of chars) {
-      if (pos > 9) break;
-      next[pos] = ch;
-      pos += 1;
-    }
-    emit(next);
-    focusBox(Math.min(pos, 9));
+    const applied = applyPhoneMaskPaste(digitsRef.current, index, e.clipboardData.getData('text'));
+    if (!applied) return;
+    emit(applied.digits);
+    focusBox(applied.nextFocusIndex);
   };
 
   const renderBox = (idx: number) => {
@@ -239,7 +256,10 @@ export const PhoneMaskInput: React.FC<PhoneMaskInputProps> = ({ value, onChange,
         <button
           type="button"
           className="oss-phone-clear"
-          onClick={() => emit(normalizeMask(''))}
+          onClick={() => {
+            emit(normalizePhoneMask(''));
+            focusBox(0);
+          }}
           title="Очистить номер"
           aria-label="Очистить маску номера"
         >

@@ -34,6 +34,7 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --font-size-base: 12px;
   --font-size-sm: 11px;
+  --font-size-xs: 10px;
   --table-row-height: 20px;
   --sidebar-min-width: 148px;
   --sidebar-max-width: 220px;
