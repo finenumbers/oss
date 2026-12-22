@@ -374,6 +374,10 @@ ToolbarBadgesLoader = Callable[
     Awaitable[dict[str, int]],
 ]
 ToolbarOptionsLoader = Callable[..., Awaitable[dict[str, list[dict[str, Any]]]]]
+ScopedTotalCountLoader = Callable[
+    [asyncpg.Connection, "BlockDefinition", dict[str, Any]],
+    Awaitable[int | None],
+]
 
 
 @functools.lru_cache(maxsize=128)
@@ -418,6 +422,7 @@ class BlockViewSpec:
     description: str | None = None
     row_highlights: tuple[RowHighlightSpec, ...] | None = None
     scope_where_builder: ExtraWhereBuilder | None = None
+    scoped_total_count_loader: ScopedTotalCountLoader | None = None
     toolbar_options_loader: ToolbarOptionsLoader | None = None
     global_search_columns: tuple[str, ...] | None = None
     global_search_extra_columns: tuple[str, ...] | None = None
@@ -497,6 +502,7 @@ class BlockDefinition:
     row_gap: RowGapSpec | None = None
     row_highlights: tuple[RowHighlightSpec, ...] = ()
     scope_where_builder: ExtraWhereBuilder | None = None
+    scoped_total_count_loader: ScopedTotalCountLoader | None = None
     extra_where_builder: ExtraWhereBuilder | None = None
     sort_column_overrides: dict[str, str] = field(default_factory=dict)
     collector: CollectorSpec | None = None
@@ -722,6 +728,11 @@ class BlockDefinition:
                 selected.scope_where_builder
                 if selected.scope_where_builder is not None
                 else self.scope_where_builder
+            ),
+            scoped_total_count_loader=(
+                selected.scoped_total_count_loader
+                if selected.scoped_total_count_loader is not None
+                else (self.scoped_total_count_loader if same_table else None)
             ),
             toolbar_options_loader=(
                 selected.toolbar_options_loader

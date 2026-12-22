@@ -10,6 +10,7 @@ from app.core.block_contract import (
     AddParamFn,
     BlockDefinition,
     ExtraWhereBuilder,
+    ScopedTotalCountLoader,
     ToolbarControlSpec,
     ToolbarOptionsLoader,
     quote_ident,
@@ -536,5 +537,125 @@ def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
             MONTH_CONTROL_ID: month_options,
             NODE_CONTROL_ID: node_options,
         }
+
+    return _load
+
+
+def make_smg_scoped_total_count_loader(view_key: str) -> ScopedTotalCountLoader:
+    """Create a fast lookup loader returning exact `(month, node)` counts from `block_smg_cdr.monthly_node_stats`."""
+
+    async def _load(
+        conn: asyncpg.Connection,
+        _block: BlockDefinition,
+        custom_filters: dict[str, Any],
+    ) -> int | None:
+        _, _, month_key = parse_month_key(custom_filters.get(MONTH_CONTROL_ID))
+        raw_node = custom_filters.get(NODE_CONTROL_ID)
+        node_val = str(raw_node).strip() if raw_node is not None else ""
+
+        if view_key in (VIEW_KEY_RAW, VIEW_KEY_DETAILS):
+            if node_val in (ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE):
+                return 0
+            if node_val:
+                resolved_marker: str | None = node_val
+            else:
+                resolved_marker = await conn.fetchval(
+                    """
+                    SELECT COALESCE(
+                        (
+                            SELECT source_marker
+                            FROM block_smg_cdr.sources
+                            ORDER BY sort_order ASC, node_name ASC
+                            LIMIT 1
+                        ),
+                        (
+                            SELECT source_marker
+                            FROM block_smg_cdr.monthly_node_stats
+                            WHERE view_key = $1 AND source_marker <> '' AND row_count > 0
+                            ORDER BY source_marker ASC
+                            LIMIT 1
+                        )
+                    )
+                    """,
+                    view_key,
+                )
+                if not resolved_marker:
+                    return 0
+
+            row = await conn.fetchrow(
+                """
+                SELECT
+                    (
+                        SELECT row_count
+                        FROM block_smg_cdr.monthly_node_stats
+                        WHERE view_key = $1 AND month_key = $2 AND source_marker = $3
+                    ) AS cnt,
+                    EXISTS(
+                        SELECT 1 FROM block_smg_cdr.monthly_node_stats WHERE view_key = $1
+                    ) AS has_any
+                """,
+                view_key,
+                month_key,
+                resolved_marker,
+            )
+            if row is None:
+                return None
+            if row["cnt"] is not None:
+                return int(row["cnt"])
+            if row["has_any"]:
+                return 0
+            return None
+
+        if view_key == VIEW_KEY_FILES:
+            has_any = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM block_smg_cdr.monthly_node_stats WHERE view_key = $1)",
+                VIEW_KEY_FILES,
+            )
+            if not has_any:
+                return None
+            if node_val == UNASSIGNED_NODE_VALUE:
+                val = await conn.fetchval(
+                    """
+                    SELECT COALESCE(SUM(m.row_count), 0)::bigint
+                    FROM block_smg_cdr.monthly_node_stats m
+                    LEFT JOIN block_smg_cdr.sources s
+                      ON s.source_marker = m.source_marker
+                    WHERE m.view_key = $1
+                      AND m.month_key = $2
+                      AND s.source_marker IS NULL
+                    """,
+                    VIEW_KEY_FILES,
+                    month_key,
+                )
+                return int(val or 0)
+            if node_val and node_val != ALL_FILES_NODE_VALUE:
+                val = await conn.fetchval(
+                    """
+                    SELECT COALESCE(
+                        (
+                            SELECT row_count
+                            FROM block_smg_cdr.monthly_node_stats
+                            WHERE view_key = $1 AND month_key = $2 AND source_marker = $3
+                        ),
+                        0
+                    )::bigint
+                    """,
+                    VIEW_KEY_FILES,
+                    month_key,
+                    node_val,
+                )
+                return int(val or 0)
+            val = await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_smg_cdr.monthly_node_stats
+                WHERE view_key = $1 AND month_key = $2
+                """,
+                VIEW_KEY_FILES,
+                month_key,
+            )
+            return int(val or 0)
+
+        return None
 
     return _load

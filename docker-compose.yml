@@ -3,6 +3,9 @@ services:
     image: postgres:16-alpine
     container_name: finenumbers-oss-postgres
     restart: unless-stopped
+    shm_size: 256m
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-finenumbers_oss}
       POSTGRES_USER: ${POSTGRES_USER:-oss}
@@ -15,6 +18,30 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_DB_CPUS:-2.0}"
+          memory: "${OSS_DB_MEMORY:-2g}"
+    networks:
+      - oss_net
+
+  spool-init:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    container_name: finenumbers-oss-spool-init
+    user: "0:0"
+    restart: "no"
+    command: ["sh", "-c", "mkdir -p /var/lib/oss/cdr_spool && chown -R 10001:10001 /var/lib/oss/cdr_spool"]
+    volumes:
+      - cdr_spool:/var/lib/oss/cdr_spool
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: "128m"
     networks:
       - oss_net
 
@@ -25,6 +52,8 @@ services:
       target: ${OSS_BACKEND_TARGET:-dev}
     container_name: finenumbers-oss-backend
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:-oss_dev_password}@db:5432/${POSTGRES_DB:-finenumbers_oss}
       OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
@@ -34,6 +63,7 @@ services:
       OSS_SSE_HEARTBEAT_SECONDS: ${OSS_SSE_HEARTBEAT_SECONDS:-20.0}
       OSS_SSE_MAX_CONNECTIONS: ${OSS_SSE_MAX_CONNECTIONS:-200}
       OSS_DB_COMMAND_TIMEOUT: ${OSS_DB_COMMAND_TIMEOUT:-30.0}
+      OSS_STATS_CACHE_TTL_SECONDS: ${OSS_STATS_CACHE_TTL_SECONDS:-15.0}
       OSS_XLSX_EXPORT_MAX_ROWS: ${OSS_XLSX_EXPORT_MAX_ROWS:-500000}
       OSS_XLSX_EXPORT_TIMEOUT_SECONDS: ${OSS_XLSX_EXPORT_TIMEOUT_SECONDS:-300.0}
       OSS_XLSX_EXPORT_MAX_CONCURRENCY: ${OSS_XLSX_EXPORT_MAX_CONCURRENCY:-2}
@@ -60,6 +90,12 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_BACKEND_CPUS:-2.0}"
+          memory: "${OSS_BACKEND_MEMORY:-1g}"
     networks:
       - oss_net
 
@@ -71,6 +107,8 @@ services:
     container_name: finenumbers-oss-worker
     command: ["python", "-m", "app.worker"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:-oss_dev_password}@db:5432/${POSTGRES_DB:-finenumbers_oss}
       OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
@@ -90,6 +128,19 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.stat('/tmp/oss_worker_heartbeat').st_mtime < 60"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_WORKER_CPUS:-2.0}"
+          memory: "${OSS_WORKER_MEMORY:-2g}"
     networks:
       - oss_net
 
@@ -101,6 +152,8 @@ services:
     container_name: finenumbers-oss-ftp
     command: ["python", "-m", "blocks.rtu_cdr.ftp_server"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:-oss_dev_password}@db:5432/${POSTGRES_DB:-finenumbers_oss}
       OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
@@ -121,6 +174,19 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, socket; s = socket.create_connection(('127.0.0.1', int(os.environ.get('OSS_FTP_PORT', '2233'))), timeout=2); data = s.recv(64); s.sendall(b'QUIT\\r\\n'); s.close(); assert data.startswith(b'220')"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_FTP_CPUS:-0.5}"
+          memory: "${OSS_FTP_MEMORY:-256m}"
     networks:
       - oss_net
 
@@ -130,11 +196,26 @@ services:
       dockerfile: Dockerfile
     container_name: finenumbers-oss-web
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
     ports:
       - "${OSS_HTTP_PORT:-8080}:80"
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/index.html"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_WEB_CPUS:-0.5}"
+          memory: "${OSS_WEB_MEMORY:-256m}"
     networks:
       - oss_net
 

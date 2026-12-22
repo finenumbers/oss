@@ -847,6 +847,9 @@ class MultiAccountFtpService:
             level=getattr(logging, settings.oss_log_level.upper(), logging.INFO),
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         )
+        # Keep pyftpdlib's per-connection chatter at WARNING so periodic healthchecks don't spam logs;
+        # all real logins, uploads, failures, and bans are logged by oss.ftp_receiver at INFO/WARNING.
+        logging.getLogger("pyftpdlib").setLevel(logging.WARNING)
         self._loop = asyncio.get_running_loop()
         await self.db.connect()
         await self._reload_all_configs()

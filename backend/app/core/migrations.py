@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 # Fixed PostgreSQL advisory lock namespace (int4) to serialize concurrent migrations
 # across backend and worker startups.
 MIGRATION_ADVISORY_LOCK_NS = 742_911
+CORE_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
 
 async def apply_directory_migrations(
@@ -83,6 +84,12 @@ async def sync_registered_blocks_db(
     `run_startup_hooks=True` (i.e. inside the isolated `worker` process without API query timeouts).
     """
     await ensure_settings_table(pool)
+    await apply_directory_migrations(
+        pool,
+        scope="core",
+        migrations_dir=CORE_MIGRATIONS_DIR,
+        ensure_schema="core",
+    )
     blocks_list = list(blocks)
     seen_migration_dirs: set[tuple[str, Path]] = set()
     for block in blocks_list:

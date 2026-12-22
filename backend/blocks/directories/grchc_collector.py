@@ -535,11 +535,15 @@ async def load_grchc_zips_into_db(
                     await conn.execute(
                         """
                         CREATE INDEX idx_grchc_loc_country_iso_stg ON block_directories.grchc_locations_staging (country_iso_code);
+                        CREATE INDEX idx_grchc_loc_country_name_stg ON block_directories.grchc_locations_staging (country_name);
+                        CREATE INDEX idx_grchc_loc_region_name_stg ON block_directories.grchc_locations_staging (region_name);
+                        CREATE INDEX idx_grchc_loc_city_name_stg ON block_directories.grchc_locations_staging (city_name);
                         CREATE INDEX idx_grchc_loc_country_trgm_stg ON block_directories.grchc_locations_staging USING gin (country_name gin_trgm_ops);
                         CREATE INDEX idx_grchc_loc_region_trgm_stg ON block_directories.grchc_locations_staging USING gin (region_name gin_trgm_ops);
                         CREATE INDEX idx_grchc_loc_city_trgm_stg ON block_directories.grchc_locations_staging USING gin (city_name gin_trgm_ops);
                         CREATE INDEX idx_grchc_asns_org_trgm_stg ON block_directories.grchc_asns_staging USING gin (as_org gin_trgm_ops);
                         CREATE INDEX idx_grchc_facets_col_cnt_stg ON block_directories.grchc_unfiltered_facets_staging (col_key, cnt DESC, val ASC);
+                        CREATE INDEX idx_grchc_facets_col_val_cnt_stg ON block_directories.grchc_unfiltered_facets_staging (col_key, val) INCLUDE (cnt);
                         CREATE INDEX idx_grchc_facets_val_trgm_stg ON block_directories.grchc_unfiltered_facets_staging USING gin (val gin_trgm_ops);
                         """,
                         timeout=GRCHC_BULK_TIMEOUT_SECONDS,
@@ -612,11 +616,15 @@ async def load_grchc_zips_into_db(
                         ALTER INDEX block_directories.grchc_locations_staging_pkey RENAME TO grchc_locations_pkey;
                         ALTER INDEX block_directories.grchc_asns_staging_pkey RENAME TO grchc_asns_pkey;
                         ALTER INDEX block_directories.idx_grchc_loc_country_iso_stg RENAME TO idx_grchc_loc_country_iso;
+                        ALTER INDEX block_directories.idx_grchc_loc_country_name_stg RENAME TO idx_grchc_loc_country_name;
+                        ALTER INDEX block_directories.idx_grchc_loc_region_name_stg RENAME TO idx_grchc_loc_region_name;
+                        ALTER INDEX block_directories.idx_grchc_loc_city_name_stg RENAME TO idx_grchc_loc_city_name;
                         ALTER INDEX block_directories.idx_grchc_loc_country_trgm_stg RENAME TO idx_grchc_loc_country_trgm;
                         ALTER INDEX block_directories.idx_grchc_loc_region_trgm_stg RENAME TO idx_grchc_loc_region_trgm;
                         ALTER INDEX block_directories.idx_grchc_loc_city_trgm_stg RENAME TO idx_grchc_loc_city_trgm;
                         ALTER INDEX block_directories.idx_grchc_asns_org_trgm_stg RENAME TO idx_grchc_asns_org_trgm;
                         ALTER INDEX block_directories.idx_grchc_facets_col_cnt_stg RENAME TO idx_grchc_facets_col_cnt;
+                        ALTER INDEX block_directories.idx_grchc_facets_col_val_cnt_stg RENAME TO idx_grchc_facets_col_val_cnt;
                         ALTER INDEX block_directories.idx_grchc_facets_val_trgm_stg RENAME TO idx_grchc_facets_val_trgm;
                         ALTER INDEX block_directories.idx_grchc_ip_network_spgist_stg RENAME TO idx_grchc_ip_network_spgist;
                         ALTER INDEX block_directories.idx_grchc_ip_geoname_stg RENAME TO idx_grchc_ip_geoname;

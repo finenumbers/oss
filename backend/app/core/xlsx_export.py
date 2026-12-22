@@ -136,6 +136,8 @@ async def export_block_to_xlsx(
         req.filters,
         req.custom_filters,
     )
+    scope_where_sql, scope_params = query_engine._build_scope_where(block, req.custom_filters)
+    is_unfiltered_scope = where_sql == scope_where_sql and params == scope_params
 
     max_rows = min(max(int(settings.oss_xlsx_export_max_rows), 1), EXCEL_MAX_DATA_ROWS)
     export_timeout = max(float(settings.oss_xlsx_export_timeout_seconds), 30.0)
@@ -153,17 +155,38 @@ async def export_block_to_xlsx(
         )
         async with pool.acquire() as conn:
             state_row = await conn.fetchrow(
-                "SELECT row_count_estimate FROM core.block_state WHERE block_id = $1",
+                "SELECT data_version, row_count_estimate FROM core.block_state WHERE block_id = $1",
                 block.id,
             )
-            cached_total = int(state_row["row_count_estimate"]) if state_row and state_row["row_count_estimate"] else 0
+            raw_version = state_row.get("data_version") if state_row else None
+            data_version = int(raw_version) if raw_version is not None else 0
+            raw_est = state_row.get("row_count_estimate") if state_row else None
+            cached_total = int(raw_est) if raw_est else 0
             use_cached = (
                 block.use_cached_total_count
                 and cached_total > 0
                 and block.scope_where_builder is None
             )
 
-            if where_sql:
+            if is_unfiltered_scope and block.scoped_total_count_loader is not None:
+                scoped_total = await query_engine.get_scoped_total_count(
+                    pool,
+                    conn,
+                    block,
+                    req.custom_filters,
+                    data_version,
+                )
+                if scoped_total is not None:
+                    total_to_export = scoped_total
+                else:
+                    total_to_export = int(
+                        await conn.fetchval(
+                            f"SELECT COUNT(*) FROM {block.qualified_table} {where_sql}",
+                            *params,
+                            timeout=export_timeout,
+                        )
+                    )
+            elif where_sql:
                 cached_filtered = await query_engine._try_cached_single_column_count(conn, block, count_probe_req)
                 if cached_filtered is not None:
                     total_to_export = cached_filtered

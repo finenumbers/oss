@@ -44,11 +44,38 @@ services:
       timeout: 3s
       retries: 10
       start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_DB_CPUS:-2.0}"
+          memory: "${OSS_DB_MEMORY:-2g}"
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "5"
+    networks:
+      - oss_internal
+
+  spool-init:
+    image: ghcr.io/finenumbers/oss-backend:${OSS_IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: finenumbers-oss-spool-init
+    user: "0:0"
+    restart: "no"
+    command: ["sh", "-c", "mkdir -p /var/lib/oss/cdr_spool && chown -R 10001:10001 /var/lib/oss/cdr_spool"]
+    volumes:
+      - oss_cdr_spool:/var/lib/oss/cdr_spool
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: "128m"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     networks:
       - oss_internal
 
@@ -70,6 +97,7 @@ services:
       OSS_SSE_HEARTBEAT_SECONDS: ${OSS_SSE_HEARTBEAT_SECONDS:-20.0}
       OSS_SSE_MAX_CONNECTIONS: ${OSS_SSE_MAX_CONNECTIONS:-200}
       OSS_DB_COMMAND_TIMEOUT: ${OSS_DB_COMMAND_TIMEOUT:-30.0}
+      OSS_STATS_CACHE_TTL_SECONDS: ${OSS_STATS_CACHE_TTL_SECONDS:-15.0}
       OSS_XLSX_EXPORT_MAX_ROWS: ${OSS_XLSX_EXPORT_MAX_ROWS:-500000}
       OSS_XLSX_EXPORT_TIMEOUT_SECONDS: ${OSS_XLSX_EXPORT_TIMEOUT_SECONDS:-300.0}
       OSS_XLSX_EXPORT_MAX_CONCURRENCY: ${OSS_XLSX_EXPORT_MAX_CONCURRENCY:-2}
@@ -97,6 +125,11 @@ services:
       timeout: 3s
       retries: 5
       start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_BACKEND_CPUS:-2.0}"
+          memory: "${OSS_BACKEND_MEMORY:-1g}"
     logging:
       driver: json-file
       options:
@@ -134,6 +167,19 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.stat('/tmp/oss_worker_heartbeat').st_mtime < 60"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_WORKER_CPUS:-2.0}"
+          memory: "${OSS_WORKER_MEMORY:-2g}"
     logging:
       driver: json-file
       options:
@@ -172,6 +218,19 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, socket; s = socket.create_connection(('127.0.0.1', int(os.environ.get('OSS_FTP_PORT', '2233'))), timeout=2); data = s.recv(64); s.sendall(b'QUIT\\r\\n'); s.close(); assert data.startswith(b'220')"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_FTP_CPUS:-0.5}"
+          memory: "${OSS_FTP_MEMORY:-256m}"
     logging:
       driver: json-file
       options:
@@ -188,6 +247,8 @@ services:
     stop_grace_period: 15s
     security_opt:
       - no-new-privileges:true
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
     depends_on:
       backend:
         condition: service_healthy
@@ -197,6 +258,11 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_WEB_CPUS:-0.5}"
+          memory: "${OSS_WEB_MEMORY:-256m}"
     logging:
       driver: json-file
       options:

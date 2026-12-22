@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     oss_worker_max_concurrent_commands: int = 4
     oss_sync_commands_retention_days: int = 30
     oss_db_command_timeout: float = 30.0
+    oss_stats_cache_ttl_seconds: float = 15.0
+    oss_stats_cache_max_entries: int = 512
     oss_xlsx_export_max_rows: int = 500_000
     oss_xlsx_export_timeout_seconds: float = 300.0
     oss_xlsx_export_max_concurrency: int = 2

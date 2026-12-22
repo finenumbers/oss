@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import copy
+import json
 import math
+import time
+import weakref
+from collections import OrderedDict
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -22,6 +27,116 @@ PG_BIGINT_MIN = -(1 << 63)
 PG_BIGINT_MAX = (1 << 63) - 1
 MAX_QUERY_OFFSET = 100_000_000
 MAX_FACET_OFFSET = 10_000_000
+_CACHE_MISS = object()
+
+
+def _canonical_scope_key(
+    block: BlockDefinition,
+    custom_filters: dict[str, Any] | None,
+) -> tuple[tuple[str, str], ...]:
+    """Build a deterministic, filter-safe cache key from the block's scope controls."""
+    cflt = custom_filters or {}
+    scope_ids = sorted(tc.id for tc in block.toolbar_controls if tc.is_scope)
+    if scope_ids:
+        parts: list[tuple[str, str]] = []
+        has_empty_scope = False
+        for cid in scope_ids:
+            raw = cflt.get(cid)
+            val = str(raw).strip() if raw is not None else ""
+            if not val:
+                has_empty_scope = True
+            parts.append((cid, val))
+        if has_empty_scope:
+            # Include current UTC date when a scope defaults dynamically (e.g. current month)
+            parts.append(("__utc_date__", datetime.now(timezone.utc).strftime("%Y-%m-%d")))
+        return tuple(parts)
+    if not cflt:
+        return ()
+    return (("__raw__", json.dumps(cflt, sort_keys=True, default=str)),)
+
+
+class _ScopedStatsCache:
+    """Bounded per-pool TTL + data_version LRU cache for scoped stats (`monthly_*_stats`)."""
+
+    def __init__(self) -> None:
+        self._pool_buckets: weakref.WeakKeyDictionary[
+            Any, OrderedDict[tuple[Any, ...], tuple[float, Any]]
+        ] = weakref.WeakKeyDictionary()
+        self._fallback_buckets: dict[int, OrderedDict[tuple[Any, ...], tuple[float, Any]]] = {}
+
+    def _bucket_for(
+        self,
+        pool: Any,
+        *,
+        create: bool = False,
+    ) -> OrderedDict[tuple[Any, ...], tuple[float, Any]] | None:
+        try:
+            bucket = self._pool_buckets.get(pool)
+            if bucket is None and create:
+                bucket = OrderedDict()
+                self._pool_buckets[pool] = bucket
+            return bucket
+        except TypeError:
+            pid = id(pool)
+            bucket = self._fallback_buckets.get(pid)
+            if bucket is None and create:
+                bucket = OrderedDict()
+                self._fallback_buckets[pid] = bucket
+            return bucket
+
+    def get(self, pool: Any, key: tuple[Any, ...]) -> Any:
+        bucket = self._bucket_for(pool, create=False)
+        if bucket is None:
+            return _CACHE_MISS
+        entry = bucket.get(key)
+        if entry is None:
+            return _CACHE_MISS
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            bucket.pop(key, None)
+            return _CACHE_MISS
+        bucket.move_to_end(key)
+        return value
+
+    def set(
+        self,
+        pool: Any,
+        key: tuple[Any, ...],
+        value: Any,
+        *,
+        ttl_seconds: float,
+        max_entries: int,
+    ) -> None:
+        if ttl_seconds <= 0:
+            return
+        bucket = self._bucket_for(pool, create=True)
+        assert bucket is not None
+        bucket[key] = (time.monotonic() + ttl_seconds, value)
+        bucket.move_to_end(key)
+        cap = max(16, int(max_entries))
+        while len(bucket) > cap:
+            bucket.popitem(last=False)
+
+    def invalidate(self, pool: Any | None = None, block_id: str | None = None) -> None:
+        if pool is not None:
+            bucket = self._bucket_for(pool, create=False)
+            if bucket is None:
+                return
+            if block_id is None:
+                bucket.clear()
+            else:
+                for key in [k for k in bucket if len(k) > 1 and k[1] == block_id]:
+                    bucket.pop(key, None)
+            return
+
+        if block_id is None:
+            self._pool_buckets.clear()
+            self._fallback_buckets.clear()
+            return
+
+        for bucket in list(self._pool_buckets.values()) + list(self._fallback_buckets.values()):
+            for key in [k for k in bucket if len(k) > 1 and k[1] == block_id]:
+                bucket.pop(key, None)
 
 
 class QueryValidationError(ValueError):
@@ -192,6 +307,59 @@ def _serialize_value(value: Any) -> Any:
 
 class QueryEngine:
     """Strictly server-side SQL engine for dense OSS tables, mutual facets, and 100-row infinite scroll."""
+
+    def __init__(self) -> None:
+        self._stats_cache = _ScopedStatsCache()
+        self.stats_cache_hits: int = 0
+        self.stats_cache_misses: int = 0
+
+    def invalidate_stats_cache(
+        self,
+        pool: asyncpg.Pool | None = None,
+        block_id: str | None = None,
+    ) -> None:
+        """Invalidate cached `monthly_*_stats` counts and toolbar options (all or per-pool/block)."""
+        self._stats_cache.invalidate(pool=pool, block_id=block_id)
+
+    async def get_scoped_total_count(
+        self,
+        pool: asyncpg.Pool,
+        conn: asyncpg.Connection,
+        block: BlockDefinition,
+        custom_filters: dict[str, Any] | None,
+        data_version: int,
+    ) -> int | None:
+        """Resolve exact unfiltered count for the current scope via `scoped_total_count_loader` + TTL/version cache."""
+        loader = block.scoped_total_count_loader
+        if loader is None:
+            return None
+
+        ttl = float(settings.oss_stats_cache_ttl_seconds)
+        cacheable = ttl > 0 and data_version > 0
+        scope_key = _canonical_scope_key(block, custom_filters)
+        cache_key = ("scoped_total", block.id, block.table_name, data_version, scope_key)
+
+        if cacheable:
+            cached = self._stats_cache.get(pool, cache_key)
+            if cached is not _CACHE_MISS:
+                self.stats_cache_hits += 1
+                return int(cached)
+
+        self.stats_cache_misses += 1
+        loaded = await loader(conn, block, custom_filters or {})
+        if loaded is None:
+            return None
+
+        val = int(loaded)
+        if cacheable:
+            self._stats_cache.set(
+                pool,
+                cache_key,
+                val,
+                ttl_seconds=ttl,
+                max_entries=int(settings.oss_stats_cache_max_entries),
+            )
+        return val
 
     def _build_scope_where(
         self,
@@ -434,6 +602,13 @@ class QueryEngine:
         async with pool.acquire() as conn:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
                 records = await conn.fetch(rows_sql, *params, limit + 1, req.offset)
+                has_more = len(records) > limit
+                page_records = records[:limit]
+                exact_filtered_from_page: int | None = (
+                    req.offset + len(page_records)
+                    if (not has_more and (req.offset == 0 or len(page_records) > 0))
+                    else None
+                )
                 state_row = await conn.fetchrow(
                     """
                     SELECT data_version, sync_status, last_synced_at, last_error, row_count_estimate
@@ -441,6 +616,11 @@ class QueryEngine:
                     WHERE block_id = $1
                     """,
                     block.id,
+                )
+                data_version = (
+                    int(state_row["data_version"])
+                    if state_row and state_row["data_version"] is not None
+                    else 0
                 )
                 filtered_total: int | None
                 table_total: int | None
@@ -455,38 +635,80 @@ class QueryEngine:
                         and cached_total > 0
                         and block.scope_where_builder is None
                     )
+                    is_unfiltered_scope = (
+                        where_sql == scope_where_sql and params == scope_params
+                    )
 
-                    if where_sql == scope_where_sql and params == scope_params:
-                        if use_cached:
+                    async def _resolve_scoped_total(*, min_known: int = 0) -> int | None:
+                        if block.scoped_total_count_loader is None:
+                            return None
+                        scoped = await self.get_scoped_total_count(
+                            pool,
+                            conn,
+                            block,
+                            req.custom_filters,
+                            data_version,
+                        )
+                        if scoped is None:
+                            return None
+                        # Guard against stale/unpopulated monthly_*_stats drifting below observed rows.
+                        if (len(page_records) > 0 and scoped == 0) or scoped < min_known:
+                            self.invalidate_stats_cache(pool=pool, block_id=block.id)
+                            return None
+                        if is_unfiltered_scope and (
+                            req.offset + len(page_records) > scoped
+                            or (has_more and req.offset + limit >= scoped)
+                        ):
+                            self.invalidate_stats_cache(pool=pool, block_id=block.id)
+                            return None
+                        return scoped
+
+                    if is_unfiltered_scope:
+                        if exact_filtered_from_page is not None:
+                            filtered_total = exact_filtered_from_page
+                            table_total = exact_filtered_from_page
+                        elif use_cached:
                             filtered_total = cached_total
                             table_total = cached_total
                         else:
-                            filtered_total = await conn.fetchval(filtered_count_sql, *params)
-                            table_total = filtered_total
+                            scoped_total = await _resolve_scoped_total()
+                            if scoped_total is not None:
+                                filtered_total = scoped_total
+                                table_total = scoped_total
+                            else:
+                                filtered_total = int(await conn.fetchval(filtered_count_sql, *params))
+                                table_total = filtered_total
                     elif where_sql:
-                        cached_filtered = await self._try_cached_single_column_count(conn, block, req)
-                        filtered_total = (
-                            cached_filtered
-                            if cached_filtered is not None
-                            else await conn.fetchval(filtered_count_sql, *params)
-                        )
-                        table_total = (
-                            cached_total
-                            if use_cached
-                            else await conn.fetchval(total_count_sql, *scope_params)
-                        )
+                        if exact_filtered_from_page is not None:
+                            filtered_total = exact_filtered_from_page
+                        else:
+                            cached_filtered = await self._try_cached_single_column_count(conn, block, req)
+                            filtered_total = (
+                                cached_filtered
+                                if cached_filtered is not None
+                                else int(await conn.fetchval(filtered_count_sql, *params))
+                            )
+                        if use_cached:
+                            table_total = cached_total
+                        else:
+                            scoped_total = await _resolve_scoped_total(
+                                min_known=filtered_total or 0
+                            )
+                            table_total = (
+                                scoped_total
+                                if scoped_total is not None
+                                else int(await conn.fetchval(total_count_sql, *scope_params))
+                            )
                     elif use_cached:
                         filtered_total = cached_total
                         table_total = cached_total
                     else:
-                        filtered_total = await conn.fetchval(filtered_count_sql, *params)
+                        filtered_total = int(await conn.fetchval(filtered_count_sql, *params))
                         table_total = filtered_total
                 else:
                     filtered_total = None
                     table_total = None
 
-        has_more = len(records) > limit
-        page_records = records[:limit]
         serialized_rows = [
             {k: _serialize_value(v) for k, v in dict(rec).items()}
             for rec in page_records
@@ -498,12 +720,39 @@ class QueryEngine:
             toolbar_badges = {}
             if block.toolbar_badges_loader is not None:
                 toolbar_badges = await block.toolbar_badges_loader(pool, block)
-            toolbar_options = await invoke_toolbar_options_loader(
-                block.toolbar_options_loader,
-                pool,
-                block,
-                req.custom_filters,
-            )
+            if block.toolbar_options_loader is not None:
+                ttl = float(settings.oss_stats_cache_ttl_seconds)
+                cacheable = ttl > 0 and data_version > 0
+                opt_key = (
+                    "toolbar_options",
+                    block.id,
+                    block.table_name,
+                    data_version,
+                    _canonical_scope_key(block, req.custom_filters),
+                )
+                cached_opts = self._stats_cache.get(pool, opt_key) if cacheable else _CACHE_MISS
+                if cached_opts is not _CACHE_MISS:
+                    self.stats_cache_hits += 1
+                    toolbar_options = copy.deepcopy(cached_opts)
+                else:
+                    if cacheable:
+                        self.stats_cache_misses += 1
+                    toolbar_options = await invoke_toolbar_options_loader(
+                        block.toolbar_options_loader,
+                        pool,
+                        block,
+                        req.custom_filters,
+                    )
+                    if cacheable and toolbar_options is not None:
+                        self._stats_cache.set(
+                            pool,
+                            opt_key,
+                            copy.deepcopy(toolbar_options),
+                            ttl_seconds=ttl,
+                            max_entries=int(settings.oss_stats_cache_max_entries),
+                        )
+            else:
+                toolbar_options = None
         else:
             toolbar_badges = None
             toolbar_options = None

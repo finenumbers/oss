@@ -18,6 +18,7 @@ from blocks.smg_cdr.scope import (
     SMG_CDR_NODE_CONTROL,
     VIEW_KEY_DETAILS,
     make_smg_raw_scope_builder,
+    make_smg_scoped_total_count_loader,
     make_smg_toolbar_options_loader,
 )
 
@@ -155,6 +156,7 @@ SMG_CDR_DETAILS_BLOCK = BlockDefinition(
         marker_column="source_marker",
         view_key=VIEW_KEY_DETAILS,
     ),
+    scoped_total_count_loader=make_smg_scoped_total_count_loader(VIEW_KEY_DETAILS),
     toolbar_options_loader=make_smg_toolbar_options_loader(VIEW_KEY_DETAILS),
     row_highlights=SMG_CDR_DETAILS_HIGHLIGHTS,
     actions=(

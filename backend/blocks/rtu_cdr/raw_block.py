@@ -20,6 +20,7 @@ from blocks.rtu_cdr.month_scope import (
     make_aware_utc_month_scope_builder,
     make_month_options_loader,
     make_naive_utc_month_scope_builder,
+    make_rtu_scoped_total_count_loader,
 )
 from blocks.rtu_cdr.schema import RTU_CDR_CANONICAL_COLUMNS
 
@@ -174,6 +175,7 @@ RTU_CDR_RAW_BLOCK = BlockDefinition(
     columns=RTU_CDR_RAW_COLUMNS,
     toolbar_controls=(RTU_CDR_MONTH_CONTROL,),
     scope_where_builder=make_naive_utc_month_scope_builder("cdr_date"),
+    scoped_total_count_loader=make_rtu_scoped_total_count_loader(VIEW_KEY_RAW),
     toolbar_options_loader=make_month_options_loader(VIEW_KEY_RAW),
     row_highlights=RTU_CDR_RAW_HIGHLIGHTS,
     views=(
@@ -189,6 +191,7 @@ RTU_CDR_RAW_BLOCK = BlockDefinition(
             description="Все 120 канонических полей CDR РТУ 2.2 (время в UTC, помесячное партиционирование)",
             row_highlights=RTU_CDR_RAW_HIGHLIGHTS,
             scope_where_builder=make_naive_utc_month_scope_builder("cdr_date"),
+            scoped_total_count_loader=make_rtu_scoped_total_count_loader(VIEW_KEY_RAW),
             toolbar_options_loader=make_month_options_loader(VIEW_KEY_RAW),
             global_search_columns=(
                 "in_ani",
@@ -228,6 +231,7 @@ RTU_CDR_RAW_BLOCK = BlockDefinition(
                 RowHighlightSpec(column="status", equals="probe", tone="muted"),
             ),
             scope_where_builder=make_aware_utc_month_scope_builder("received_at"),
+            scoped_total_count_loader=make_rtu_scoped_total_count_loader(VIEW_KEY_FILES),
             toolbar_options_loader=make_month_options_loader(VIEW_KEY_FILES),
             global_search_columns=("filename", "remote_ip"),
             global_search_placeholder="Поиск: файл, IP-адрес...",

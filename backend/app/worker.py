@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import signal
+import time
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -25,6 +28,8 @@ STALE_SYNC_ERROR = "Предыдущая синхронизация была п�
 STALE_CMD_ERROR = "Команда была прервана при перезапуске воркера"
 CANCELLED_SYNC_ERROR = "Синхронизация прервана при остановке воркера"
 CANCELLED_CMD_ERROR = "Команда прервана при остановке воркера"
+WORKER_HEARTBEAT_PATH = Path(os.getenv("OSS_WORKER_HEARTBEAT_FILE", "/tmp/oss_worker_heartbeat"))
+WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 
 
 async def recover_stale_running_states(pool: asyncpg.Pool) -> tuple[int, int]:
@@ -571,6 +576,22 @@ class BlockWorker:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
 
+    def _write_heartbeat(self) -> None:
+        try:
+            WORKER_HEARTBEAT_PATH.write_text(f"{time.time():.3f}\n", encoding="ascii")
+        except OSError:
+            logger.debug("Unable to update worker heartbeat file %s", WORKER_HEARTBEAT_PATH)
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if self.db.pool is not None:
+                self._write_heartbeat()
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=WORKER_HEARTBEAT_INTERVAL_SECONDS,
+                )
+
     async def run(self) -> None:
         logging.basicConfig(
             level=getattr(logging, settings.oss_log_level.upper(), logging.INFO),
@@ -588,11 +609,13 @@ class BlockWorker:
         await recover_stale_running_states(self.db.require_pool())
 
         logger.info("OSS worker started with %d registered block(s)", len(blocks))
+        self._write_heartbeat()
 
         tasks: list[asyncio.Task[None]] = [
             asyncio.create_task(self._listen_commands(), name="worker-cmd-listen"),
             asyncio.create_task(self._command_loop(), name="worker-cmd-loop"),
             asyncio.create_task(self._housekeeping_loop(), name="worker-housekeeping"),
+            asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat"),
         ]
         for block in blocks:
             if block.collector is not None and not block.collector.is_on_demand_only:
@@ -607,6 +630,8 @@ class BlockWorker:
             for t in all_tasks:
                 t.cancel()
             await asyncio.gather(*all_tasks, return_exceptions=True)
+            with suppress(OSError):
+                WORKER_HEARTBEAT_PATH.unlink(missing_ok=True)
             await self.db.close()
             logger.info("OSS worker stopped cleanly")
 

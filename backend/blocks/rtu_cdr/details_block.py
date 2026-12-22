@@ -25,6 +25,7 @@ from blocks.rtu_cdr.month_scope import (
     VIEW_KEY_DETAILS,
     make_month_options_loader,
     make_naive_utc_month_scope_builder,
+    make_rtu_scoped_total_count_loader,
 )
 
 RTU_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
@@ -211,6 +212,7 @@ RTU_CDR_DETAILS_BLOCK = BlockDefinition(
     columns=RTU_CDR_DETAILS_COLUMNS,
     toolbar_controls=(RTU_CDR_MONTH_CONTROL,),
     scope_where_builder=make_naive_utc_month_scope_builder("cdr_date"),
+    scoped_total_count_loader=make_rtu_scoped_total_count_loader(VIEW_KEY_DETAILS),
     toolbar_options_loader=make_month_options_loader(VIEW_KEY_DETAILS),
     row_highlights=RTU_CDR_DETAILS_HIGHLIGHTS,
     actions=(

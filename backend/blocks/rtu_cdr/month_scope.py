@@ -10,6 +10,7 @@ from app.core.block_contract import (
     AddParamFn,
     BlockDefinition,
     ExtraWhereBuilder,
+    ScopedTotalCountLoader,
     ToolbarControlSpec,
     ToolbarOptionsLoader,
     quote_ident,
@@ -296,5 +297,40 @@ def make_month_options_loader(view_key: str) -> ToolbarOptionsLoader:
             for mk in ordered_keys
         ]
         return {MONTH_CONTROL_ID: options}
+
+    return _load
+
+
+def make_rtu_scoped_total_count_loader(view_key: str) -> ScopedTotalCountLoader:
+    """Create a fast PK lookup loader returning exact monthly row counts from `block_rtu_cdr.monthly_stats`."""
+
+    async def _load(
+        conn: asyncpg.Connection,
+        _block: BlockDefinition,
+        custom_filters: dict[str, Any],
+    ) -> int | None:
+        _, _, month_key = parse_month_key(custom_filters.get(MONTH_CONTROL_ID))
+        row = await conn.fetchrow(
+            """
+            SELECT
+                (
+                    SELECT row_count
+                    FROM block_rtu_cdr.monthly_stats
+                    WHERE view_key = $1 AND month_key = $2
+                ) AS cnt,
+                EXISTS(
+                    SELECT 1 FROM block_rtu_cdr.monthly_stats WHERE view_key = $1
+                ) AS has_any
+            """,
+            view_key,
+            month_key,
+        )
+        if row is None:
+            return None
+        if row["cnt"] is not None:
+            return int(row["cnt"])
+        if row["has_any"]:
+            return 0
+        return None
 
     return _load

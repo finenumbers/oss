@@ -20,6 +20,7 @@ from blocks.smg_cdr.scope import (
     VIEW_KEY_RAW,
     make_smg_files_scope_builder,
     make_smg_raw_scope_builder,
+    make_smg_scoped_total_count_loader,
     make_smg_toolbar_options_loader,
 )
 
@@ -241,6 +242,7 @@ SMG_CDR_RAW_BLOCK = BlockDefinition(
     columns=SMG_CDR_RAW_COLUMNS,
     toolbar_controls=(SMG_CDR_MONTH_CONTROL, SMG_CDR_NODE_CONTROL),
     scope_where_builder=make_smg_raw_scope_builder(),
+    scoped_total_count_loader=make_smg_scoped_total_count_loader(VIEW_KEY_RAW),
     toolbar_options_loader=make_smg_toolbar_options_loader(VIEW_KEY_RAW),
     row_highlights=SMG_CDR_RAW_HIGHLIGHTS,
     views=(
@@ -259,6 +261,7 @@ SMG_CDR_RAW_BLOCK = BlockDefinition(
             ),
             row_highlights=SMG_CDR_RAW_HIGHLIGHTS,
             scope_where_builder=make_smg_raw_scope_builder(),
+            scoped_total_count_loader=make_smg_scoped_total_count_loader(VIEW_KEY_RAW),
             toolbar_options_loader=make_smg_toolbar_options_loader(VIEW_KEY_RAW),
             global_search_columns=(
                 "incoming_cgpn",
@@ -292,6 +295,7 @@ SMG_CDR_RAW_BLOCK = BlockDefinition(
                 RowHighlightSpec(column="status", equals="empty", tone="muted"),
             ),
             scope_where_builder=make_smg_files_scope_builder(),
+            scoped_total_count_loader=make_smg_scoped_total_count_loader(VIEW_KEY_FILES),
             toolbar_options_loader=make_smg_toolbar_options_loader(VIEW_KEY_FILES),
             global_search_columns=("filename", "source_address", "remote_ip"),
             global_search_placeholder="Поиск: файл, IP-адрес...",
