@@ -1,0 +1,715 @@
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Mapping, Sequence
+
+import asyncpg
+
+from app.core.block_contract import CollectorContext, quote_ident
+from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
+from app.db import BLOCK_UPDATED_CHANNEL
+from blocks.rtu.calls_collector import (
+    CALL_CATEGORY_INCOMING,
+    CALL_CATEGORY_OUTGOING,
+    CALL_CATEGORY_PHANTOM,
+    classify_call_category,
+    fetch_equipment_description_by_number,
+    lookup_party_description,
+)
+from blocks.rtu_cdr.month_scope import (
+    MONTH_CONTROL_ID,
+    VIEW_KEY_DETAILS,
+    VIEW_KEY_FILES,
+    VIEW_KEY_RAW,
+    current_utc_month_key,
+    month_bounds_naive_utc,
+    parse_month_key,
+    rebuild_monthly_stats,
+    refresh_monthly_stats_for_months,
+)
+from blocks.variables.tariffs_service import (
+    TariffPrefixIndex,
+    fetch_tariff_lookup_index,
+    match_tariff_by_number,
+)
+
+logger = logging.getLogger("oss.rtu_cdr.details")
+
+RTU_CDR_DETAILS_BLOCK_ID = "rtu_cdr_details"
+_COPY_BATCH_SIZE = 50_000
+_BACKFILL_CHUNK_SIZE = 50_000
+_COST_QUANT = Decimal("0.01")
+_TARIFFS_BACKFILL_SCOPE = "block:block_rtu_cdr"
+_TARIFFS_BACKFILL_VERSION = "backfill_006_call_status_v1"
+CALL_TYPE_LOCAL = "Местный"
+LOCAL_DIRECTION_PREFIX = "г. "
+CALL_STATUS_PARKING = "Паркинг"
+CALL_STATUS_SUCCESS = "Успешный"
+CALL_STATUS_FAILED = "Неуспешный"
+SERVICE_PARKING_DIALPEER = "Service_Parking"
+
+CDR_DETAILS_COPY_COLUMNS: tuple[str, ...] = (
+    "file_id",
+    "cdr_id",
+    "cdr_date",
+    "call_date",
+    "call_time",
+    "category",
+    "call_type",
+    "call_status",
+    "a_number",
+    "a_party",
+    "b_number",
+    "b_party",
+    "redirect_number",
+    "direction",
+    "duration_sec",
+    "bill_minutes",
+    "cost",
+    "src_device",
+    "dst_device",
+    "dialpeer",
+    "disconnect_code",
+    "calltrace_in",
+    "calltrace_out",
+    "last_cdr",
+    "disconnect_code_success",
+)
+
+_COPY_COLUMNS_SQL = ", ".join(quote_ident(col) for col in CDR_DETAILS_COPY_COLUMNS)
+
+_INSERT_DETAILS_FROM_STAGE_DO_NOTHING_SQL = f"""
+WITH ins AS (
+    INSERT INTO block_rtu_cdr.cdr_details ({_COPY_COLUMNS_SQL})
+    SELECT {_COPY_COLUMNS_SQL}
+    FROM _rtu_cdr_details_stage
+    ON CONFLICT (cdr_date, cdr_id) DO NOTHING
+    RETURNING 1
+)
+SELECT COUNT(*) FROM ins
+"""
+
+_UPSERT_DETAILS_FROM_STAGE_SQL = f"""
+WITH ins AS (
+    INSERT INTO block_rtu_cdr.cdr_details ({_COPY_COLUMNS_SQL})
+    SELECT {_COPY_COLUMNS_SQL}
+    FROM _rtu_cdr_details_stage
+    ON CONFLICT (cdr_date, cdr_id) DO UPDATE SET
+        file_id = EXCLUDED.file_id,
+        call_date = EXCLUDED.call_date,
+        call_time = EXCLUDED.call_time,
+        category = EXCLUDED.category,
+        call_type = EXCLUDED.call_type,
+        call_status = EXCLUDED.call_status,
+        a_number = EXCLUDED.a_number,
+        a_party = EXCLUDED.a_party,
+        b_number = EXCLUDED.b_number,
+        b_party = EXCLUDED.b_party,
+        redirect_number = EXCLUDED.redirect_number,
+        direction = EXCLUDED.direction,
+        duration_sec = EXCLUDED.duration_sec,
+        bill_minutes = EXCLUDED.bill_minutes,
+        cost = EXCLUDED.cost,
+        src_device = EXCLUDED.src_device,
+        dst_device = EXCLUDED.dst_device,
+        dialpeer = EXCLUDED.dialpeer,
+        disconnect_code = EXCLUDED.disconnect_code,
+        last_cdr = EXCLUDED.last_cdr,
+        disconnect_code_success = EXCLUDED.disconnect_code_success
+    RETURNING 1
+)
+SELECT COUNT(*) FROM ins
+"""
+
+_RAW_SOURCE_COLUMNS_SQL = """
+    file_id,
+    cdr_id,
+    cdr_date,
+    in_ani,
+    out_ani,
+    bill_ani,
+    in_dnis,
+    out_dnis,
+    bill_dnis,
+    in_orig_dnis,
+    out_orig_dnis,
+    elapsed_time,
+    src_name,
+    dst_name,
+    dp_name,
+    disconnect_code,
+    disconnect_code_string,
+    disconnect_code_success,
+    last_cdr
+"""
+
+
+def _clean_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def compute_duration_and_minutes(elapsed_ms: int | None) -> tuple[int, int]:
+    """Convert RTU `elapsed_time` (milliseconds) into whole seconds and billed minutes.
+
+    Rules:
+    - Unanswered / NULL / <= 0 ms -> (0, 0).
+    - `duration_sec = ceil(elapsed_ms / 1000)`.
+    - Protective interval of 3 seconds (`duration_sec <= 3`, i.e. `elapsed_ms <= 3000`) -> `0` minutes.
+    - Above 3 seconds -> rounded up to whole minutes (`ceil(duration_sec / 60)`).
+    """
+    if elapsed_ms is None or elapsed_ms <= 0:
+        return 0, 0
+    duration_sec = (int(elapsed_ms) + 999) // 1000
+    if duration_sec <= 3:
+        return duration_sec, 0
+    bill_minutes = (duration_sec + 59) // 60
+    return duration_sec, bill_minutes
+
+
+def compute_call_status(dialpeer: str | None, duration_sec: int) -> str:
+    """Resolve `call_status` from RTU `dialpeer` and talk duration in whole seconds.
+
+    Priority rules:
+    1. `dialpeer == 'Service_Parking'` -> `'Паркинг'` (takes precedence even when `duration_sec > 0`).
+    2. `duration_sec > 0` -> `'Успешный'` (includes 1-3s answered calls within the protective interval).
+    3. Otherwise -> `'Неуспешный'`.
+    """
+    if _clean_str(dialpeer) == SERVICE_PARKING_DIALPEER:
+        return CALL_STATUS_PARKING
+    if int(duration_sec) > 0:
+        return CALL_STATUS_SUCCESS
+    return CALL_STATUS_FAILED
+
+
+def compute_call_tariff_fields(
+    category: str,
+    a_number: str | None,
+    b_number: str | None,
+    bill_minutes: int,
+    tariff_index: TariffPrefixIndex,
+) -> tuple[str | None, str | None, Decimal | None]:
+    """Compute `(call_type, direction, cost)` from `block_variables.tariffs`.
+
+    Rules:
+    - Matching is performed strictly as-is by longest ABC prefix whose `digits` constraint allows
+      the full number length (no `8 -> 7` rewrite).
+    - Local city override: when the primary matched rule's `direction` starts with `'г. '` and
+      the opposite party resolves to the exact same city direction (`a_rule.direction == b_rule.direction`,
+      including multi-ABC cities like `73832` <-> `73833` for `г. Новосибирск` or `7495` <-> `7499`
+      for `г. Москва`), `call_type = 'Местный'`.
+    - `category == 'Исходящий'`:
+      - Primary lookup is `b_number`.
+      - Local city override returns `('Местный', b_rule.direction, Decimal('0.00'))`.
+      - Otherwise returns `(b_rule.tariff_type, b_rule.direction, bill_minutes * b_rule.price)` quantized
+        to `0.01` (`0.00` when `bill_minutes == 0`, or `None` when `b_rule.price is None`).
+    - `category in ('Входящий', 'Фантомный')`:
+      - Primary lookup is `a_number`.
+      - Populates ONLY `call_type` (`direction` and `cost` remain `None`).
+      - Local city override applies symmetrically (`a_rule.direction.startswith('г. ')` and
+        `b_rule is not None and a_rule.direction == b_rule.direction` -> `'Местный'`);
+        otherwise returns `(a_rule.tariff_type, None, None)` (including `'Бесплатный вызов'` for 7800/7804).
+    """
+    if category == CALL_CATEGORY_OUTGOING:
+        b_rule = match_tariff_by_number(b_number, tariff_index)
+        if b_rule is None:
+            return None, None, None
+
+        a_rule = match_tariff_by_number(a_number, tariff_index)
+        if (
+            b_rule.direction.startswith(LOCAL_DIRECTION_PREFIX)
+            and a_rule is not None
+            and a_rule.direction == b_rule.direction
+        ):
+            return CALL_TYPE_LOCAL, b_rule.direction, Decimal("0.00")
+
+        call_type = b_rule.tariff_type
+        if b_rule.price is None:
+            return call_type, b_rule.direction, None
+        cost = (Decimal(max(0, int(bill_minutes))) * b_rule.price).quantize(
+            _COST_QUANT,
+            rounding=ROUND_HALF_UP,
+        )
+        return call_type, b_rule.direction, cost
+
+    if category in (CALL_CATEGORY_INCOMING, CALL_CATEGORY_PHANTOM):
+        a_rule = match_tariff_by_number(a_number, tariff_index)
+        if a_rule is None:
+            return None, None, None
+
+        b_rule = match_tariff_by_number(b_number, tariff_index)
+        if (
+            a_rule.direction.startswith(LOCAL_DIRECTION_PREFIX)
+            and b_rule is not None
+            and a_rule.direction == b_rule.direction
+        ):
+            return CALL_TYPE_LOCAL, None, None
+
+        return a_rule.tariff_type, None, None
+
+    return None, None, None
+
+
+def build_cdr_detail_record(
+    raw_row: Mapping[str, Any],
+    description_by_number: Mapping[str, str],
+    tariff_index: TariffPrefixIndex = (),
+) -> tuple[datetime, tuple[Any, ...]]:
+    """Transform one `block_rtu_cdr.raw_cdrs` row into a `block_rtu_cdr.cdr_details` tuple."""
+    cdr_date: datetime = raw_row["cdr_date"]
+    call_date = cdr_date.date()
+    call_time = cdr_date.strftime("%H:%M:%S")
+
+    a_number = (
+        _clean_str(raw_row.get("bill_ani"))
+        or _clean_str(raw_row.get("out_ani"))
+        or _clean_str(raw_row.get("in_ani"))
+    )
+    b_number = (
+        _clean_str(raw_row.get("bill_dnis"))
+        or _clean_str(raw_row.get("out_dnis"))
+        or _clean_str(raw_row.get("in_dnis"))
+    )
+    redirect_number = _clean_str(raw_row.get("out_orig_dnis")) or _clean_str(
+        raw_row.get("in_orig_dnis")
+    )
+
+    a_party = lookup_party_description(a_number, description_by_number)
+    b_party = lookup_party_description(b_number, description_by_number)
+    category = classify_call_category(a_party, b_party)
+
+    duration_sec, bill_minutes = compute_duration_and_minutes(raw_row.get("elapsed_time"))
+    call_type, direction, cost = compute_call_tariff_fields(
+        category,
+        a_number,
+        b_number,
+        bill_minutes,
+        tariff_index,
+    )
+
+    src_device = _clean_str(raw_row.get("src_name"))
+    dst_device = _clean_str(raw_row.get("dst_name"))
+    dialpeer = _clean_str(raw_row.get("dp_name"))
+    call_status = compute_call_status(dialpeer, duration_sec)
+
+    disconnect_code = _clean_str(raw_row.get("disconnect_code_string"))
+    if disconnect_code is None and raw_row.get("disconnect_code") is not None:
+        disconnect_code = str(raw_row["disconnect_code"])
+
+    record = (
+        int(raw_row["file_id"]),
+        str(raw_row["cdr_id"]),
+        cdr_date,
+        call_date,
+        call_time,
+        category,
+        call_type,
+        call_status,
+        a_number,
+        a_party,
+        b_number,
+        b_party,
+        redirect_number,
+        direction,
+        duration_sec,
+        bill_minutes,
+        cost,
+        src_device,
+        dst_device,
+        dialpeer,
+        disconnect_code,
+        None,  # calltrace_in (future)
+        None,  # calltrace_out (future)
+        raw_row.get("last_cdr"),
+        raw_row.get("disconnect_code_success"),
+    )
+    return cdr_date, record
+
+
+async def _write_detail_records_in_tx(
+    conn: asyncpg.Connection,
+    raw_rows: Sequence[Mapping[str, Any]],
+    description_by_number: Mapping[str, str],
+    tariff_index: TariffPrefixIndex = (),
+    *,
+    upsert: bool = False,
+) -> tuple[int, set[tuple[int, int]]]:
+    """Ensure partitions, COPY into a temp stage, and insert/upsert into `cdr_details`."""
+    if not raw_rows:
+        return 0, set()
+
+    months: set[tuple[int, int]] = set()
+    records: list[tuple[Any, ...]] = []
+    for raw_row in raw_rows:
+        cdr_date, rec = build_cdr_detail_record(raw_row, description_by_number, tariff_index)
+        months.add((cdr_date.year, cdr_date.month))
+        records.append(rec)
+
+    for year, month in sorted(months):
+        await conn.execute(
+            "SELECT block_rtu_cdr.ensure_cdr_details_partition($1::timestamp)",
+            datetime(year, month, 1, 0, 0, 0),
+        )
+
+    await conn.execute(
+        f"""
+        CREATE TEMP TABLE _rtu_cdr_details_stage ON COMMIT DROP AS
+        SELECT {_COPY_COLUMNS_SQL}
+        FROM block_rtu_cdr.cdr_details
+        WHERE FALSE
+        """
+    )
+
+    for start in range(0, len(records), _COPY_BATCH_SIZE):
+        batch = records[start : start + _COPY_BATCH_SIZE]
+        await conn.copy_records_to_table(
+            "_rtu_cdr_details_stage",
+            records=batch,
+            columns=CDR_DETAILS_COPY_COLUMNS,
+        )
+
+    sql = _UPSERT_DETAILS_FROM_STAGE_SQL if upsert else _INSERT_DETAILS_FROM_STAGE_DO_NOTHING_SQL
+    affected = int(await conn.fetchval(sql) or 0)
+    await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
+    return affected, months
+
+
+async def sync_cdr_details_for_file_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    file_id: int,
+    description_by_number: Mapping[str, str],
+    tariff_index: TariffPrefixIndex = (),
+) -> int:
+    """Incrementally populate `cdr_details` for all `raw_cdrs` rows belonging to `file_id`."""
+    raw_rows = await conn.fetch(
+        f"""
+        SELECT {_RAW_SOURCE_COLUMNS_SQL}
+        FROM block_rtu_cdr.raw_cdrs
+        WHERE file_id = $1
+        ORDER BY cdr_date ASC, id ASC
+        """,
+        file_id,
+    )
+    if not raw_rows:
+        return 0
+    inserted, _months = await _write_detail_records_in_tx(
+        conn,
+        raw_rows,
+        description_by_number,
+        tariff_index,
+        upsert=False,
+    )
+    return inserted
+
+
+async def notify_rtu_cdr_details_updated(pool: asyncpg.Pool) -> int:
+    """Update `core.block_state` for `rtu_cdr_details` and broadcast PG NOTIFY for live SSE."""
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        total_rows = int(
+            await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0
+        )
+        version: int = await conn.fetchval(
+            """
+            INSERT INTO core.block_state (
+                block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+            )
+            VALUES ($1, 1, 'ok', $2, NULL, $3, $2)
+            ON CONFLICT (block_id) DO UPDATE SET
+                data_version = core.block_state.data_version + 1,
+                sync_status = 'ok',
+                last_synced_at = $2,
+                last_error = NULL,
+                row_count_estimate = $3,
+                updated_at = $2
+            RETURNING data_version
+            """,
+            RTU_CDR_DETAILS_BLOCK_ID,
+            now,
+            total_rows,
+        )
+        payload = json.dumps(
+            {
+                "block_id": RTU_CDR_DETAILS_BLOCK_ID,
+                "version": version,
+                "sync_status": "ok",
+                "last_error": None,
+                "ts": now.isoformat(),
+            }
+        )
+        await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+    return total_rows
+
+
+async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
+    """Backfill any `raw_cdrs` rows not yet present in `cdr_details` and sync `monthly_stats`."""
+    async with pool.acquire() as conn:
+        has_details = await conn.fetchval(
+            "SELECT to_regclass('block_rtu_cdr.cdr_details') IS NOT NULL"
+        )
+        if not has_details:
+            return 0
+        raw_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.raw_cdrs") or 0)
+        det_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0)
+
+    if raw_count == 0:
+        async with pool.acquire() as conn:
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+        return 0
+
+    if det_count >= raw_count:
+        async with pool.acquire() as conn:
+            has_det_stats = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM block_rtu_cdr.monthly_stats WHERE view_key = $1)",
+                VIEW_KEY_DETAILS,
+            )
+            if not has_det_stats:
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+        return det_count
+
+    description_by_number = await fetch_equipment_description_by_number(pool)
+    tariff_index = await fetch_tariff_lookup_index(pool)
+    total_inserted = 0
+
+    while True:
+        async with pool.acquire() as conn:
+            missing_rows = await conn.fetch(
+                f"""
+                SELECT
+                    r.file_id,
+                    r.cdr_id,
+                    r.cdr_date,
+                    r.in_ani,
+                    r.out_ani,
+                    r.bill_ani,
+                    r.in_dnis,
+                    r.out_dnis,
+                    r.bill_dnis,
+                    r.in_orig_dnis,
+                    r.out_orig_dnis,
+                    r.elapsed_time,
+                    r.src_name,
+                    r.dst_name,
+                    r.dp_name,
+                    r.disconnect_code,
+                    r.disconnect_code_string,
+                    r.disconnect_code_success,
+                    r.last_cdr
+                FROM block_rtu_cdr.raw_cdrs r
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM block_rtu_cdr.cdr_details d
+                    WHERE d.cdr_date = r.cdr_date AND d.cdr_id = r.cdr_id
+                )
+                ORDER BY r.cdr_date ASC, r.id ASC
+                LIMIT $1
+                """,
+                _BACKFILL_CHUNK_SIZE,
+            )
+            if not missing_rows:
+                break
+            async with conn.transaction():
+                inserted, _months = await _write_detail_records_in_tx(
+                    conn,
+                    missing_rows,
+                    description_by_number,
+                    tariff_index,
+                    upsert=False,
+                )
+                total_inserted += inserted
+            if len(missing_rows) < _BACKFILL_CHUNK_SIZE:
+                break
+
+    async with pool.acquire() as conn:
+        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+        if total_inserted > 0:
+            await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
+        final_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0)
+
+    if total_inserted > 0:
+        logger.info("Backfilled %d RTU CDR detail row(s) (total=%d)", total_inserted, final_count)
+    return final_count
+
+
+async def recalculate_cdr_details(
+    pool: asyncpg.Pool,
+    *,
+    month_key: str | None = None,
+) -> dict[str, int]:
+    """Recompute `cdr_details` from `raw_cdrs`, current `block_rtu.equipment` descriptions, and `block_variables.tariffs`."""
+    description_by_number = await fetch_equipment_description_by_number(pool)
+    tariff_index = await fetch_tariff_lookup_index(pool)
+
+    async with pool.acquire() as conn:
+        if month_key:
+            year, month, _ = parse_month_key(month_key)
+            target_months = [(year, month)]
+        else:
+            month_rows = await conn.fetch(
+                """
+                SELECT DISTINCT
+                    EXTRACT(YEAR FROM cdr_date)::int AS y,
+                    EXTRACT(MONTH FROM cdr_date)::int AS m
+                FROM block_rtu_cdr.raw_cdrs
+                ORDER BY 1 ASC, 2 ASC
+                """
+            )
+            target_months = [(int(r["y"]), int(r["m"])) for r in month_rows]
+
+    updated_total = 0
+    for year, month in target_months:
+        start, end = month_bounds_naive_utc(year, month)
+        async with pool.acquire() as conn:
+            raw_rows = await conn.fetch(
+                f"""
+                SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                FROM block_rtu_cdr.raw_cdrs
+                WHERE cdr_date >= $1 AND cdr_date < $2
+                ORDER BY cdr_date ASC, id ASC
+                """,
+                start,
+                end,
+            )
+            async with conn.transaction():
+                if raw_rows:
+                    affected, _months = await _write_detail_records_in_tx(
+                        conn,
+                        raw_rows,
+                        description_by_number,
+                        tariff_index,
+                        upsert=True,
+                    )
+                    updated_total += affected
+                else:
+                    await refresh_monthly_stats_for_months(
+                        conn,
+                        view_key=VIEW_KEY_DETAILS,
+                        months=[(year, month)],
+                    )
+
+    async with pool.acquire() as conn:
+        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+        if updated_total > 0:
+            await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
+        total_rows = int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0)
+
+    logger.info(
+        "Recalculated RTU CDR details (month=%s): updated=%d, total=%d",
+        month_key or "all",
+        updated_total,
+        total_rows,
+    )
+    return {"updated": updated_total, "total": total_rows}
+
+
+async def recalculate_current_month_cdr_details_and_notify(
+    pool: asyncpg.Pool,
+) -> dict[str, int] | None:
+    """Recalculate only the current UTC month of `cdr_details` (preserving closed months) and push SSE."""
+    async with pool.acquire() as conn:
+        has_details = await conn.fetchval(
+            "SELECT to_regclass('block_rtu_cdr.cdr_details') IS NOT NULL"
+        )
+        if not has_details:
+            return None
+
+    stats = await recalculate_cdr_details(pool, month_key=current_utc_month_key())
+    await notify_rtu_cdr_details_updated(pool)
+    return stats
+
+
+async def _ensure_tariffs_direction_cost_backfill_once(pool: asyncpg.Pool) -> None:
+    """One-time idempotent recalculation of existing `cdr_details` rows once `tariffs` are present."""
+    lock_key = f"{_TARIFFS_BACKFILL_SCOPE}:{_TARIFFS_BACKFILL_VERSION}"
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "SELECT pg_advisory_lock($1, hashtext($2))",
+            MIGRATION_ADVISORY_LOCK_NS,
+            lock_key,
+        )
+        try:
+            already = await conn.fetchval(
+                "SELECT 1 FROM core.schema_migrations WHERE scope = $1 AND version = $2",
+                _TARIFFS_BACKFILL_SCOPE,
+                _TARIFFS_BACKFILL_VERSION,
+            )
+            if already is not None:
+                return
+
+            has_tariffs = await conn.fetchval(
+                "SELECT to_regclass('block_variables.tariffs') IS NOT NULL"
+            )
+            if not has_tariffs:
+                return
+            tariffs_count = int(
+                await conn.fetchval("SELECT COUNT(*) FROM block_variables.tariffs") or 0
+            )
+            if tariffs_count == 0:
+                return
+
+            det_count = int(
+                await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0
+            )
+            if det_count > 0:
+                await recalculate_cdr_details(pool, month_key=None)
+
+            await conn.execute(
+                """
+                INSERT INTO core.schema_migrations (scope, version)
+                VALUES ($1, $2)
+                ON CONFLICT DO NOTHING
+                """,
+                _TARIFFS_BACKFILL_SCOPE,
+                _TARIFFS_BACKFILL_VERSION,
+            )
+        finally:
+            if not conn.is_closed():
+                await conn.execute(
+                    "SELECT pg_advisory_unlock($1, hashtext($2))",
+                    MIGRATION_ADVISORY_LOCK_NS,
+                    lock_key,
+                )
+
+
+async def startup_backfill_rtu_cdr_details(pool: asyncpg.Pool) -> int | None:
+    count = await backfill_missing_cdr_details(pool)
+    await _ensure_tariffs_direction_cost_backfill_once(pool)
+    return count
+
+
+async def handle_recalculate_details_action(
+    payload: dict[str, Any],
+    ctx: CollectorContext,
+) -> dict[str, Any]:
+    raw_month = payload.get(MONTH_CONTROL_ID) if isinstance(payload, dict) else None
+    month_key = str(raw_month).strip() if raw_month else None
+    stats = await recalculate_cdr_details(ctx.pool, month_key=month_key)
+
+    from blocks.rtu_cdr.calltrace_service import (
+        enrich_missing_calltraces_safe,
+        reset_calltrace_attempts,
+    )
+
+    await reset_calltrace_attempts(ctx.pool, month_key=month_key)
+    ct_stats = await enrich_missing_calltraces_safe(ctx.pool, month_key=month_key, notify=False)
+    if ct_stats is not None:
+        stats["calltrace_updated_rows"] = ct_stats.get("updated_rows", 0)
+
+    await ctx.notify_updated(
+        sync_status="ok",
+        row_count_estimate=stats["total"],
+        last_error=None,
+    )
+    return stats

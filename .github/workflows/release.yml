@@ -1,0 +1,227 @@
+# CI, GHCR Release (linux/amd64 only) & Portainer Stack Webhook auto-redeploy.
+#
+# Images published on GitHub Release (or manual workflow_dispatch on main):
+#   ghcr.io/finenumbers/oss-backend:latest (+ :<version>, :v<version>, :sha-<short>)
+#   ghcr.io/finenumbers/oss-web:latest     (+ :<version>, :v<version>, :sha-<short>)
+
+name: Release & Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (e.g. v1.0.0). Leave empty to publish current main as latest."
+        required: false
+        default: ""
+
+concurrency:
+  group: finenumbers-oss-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify Frontend & Backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: oss
+          POSTGRES_PASSWORD: oss_ci_password
+          POSTGRES_DB: finenumbers_oss
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U oss -d finenumbers_oss"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Frontend typecheck, unit tests & build
+        working-directory: frontend
+        run: |
+          npm install
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[dev]"
+
+      - name: Run backend pytest suite
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://oss:oss_ci_password@127.0.0.1:5432/finenumbers_oss
+          OSS_LOG_LEVEL: INFO
+        run: pytest -v
+
+  publish:
+    name: Publish linux/amd64 Images & Trigger Portainer
+    needs: verify
+    concurrency:
+      group: finenumbers-oss-publish-prod
+      cancel-in-progress: false
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce main-branch release gate
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          MAIN_HEAD="$(git rev-parse refs/remotes/origin/main)"
+          if [[ "${GITHUB_SHA}" != "${MAIN_HEAD}" ]]; then
+            echo "::error::Refusing to publish: commit ${GITHUB_SHA} is not current origin/main HEAD (${MAIN_HEAD})"
+            exit 1
+          fi
+          echo "Verified ${GITHUB_SHA} matches origin/main HEAD"
+
+      - name: Prepare image tags
+        id: meta
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          BACKEND_BASE="ghcr.io/${REPO_LOWER}-backend"
+          WEB_BASE="ghcr.io/${REPO_LOWER}-web"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            RAW_TAG="${RELEASE_TAG}"
+          else
+            RAW_TAG="${INPUT_VERSION}"
+          fi
+
+          if [[ -n "${RAW_TAG}" ]]; then
+            if [[ ! "${RAW_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid stable version tag format: ${RAW_TAG}"
+              exit 1
+            fi
+            CLEAN_VER="${RAW_TAG#v}"
+            APP_VER="${CLEAN_VER}"
+            BACKEND_TAGS="${BACKEND_BASE}:v${CLEAN_VER},${BACKEND_BASE}:${CLEAN_VER},${BACKEND_BASE}:sha-${SHORT_SHA},${BACKEND_BASE}:latest"
+            WEB_TAGS="${WEB_BASE}:v${CLEAN_VER},${WEB_BASE}:${CLEAN_VER},${WEB_BASE}:sha-${SHORT_SHA},${WEB_BASE}:latest"
+          else
+            APP_VER="sha-${SHORT_SHA}"
+            BACKEND_TAGS="${BACKEND_BASE}:sha-${SHORT_SHA},${BACKEND_BASE}:latest"
+            WEB_TAGS="${WEB_BASE}:sha-${SHORT_SHA},${WEB_BASE}:latest"
+          fi
+
+          {
+            echo "app_version=${APP_VER}"
+            echo "backend_tags=${BACKEND_TAGS}"
+            echo "web_tags=${WEB_TAGS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # Use docker-container driver + provenance: false to avoid GHCR "unknown blob" errors.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push oss-backend (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.backend_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.app_version }}
+            org.opencontainers.image.vendor=Finenumbers
+          cache-from: type=gha,scope=oss-backend
+          cache-to: type=gha,mode=min,scope=oss-backend
+
+      - name: Build and push oss-web (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.web_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.app_version }}
+            org.opencontainers.image.vendor=Finenumbers
+          cache-from: type=gha,scope=oss-web
+          cache-to: type=gha,mode=min,scope=oss-web
+
+      - name: Trigger Portainer stack redeploy
+        env:
+          PORTAINER_STACK_WEBHOOK_URL: ${{ secrets.PORTAINER_STACK_WEBHOOK_URL || secrets.PORTAINER_WEBHOOK_URL }}
+        run: |
+          if [ -z "${PORTAINER_STACK_WEBHOOK_URL}" ]; then
+            echo "::notice::PORTAINER_STACK_WEBHOOK_URL secret is not set; images pushed to GHCR without triggering Portainer redeploy."
+            exit 0
+          fi
+          status="$(curl -sS --connect-timeout 15 --max-time 180 -o /tmp/portainer-webhook.out -w '%{http_code}' -X POST "${PORTAINER_STACK_WEBHOOK_URL}")"
+          echo "Portainer webhook HTTP ${status}"
+          if [ "${status}" -lt 200 ] || [ "${status}" -ge 300 ]; then
+            cat /tmp/portainer-webhook.out
+            exit 1
+          fi
+          echo "Portainer stack webhook triggered successfully."
+
+      - name: Write deployment summary
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BACKEND_TAGS: ${{ steps.meta.outputs.backend_tags }}
+          WEB_TAGS: ${{ steps.meta.outputs.web_tags }}
+        run: |
+          {
+            echo "## Finenumbers OSS Release Published (linux/amd64)"
+            echo ""
+            echo "- **Version**: \`${APP_VERSION}\`"
+            echo "- **Backend/Worker**: \`${BACKEND_TAGS}\`"
+            echo "- **Web**: \`${WEB_TAGS}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

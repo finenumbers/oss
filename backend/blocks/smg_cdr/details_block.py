@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.core.block_contract import (
+    ActionSpec,
+    BlockDefinition,
+    ColumnSpec,
+    RowHighlightSpec,
+)
+from blocks.smg_cdr.config import SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_GROUP_ID
+from blocks.smg_cdr.details_service import (
+    handle_recalculate_smg_details_action,
+    startup_backfill_smg_cdr_details,
+)
+from blocks.smg_cdr.scope import (
+    SMG_CDR_MONTH_CONTROL,
+    SMG_CDR_NODE_CONTROL,
+    VIEW_KEY_DETAILS,
+    make_smg_raw_scope_builder,
+    make_smg_toolbar_options_loader,
+)
+
+SMG_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
+    ColumnSpec(
+        key="call_date",
+        label="Дата",
+        type="date",
+        width=95,
+        min_width=85,
+        format="mono",
+    ),
+    ColumnSpec(
+        key="call_hms",
+        label="Время",
+        type="text",
+        width=82,
+        min_width=75,
+        format="mono",
+    ),
+    ColumnSpec(
+        key="category",
+        label="Категория",
+        type="enum",
+        width=110,
+        min_width=90,
+    ),
+    ColumnSpec(
+        key="call_status",
+        label="Статус",
+        type="enum",
+        width=110,
+        min_width=85,
+    ),
+    ColumnSpec(
+        key="a_number",
+        label="А-номер",
+        type="text",
+        width=130,
+        min_width=105,
+        format="mono_bold",
+    ),
+    ColumnSpec(
+        key="b_number",
+        label="Б-номер",
+        type="text",
+        width=130,
+        min_width=105,
+        format="mono_bold",
+    ),
+    ColumnSpec(
+        key="redirect_number",
+        label="Переадресация",
+        type="text",
+        width=130,
+        min_width=105,
+        format="mono",
+    ),
+    ColumnSpec(
+        key="duration_sec",
+        label="Секунды",
+        type="integer",
+        width=85,
+        min_width=75,
+        align="right",
+    ),
+    ColumnSpec(
+        key="wait_sec",
+        label="Ожидание (с)",
+        type="integer",
+        width=105,
+        min_width=85,
+        align="right",
+    ),
+    ColumnSpec(
+        key="in_trunk",
+        label="Вх. транк",
+        type="enum",
+        width=205,
+        min_width=135,
+    ),
+    ColumnSpec(
+        key="out_trunk",
+        label="Исх. транк",
+        type="enum",
+        width=205,
+        min_width=135,
+    ),
+    ColumnSpec(
+        key="release_code",
+        label="Код завершения",
+        type="text",
+        width=215,
+        min_width=140,
+    ),
+    ColumnSpec(
+        key="release_side",
+        label="Инициатор отбоя",
+        type="enum",
+        width=135,
+        min_width=105,
+    ),
+)
+
+assert len(SMG_CDR_DETAILS_COLUMNS) == 13
+
+SMG_CDR_DETAILS_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
+    RowHighlightSpec(column="release_success", equals="false", tone="warning"),
+)
+
+SMG_CDR_DETAILS_BLOCK = BlockDefinition(
+    id=SMG_CDR_DETAILS_BLOCK_ID,
+    title="Детализация",
+    group_id=SMG_CDR_GROUP_ID,
+    group="Трафик SMG",
+    group_order=23,
+    icon="table",
+    order=10,
+    description=(
+        "Детализация звонков цифровых транковых шлюзов Eltex SMG-1016M (ECSS-10) "
+        "индивидуально по выбранному узлу связи и месяцу строго в неизменённом локальном времени шлюза "
+        "(категория относительно транка *_RTU, статус, ожидание ответа, транки, причина и инициатор отбоя)."
+    ),
+    schema_name="block_smg_cdr",
+    table_name="cdr_details",
+    pk_column="id",
+    default_sort_column="call_hms",
+    default_sort_dir="desc",
+    sort_column_overrides={"call_hms": "call_time"},
+    page_size=100,
+    columns=SMG_CDR_DETAILS_COLUMNS,
+    toolbar_controls=(SMG_CDR_MONTH_CONTROL, SMG_CDR_NODE_CONTROL),
+    scope_where_builder=make_smg_raw_scope_builder(
+        time_column="call_time",
+        marker_column="source_marker",
+    ),
+    toolbar_options_loader=make_smg_toolbar_options_loader(VIEW_KEY_DETAILS),
+    row_highlights=SMG_CDR_DETAILS_HIGHLIGHTS,
+    actions=(
+        ActionSpec(
+            id="recalculate",
+            label="Пересчитать",
+            description=(
+                "Пересчитать детализацию звонков SMG из сырых CDR для выбранного месяца и узла связи"
+            ),
+        ),
+    ),
+    action_handlers={
+        "recalculate": handle_recalculate_smg_details_action,
+    },
+    startup_hook=startup_backfill_smg_cdr_details,
+    migrations_dir=Path(__file__).resolve().parent / "migrations",
+    migrations_scope="block:block_smg_cdr",
+    global_search_enabled=True,
+    global_search_columns=("a_number", "b_number", "redirect_number"),
+    global_search_placeholder="Поиск: А/Б-номер, переадресация...",
+    export_xlsx_enabled=True,
+    use_cached_total_count=False,
+)

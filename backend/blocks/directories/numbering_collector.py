@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import csv
+import io
+import logging
+import os
+from pathlib import Path
+from typing import Sequence
+
+import asyncpg
+import httpx
+
+from app.core.block_contract import CollectorContext
+
+logger = logging.getLogger("oss.directories.numbering")
+NUMBERING_BULK_TIMEOUT_SECONDS = 300.0
+
+NUMBERING_CSV_URLS: tuple[tuple[str, str], ...] = (
+    ("ABC-3xx.csv", "https://opendata.digital.gov.ru/downloads/ABC-3xx.csv"),
+    ("ABC-4xx.csv", "https://opendata.digital.gov.ru/downloads/ABC-4xx.csv"),
+    ("ABC-8xx.csv", "https://opendata.digital.gov.ru/downloads/ABC-8xx.csv"),
+    ("DEF-9xx.csv", "https://opendata.digital.gov.ru/downloads/DEF-9xx.csv"),
+)
+
+# Tuple matching COPY column order
+NumberingRecord = tuple[str, str, str, int, str, str, str, int, int, str]
+
+COPY_COLUMNS: tuple[str, ...] = (
+    "code",
+    "range_from",
+    "range_to",
+    "capacity",
+    "operator",
+    "gar_territory",
+    "inn",
+    "full_from",
+    "full_to",
+    "source_file",
+)
+
+
+def _decode_csv_bytes(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-8", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _clean_cell(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def _detect_column_indices(header: list[str]) -> dict[str, int | None]:
+    """Detect column indices dynamically for both 7-col and 8-col official Mintsifry CSV headers."""
+    normalized = [h.strip().lower().replace("ё", "е") for h in header]
+    idx: dict[str, int | None] = {
+        "code": 0,
+        "range_from": 1,
+        "range_to": 2,
+        "capacity": 3,
+        "operator": 4,
+        "region": None,
+        "gar_territory": None,
+        "inn": None,
+    }
+
+    for i, name in enumerate(normalized):
+        if "авс" in name or "abc" in name or "def" in name or name == "код":
+            idx["code"] = i
+        elif name in ("от", "начало") or name.startswith("от "):
+            idx["range_from"] = i
+        elif name in ("до", "конец") or name.startswith("до "):
+            idx["range_to"] = i
+        elif "емкость" in name:
+            idx["capacity"] = i
+        elif "оператор" in name:
+            idx["operator"] = i
+        elif "гар" in name:
+            idx["gar_territory"] = i
+        elif "регион" in name:
+            idx["region"] = i
+        elif "инн" in name:
+            idx["inn"] = i
+
+    if idx["gar_territory"] is None:
+        if len(header) >= 8:
+            idx["region"] = 5
+            idx["gar_territory"] = 6
+            idx["inn"] = 7 if idx["inn"] is None else idx["inn"]
+        elif len(header) == 7:
+            idx["gar_territory"] = 5
+            idx["inn"] = 6 if idx["inn"] is None else idx["inn"]
+        elif len(header) >= 6:
+            idx["gar_territory"] = 5
+
+    return idx
+
+
+def parse_numbering_csv(raw_bytes: bytes, source_file: str) -> list[NumberingRecord]:
+    """Parse every valid row from an official opendata.digital.gov.ru ABC/DEF CSV."""
+    text = _decode_csv_bytes(raw_bytes)
+    reader = csv.reader(io.StringIO(text), delimiter=";")
+
+    header: list[str] | None = None
+    for row in reader:
+        if any(cell.strip() for cell in row):
+            header = row
+            break
+    if header is None:
+        return []
+
+    first_cell = header[0].strip()
+    has_header = not first_cell.isdigit()
+    col_idx = _detect_column_indices(header) if has_header else {
+        "code": 0,
+        "range_from": 1,
+        "range_to": 2,
+        "capacity": 3,
+        "operator": 4,
+        "region": 5 if len(header) >= 8 else None,
+        "gar_territory": 6 if len(header) >= 8 else 5,
+        "inn": 7 if len(header) >= 8 else (6 if len(header) == 7 else None),
+    }
+
+    expected_len = len(header)
+    records: list[NumberingRecord] = []
+
+    def process_row(raw_row: list[str]) -> None:
+        if not raw_row or not any(c.strip() for c in raw_row):
+            return
+        if len(raw_row) < 6:
+            return
+
+        code_raw = _clean_cell(raw_row[col_idx["code"] or 0])
+        from_raw = _clean_cell(raw_row[col_idx["range_from"] or 1])
+        to_raw = _clean_cell(raw_row[col_idx["range_to"] or 2])
+        cap_raw = _clean_cell(raw_row[col_idx["capacity"] or 3])
+
+        if not (code_raw.isdigit() and from_raw.isdigit() and to_raw.isdigit()):
+            return
+
+        code = code_raw.zfill(3)[-3:]
+        range_from = from_raw.zfill(7)[-7:]
+        range_to = to_raw.zfill(7)[-7:]
+        try:
+            capacity = int(cap_raw)
+        except ValueError:
+            capacity = int(range_to) - int(range_from) + 1
+
+        # Handle occasional rows with unescaped semicolons in territory/operator:
+        # INN is always the rightmost column when present.
+        row = raw_row
+        if len(row) > expected_len and expected_len >= 7:
+            inn_val = _clean_cell(row[-1])
+            op_idx = col_idx["operator"] or 4
+            operator = _clean_cell(row[op_idx])
+            middle_start = op_idx + 1
+            if col_idx["region"] is not None and col_idx["gar_territory"] is not None:
+                region_val = _clean_cell(row[middle_start])
+                gar_val = "; ".join(c.strip() for c in row[middle_start + 1 : -1] if c.strip())
+            else:
+                region_val = ""
+                gar_val = "; ".join(c.strip() for c in row[middle_start:-1] if c.strip())
+        else:
+            op_idx = col_idx["operator"] or 4
+            operator = _clean_cell(row[op_idx]) if op_idx < len(row) else ""
+            reg_idx = col_idx["region"]
+            gar_idx = col_idx["gar_territory"]
+            inn_idx = col_idx["inn"]
+            region_val = _clean_cell(row[reg_idx]) if (reg_idx is not None and reg_idx < len(row)) else ""
+            gar_val = _clean_cell(row[gar_idx]) if (gar_idx is not None and gar_idx < len(row)) else ""
+            inn_val = _clean_cell(row[inn_idx]) if (inn_idx is not None and inn_idx < len(row)) else ""
+
+        if (not gar_val or gar_val == "-") and region_val and region_val != "-":
+            gar_territory = region_val
+        elif gar_val == "-":
+            gar_territory = ""
+        else:
+            gar_territory = gar_val
+
+        if inn_val == "-":
+            inn_val = ""
+
+        full_from = int(f"{code}{range_from}")
+        full_to = int(f"{code}{range_to}")
+
+        records.append(
+            (
+                code,
+                range_from,
+                range_to,
+                capacity,
+                operator,
+                gar_territory,
+                inn_val,
+                full_from,
+                full_to,
+                source_file,
+            )
+        )
+
+    if not has_header:
+        process_row(header)
+    for row in reader:
+        process_row(row)
+
+    return records
+
+
+def _resolve_ssl_verify() -> bool | str:
+    ca_bundle = os.getenv("OSS_NUMBERING_CA_BUNDLE", "").strip()
+    if ca_bundle:
+        return ca_bundle
+    # Russian Trusted Root CA is installed in the container trust store (SSL_CERT_FILE),
+    # so TLS verification is enabled by default.
+    return os.getenv("OSS_NUMBERING_SSL_VERIFY", "true").strip().lower() in ("1", "true", "yes")
+
+
+async def fetch_all_numbering_csvs() -> list[NumberingRecord]:
+    """Fetch and parse all 4 official Mintsifry CSVs (or read from OSS_NUMBERING_LOCAL_DIR if set)."""
+    local_dir_env = os.getenv("OSS_NUMBERING_LOCAL_DIR", "").strip()
+    if local_dir_env:
+        local_dir = Path(local_dir_env)
+        if local_dir.is_dir():
+            all_records: list[NumberingRecord] = []
+            for filename, _url in NUMBERING_CSV_URLS:
+                path = local_dir / filename
+                if not path.is_file():
+                    raise FileNotFoundError(f"Expected local CSV file missing: {path}")
+                parsed = parse_numbering_csv(path.read_bytes(), filename)
+                if not parsed:
+                    raise RuntimeError(f"Local CSV {path} parsed 0 valid rows")
+                logger.info("Parsed local %s: %d rows", filename, len(parsed))
+                all_records.extend(parsed)
+            if not all_records:
+                raise RuntimeError(f"Local directory {local_dir} produced 0 valid numbering rows")
+            return all_records
+
+    timeout = float(os.getenv("OSS_NUMBERING_TIMEOUT_SECONDS", "120"))
+    proxy = os.getenv("OSS_NUMBERING_PROXY_URL", "").strip() or None
+    verify = _resolve_ssl_verify()
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Finenumbers-OSS/0.1",
+        "Accept": "text/csv,text/plain,*/*",
+    }
+
+    all_records = []
+    async with httpx.AsyncClient(
+        verify=verify,
+        proxy=proxy,
+        timeout=httpx.Timeout(timeout, connect=20.0),
+        follow_redirects=True,
+        headers=headers,
+    ) as client:
+        for filename, url in NUMBERING_CSV_URLS:
+            logger.info("Downloading %s from %s", filename, url)
+            resp = await client.get(url)
+            resp.raise_for_status()
+            parsed = parse_numbering_csv(resp.content, filename)
+            if not parsed:
+                raise RuntimeError(f"Downloaded {filename} from {url}, but parsed 0 valid rows")
+            logger.info("Parsed %s: %d rows", filename, len(parsed))
+            all_records.extend(parsed)
+
+    return all_records
+
+
+async def replace_numbering_table(
+    pool: asyncpg.Pool,
+    records: Sequence[NumberingRecord],
+) -> int:
+    """Atomically replace block_directories.numbering_resource via TRUNCATE + COPY."""
+    if not records:
+        raise ValueError(
+            "Список записей реестра нумерации пуст (0 строк) — TRUNCATE рабочей таблицы отменён."
+        )
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("TRUNCATE TABLE block_directories.numbering_resource RESTART IDENTITY")
+            batch_size = 50_000
+            for start in range(0, len(records), batch_size):
+                batch = records[start : start + batch_size]
+                await conn.copy_records_to_table(
+                    "numbering_resource",
+                    schema_name="block_directories",
+                    records=batch,
+                    columns=COPY_COLUMNS,
+                    timeout=NUMBERING_BULK_TIMEOUT_SECONDS,
+                )
+        await conn.execute(
+            "ANALYZE block_directories.numbering_resource",
+            timeout=NUMBERING_BULK_TIMEOUT_SECONDS,
+        )
+
+    try:
+        from blocks.management.rtu_numbers_service import rebuild_rtu_numbers_and_notify
+
+        await rebuild_rtu_numbers_and_notify(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync of block_management.rtu_numbers after numbering load failed",
+            exc_info=True,
+        )
+
+    return len(records)
+
+
+async def collect_numbering_resource(ctx: CollectorContext) -> int:
+    """Collector entrypoint for worker: downloads all 4 Mintsifry CSVs and atomically loads them."""
+    records = await fetch_all_numbering_csvs()
+    total = await replace_numbering_table(ctx.pool, records)
+    logger.info("Loaded %d total rows into block_directories.numbering_resource", total)
+    return total

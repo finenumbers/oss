@@ -1,0 +1,591 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any, Mapping, Sequence
+
+import asyncpg
+
+from app.core.block_contract import CollectorContext, quote_ident
+from app.db import BLOCK_UPDATED_CHANNEL
+from blocks.rtu_cdr.month_scope import MONTH_CONTROL_ID, month_bounds_naive_utc, parse_month_key
+from blocks.smg_cdr.config import SMG_CDR_DETAILS_BLOCK_ID
+from blocks.smg_cdr.scope import (
+    ALL_FILES_NODE_VALUE,
+    NODE_CONTROL_ID,
+    UNASSIGNED_NODE_VALUE,
+    VIEW_KEY_DETAILS,
+    rebuild_monthly_node_stats,
+    refresh_monthly_node_stats_for_slices,
+)
+
+logger = logging.getLogger("oss.smg_cdr.details")
+
+_COPY_BATCH_SIZE = 50_000
+_BACKFILL_CHUNK_SIZE = 50_000
+
+SMG_CALL_CATEGORY_INCOMING = "Входящий"
+SMG_CALL_CATEGORY_OUTGOING = "Исходящий"
+SMG_CALL_CATEGORY_INTERNAL = "Внутренний"
+SMG_CALL_CATEGORY_TRANSIT = "Транзит"
+
+SMG_CALL_STATUS_SUCCESS = "Успешный"
+SMG_CALL_STATUS_FAILED = "Неуспешный"
+
+_RTU_TRUNK_RE = re.compile(r"(?:^|[_\-\s])rtu$", re.IGNORECASE)
+
+SMG_RELEASE_SIDE_LABELS: Mapping[str, str] = {
+    "originate": "Абонент А",
+    "calling": "Абонент А",
+    "answer": "Абонент Б",
+    "called": "Абонент Б",
+    "system": "Шлюз",
+    "gateway": "Шлюз",
+    "smg": "Шлюз",
+    "local": "Шлюз",
+    "internal": "Шлюз",
+}
+
+SMG_CDR_DETAILS_COPY_COLUMNS: tuple[str, ...] = (
+    "file_id",
+    "source_marker",
+    "call_time",
+    "record_uid",
+    "call_date",
+    "call_hms",
+    "category",
+    "call_status",
+    "a_number",
+    "b_number",
+    "redirect_number",
+    "duration_sec",
+    "wait_sec",
+    "in_trunk",
+    "out_trunk",
+    "release_code",
+    "release_side",
+    "release_success",
+)
+
+_COPY_COLUMNS_SQL = ", ".join(quote_ident(col) for col in SMG_CDR_DETAILS_COPY_COLUMNS)
+
+_INSERT_DETAILS_DO_NOTHING_SQL = f"""
+WITH ins AS (
+    INSERT INTO block_smg_cdr.cdr_details ({_COPY_COLUMNS_SQL})
+    SELECT {_COPY_COLUMNS_SQL}
+    FROM _smg_cdr_details_stage
+    ON CONFLICT (call_time, source_marker, record_uid) DO NOTHING
+    RETURNING 1
+)
+SELECT COUNT(*) FROM ins
+"""
+
+_UPSERT_DETAILS_SQL = f"""
+WITH ins AS (
+    INSERT INTO block_smg_cdr.cdr_details ({_COPY_COLUMNS_SQL})
+    SELECT {_COPY_COLUMNS_SQL}
+    FROM _smg_cdr_details_stage
+    ON CONFLICT (call_time, source_marker, record_uid) DO UPDATE SET
+        file_id = EXCLUDED.file_id,
+        call_date = EXCLUDED.call_date,
+        call_hms = EXCLUDED.call_hms,
+        category = EXCLUDED.category,
+        call_status = EXCLUDED.call_status,
+        a_number = EXCLUDED.a_number,
+        b_number = EXCLUDED.b_number,
+        redirect_number = EXCLUDED.redirect_number,
+        duration_sec = EXCLUDED.duration_sec,
+        wait_sec = EXCLUDED.wait_sec,
+        in_trunk = EXCLUDED.in_trunk,
+        out_trunk = EXCLUDED.out_trunk,
+        release_code = EXCLUDED.release_code,
+        release_side = EXCLUDED.release_side,
+        release_success = EXCLUDED.release_success
+    RETURNING 1
+)
+SELECT COUNT(*) FROM ins
+"""
+
+_RAW_SOURCE_COLUMNS_SQL = """
+    file_id,
+    source_marker,
+    call_time,
+    record_uid,
+    setup_time,
+    connect_time,
+    disconnect_time,
+    duration,
+    release_cause,
+    call_release_info,
+    release_side_mark,
+    incoming_description,
+    outgoing_description,
+    incoming_cgpn,
+    outgoing_cgpn,
+    incoming_cdpn,
+    outgoing_cdpn,
+    incoming_redirecting_number,
+    outgoing_redirecting_number
+"""
+
+
+def _clean_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def is_rtu_trunk_name(name: str | None) -> bool:
+    """Return True when an SMG trunk description denotes the internal RTU leg (`*_RTU`)."""
+    cleaned = _clean_str(name)
+    if not cleaned:
+        return False
+    return bool(_RTU_TRUNK_RE.search(cleaned))
+
+
+def classify_smg_call_category(in_trunk: str | None, out_trunk: str | None) -> str:
+    """Classify an SMG trunk gateway call relative to the internal `*_RTU` leg."""
+    in_clean = _clean_str(in_trunk)
+    out_clean = _clean_str(out_trunk)
+    in_rtu = is_rtu_trunk_name(in_clean)
+    out_rtu = is_rtu_trunk_name(out_clean)
+
+    if in_rtu and out_rtu:
+        return SMG_CALL_CATEGORY_INTERNAL
+    if in_rtu:
+        return SMG_CALL_CATEGORY_OUTGOING
+    if out_rtu:
+        return SMG_CALL_CATEGORY_INCOMING
+    if in_clean and not out_clean:
+        return SMG_CALL_CATEGORY_INCOMING
+    return SMG_CALL_CATEGORY_TRANSIT
+
+
+def compute_smg_call_status(duration_sec: int) -> str:
+    return SMG_CALL_STATUS_SUCCESS if int(duration_sec) > 0 else SMG_CALL_STATUS_FAILED
+
+
+def compute_smg_wait_sec(
+    setup_time: datetime | None,
+    connect_time: datetime | None,
+    disconnect_time: datetime | None,
+) -> int | None:
+    """Compute ringing / post-dial wait time in whole seconds without timezone shifts."""
+    if setup_time is None:
+        return None
+    end_ts = connect_time or disconnect_time
+    if end_ts is None:
+        return None
+    delta = int(round((end_ts - setup_time).total_seconds()))
+    return max(0, delta)
+
+
+def format_smg_release_code(
+    release_cause: int | None,
+    call_release_info: str | None,
+) -> str | None:
+    info = _clean_str(call_release_info)
+    if release_cause is not None and info:
+        return f"{int(release_cause)} — {info}"
+    if release_cause is not None:
+        return str(int(release_cause))
+    return info
+
+
+def format_smg_release_side(release_side_mark: str | None) -> str | None:
+    cleaned = _clean_str(release_side_mark)
+    if not cleaned:
+        return None
+    return SMG_RELEASE_SIDE_LABELS.get(cleaned.lower(), cleaned)
+
+
+def build_smg_cdr_detail_record(raw_row: Mapping[str, Any]) -> tuple[datetime, tuple[Any, ...]]:
+    """Transform one `block_smg_cdr.raw_cdrs` row into a `block_smg_cdr.cdr_details` tuple."""
+    call_time: datetime = raw_row["call_time"]
+    call_date = call_time.date()
+    call_hms = call_time.strftime("%H:%M:%S")
+
+    in_trunk = _clean_str(raw_row.get("incoming_description"))
+    out_trunk = _clean_str(raw_row.get("outgoing_description"))
+    category = classify_smg_call_category(in_trunk, out_trunk)
+
+    raw_duration = raw_row.get("duration")
+    duration_sec = max(0, int(raw_duration)) if raw_duration is not None else 0
+    call_status = compute_smg_call_status(duration_sec)
+
+    # Prefer normalized outgoing numbers (canonical 11-digit 7xxxxxxxxxx on all 4 gateways),
+    # falling back to incoming numbers on unrouted/early-rejected calls.
+    a_number = _clean_str(raw_row.get("outgoing_cgpn")) or _clean_str(raw_row.get("incoming_cgpn"))
+    b_number = _clean_str(raw_row.get("outgoing_cdpn")) or _clean_str(raw_row.get("incoming_cdpn"))
+    redirect_number = _clean_str(raw_row.get("outgoing_redirecting_number")) or _clean_str(
+        raw_row.get("incoming_redirecting_number")
+    )
+
+    wait_sec = compute_smg_wait_sec(
+        raw_row.get("setup_time"),
+        raw_row.get("connect_time"),
+        raw_row.get("disconnect_time"),
+    )
+
+    raw_cause = raw_row.get("release_cause")
+    release_code = format_smg_release_code(raw_cause, raw_row.get("call_release_info"))
+    release_side = format_smg_release_side(raw_row.get("release_side_mark"))
+    release_success = raw_cause is not None and int(raw_cause) == 16
+
+    record = (
+        int(raw_row["file_id"]),
+        str(raw_row["source_marker"]),
+        call_time,
+        str(raw_row["record_uid"]),
+        call_date,
+        call_hms,
+        category,
+        call_status,
+        a_number,
+        b_number,
+        redirect_number,
+        duration_sec,
+        wait_sec,
+        in_trunk,
+        out_trunk,
+        release_code,
+        release_side,
+        release_success,
+    )
+    return call_time, record
+
+
+async def _write_smg_detail_records_in_tx(
+    conn: asyncpg.Connection,
+    raw_rows: Sequence[Mapping[str, Any]],
+    *,
+    upsert: bool = False,
+) -> tuple[int, set[tuple[int, int]]]:
+    """Ensure monthly partitions, COPY into a temp staging table, and insert/upsert into `cdr_details`."""
+    if not raw_rows:
+        return 0, set()
+
+    months: set[tuple[int, int]] = set()
+    records: list[tuple[Any, ...]] = []
+    for raw_row in raw_rows:
+        call_dt, rec = build_smg_cdr_detail_record(raw_row)
+        months.add((call_dt.year, call_dt.month))
+        records.append(rec)
+
+    for year, month in sorted(months):
+        await conn.execute(
+            "SELECT block_smg_cdr.ensure_cdr_details_partition($1::timestamp)",
+            datetime(year, month, 1, 0, 0, 0),
+        )
+
+    await conn.execute(
+        f"""
+        CREATE TEMP TABLE _smg_cdr_details_stage ON COMMIT DROP AS
+        SELECT {_COPY_COLUMNS_SQL}
+        FROM block_smg_cdr.cdr_details
+        WHERE FALSE
+        """
+    )
+
+    for start in range(0, len(records), _COPY_BATCH_SIZE):
+        batch = records[start : start + _COPY_BATCH_SIZE]
+        await conn.copy_records_to_table(
+            "_smg_cdr_details_stage",
+            records=batch,
+            columns=SMG_CDR_DETAILS_COPY_COLUMNS,
+        )
+
+    sql = _UPSERT_DETAILS_SQL if upsert else _INSERT_DETAILS_DO_NOTHING_SQL
+    affected = int(await conn.fetchval(sql) or 0)
+    await refresh_monthly_node_stats_for_slices(
+        conn,
+        view_key=VIEW_KEY_DETAILS,
+        months=months,
+    )
+    return affected, months
+
+
+async def sync_smg_cdr_details_for_file_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    file_id: int,
+) -> int:
+    """Incrementally populate `block_smg_cdr.cdr_details` for all `raw_cdrs` rows belonging to `file_id`."""
+    has_details = await conn.fetchval(
+        "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+    )
+    if not has_details:
+        return 0
+
+    raw_rows = await conn.fetch(
+        f"""
+        SELECT {_RAW_SOURCE_COLUMNS_SQL}
+        FROM block_smg_cdr.raw_cdrs
+        WHERE file_id = $1
+        ORDER BY call_time ASC, id ASC
+        """,
+        file_id,
+    )
+    if not raw_rows:
+        return 0
+    inserted, _months = await _write_smg_detail_records_in_tx(conn, raw_rows, upsert=False)
+    return inserted
+
+
+async def notify_smg_cdr_details_updated(pool: asyncpg.Pool) -> int:
+    """Update `core.block_state` for `smg_cdr_details` and broadcast PG NOTIFY for live SSE."""
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        has_details = await conn.fetchval(
+            "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+        )
+        if not has_details:
+            return 0
+        total_rows = int(
+            await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0
+        )
+        version: int = await conn.fetchval(
+            """
+            INSERT INTO core.block_state (
+                block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+            )
+            VALUES ($1, 1, 'ok', $2, NULL, $3, $2)
+            ON CONFLICT (block_id) DO UPDATE SET
+                data_version = core.block_state.data_version + 1,
+                sync_status = 'ok',
+                last_synced_at = $2,
+                last_error = NULL,
+                row_count_estimate = $3,
+                updated_at = $2
+            RETURNING data_version
+            """,
+            SMG_CDR_DETAILS_BLOCK_ID,
+            now,
+            total_rows,
+        )
+        payload = json.dumps(
+            {
+                "block_id": SMG_CDR_DETAILS_BLOCK_ID,
+                "version": version,
+                "sync_status": "ok",
+                "last_error": None,
+                "ts": now.isoformat(),
+            }
+        )
+        await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+    return total_rows
+
+
+async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
+    """Backfill any `raw_cdrs` rows not yet present in `cdr_details` and sync `monthly_node_stats`."""
+    async with pool.acquire() as conn:
+        has_details = await conn.fetchval(
+            "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+        )
+        if not has_details:
+            return 0
+        raw_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.raw_cdrs") or 0)
+        det_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0)
+
+    if raw_count == 0:
+        async with pool.acquire() as conn:
+            await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+        return 0
+
+    if det_count >= raw_count:
+        async with pool.acquire() as conn:
+            has_stats = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM block_smg_cdr.monthly_node_stats WHERE view_key = $1)",
+                VIEW_KEY_DETAILS,
+            )
+            if not has_stats:
+                await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+        return det_count
+
+    total_inserted = 0
+    while True:
+        async with pool.acquire() as conn:
+            missing_rows = await conn.fetch(
+                f"""
+                SELECT
+                    r.file_id,
+                    r.source_marker,
+                    r.call_time,
+                    r.record_uid,
+                    r.setup_time,
+                    r.connect_time,
+                    r.disconnect_time,
+                    r.duration,
+                    r.release_cause,
+                    r.call_release_info,
+                    r.release_side_mark,
+                    r.incoming_description,
+                    r.outgoing_description,
+                    r.incoming_cgpn,
+                    r.outgoing_cgpn,
+                    r.incoming_cdpn,
+                    r.outgoing_cdpn,
+                    r.incoming_redirecting_number,
+                    r.outgoing_redirecting_number
+                FROM block_smg_cdr.raw_cdrs r
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM block_smg_cdr.cdr_details d
+                    WHERE d.call_time = r.call_time
+                      AND d.source_marker = r.source_marker
+                      AND d.record_uid = r.record_uid
+                )
+                ORDER BY r.call_time ASC, r.id ASC
+                LIMIT $1
+                """,
+                _BACKFILL_CHUNK_SIZE,
+            )
+            if not missing_rows:
+                break
+            async with conn.transaction():
+                inserted, _months = await _write_smg_detail_records_in_tx(
+                    conn,
+                    missing_rows,
+                    upsert=False,
+                )
+                total_inserted += inserted
+            if len(missing_rows) < _BACKFILL_CHUNK_SIZE:
+                break
+
+    async with pool.acquire() as conn:
+        await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+        if total_inserted > 0:
+            await conn.execute("ANALYZE block_smg_cdr.cdr_details")
+        final_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0)
+
+    if total_inserted > 0:
+        logger.info("Backfilled %d SMG CDR detail row(s) (total=%d)", total_inserted, final_count)
+    return final_count
+
+
+async def recalculate_smg_cdr_details(
+    pool: asyncpg.Pool,
+    *,
+    month_key: str | None = None,
+    source_marker: str | None = None,
+) -> dict[str, int]:
+    """Recompute `block_smg_cdr.cdr_details` from `raw_cdrs` (optionally scoped by month and/or SMG node)."""
+    clean_marker = _clean_str(source_marker)
+    if clean_marker in (ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE):
+        clean_marker = None
+
+    async with pool.acquire() as conn:
+        if month_key:
+            year, month, _ = parse_month_key(month_key)
+            target_months = [(year, month)]
+        else:
+            if clean_marker:
+                month_rows = await conn.fetch(
+                    """
+                    SELECT DISTINCT
+                        EXTRACT(YEAR FROM call_time)::int AS y,
+                        EXTRACT(MONTH FROM call_time)::int AS m
+                    FROM block_smg_cdr.raw_cdrs
+                    WHERE source_marker = $1
+                    ORDER BY 1 ASC, 2 ASC
+                    """,
+                    clean_marker,
+                )
+            else:
+                month_rows = await conn.fetch(
+                    """
+                    SELECT DISTINCT
+                        EXTRACT(YEAR FROM call_time)::int AS y,
+                        EXTRACT(MONTH FROM call_time)::int AS m
+                    FROM block_smg_cdr.raw_cdrs
+                    ORDER BY 1 ASC, 2 ASC
+                    """
+                )
+            target_months = [(int(r["y"]), int(r["m"])) for r in month_rows]
+
+    updated_total = 0
+    for year, month in target_months:
+        start, end = month_bounds_naive_utc(year, month)
+        async with pool.acquire() as conn:
+            if clean_marker:
+                raw_rows = await conn.fetch(
+                    f"""
+                    SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                    FROM block_smg_cdr.raw_cdrs
+                    WHERE call_time >= $1 AND call_time < $2
+                      AND source_marker = $3
+                    ORDER BY call_time ASC, id ASC
+                    """,
+                    start,
+                    end,
+                    clean_marker,
+                )
+            else:
+                raw_rows = await conn.fetch(
+                    f"""
+                    SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                    FROM block_smg_cdr.raw_cdrs
+                    WHERE call_time >= $1 AND call_time < $2
+                    ORDER BY call_time ASC, id ASC
+                    """,
+                    start,
+                    end,
+                )
+            async with conn.transaction():
+                if raw_rows:
+                    affected, _months = await _write_smg_detail_records_in_tx(
+                        conn,
+                        raw_rows,
+                        upsert=True,
+                    )
+                    updated_total += affected
+                else:
+                    await refresh_monthly_node_stats_for_slices(
+                        conn,
+                        view_key=VIEW_KEY_DETAILS,
+                        months=[(year, month)],
+                    )
+
+    async with pool.acquire() as conn:
+        await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+        if updated_total > 0:
+            await conn.execute("ANALYZE block_smg_cdr.cdr_details")
+        total_rows = int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0)
+
+    logger.info(
+        "Recalculated SMG CDR details (month=%s, node=%s): updated=%d, total=%d",
+        month_key or "all",
+        clean_marker or "all",
+        updated_total,
+        total_rows,
+    )
+    return {"updated": updated_total, "total": total_rows}
+
+
+async def startup_backfill_smg_cdr_details(pool: asyncpg.Pool) -> int | None:
+    return await backfill_missing_smg_cdr_details(pool)
+
+
+async def handle_recalculate_smg_details_action(
+    payload: dict[str, Any],
+    ctx: CollectorContext,
+) -> dict[str, Any]:
+    raw_month = payload.get(MONTH_CONTROL_ID) if isinstance(payload, dict) else None
+    raw_node = payload.get(NODE_CONTROL_ID) if isinstance(payload, dict) else None
+    month_key = str(raw_month).strip() if raw_month else None
+    source_marker = str(raw_node).strip() if raw_node else None
+
+    stats = await recalculate_smg_cdr_details(
+        ctx.pool,
+        month_key=month_key,
+        source_marker=source_marker,
+    )
+    await ctx.notify_updated(
+        sync_status="ok",
+        row_count_estimate=stats["total"],
+        last_error=None,
+    )
+    return stats

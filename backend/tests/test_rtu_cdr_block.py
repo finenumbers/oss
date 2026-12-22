@@ -1,0 +1,1666 @@
+from __future__ import annotations
+
+import ftplib
+import gzip
+import io
+import json
+import threading
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from urllib.parse import parse_qs
+
+import httpx
+import openpyxl
+import pytest
+import pytest_asyncio
+import xlsxwriter
+from httpx import ASGITransport, AsyncClient
+
+from app.core.block_contract import CollectorContext
+from app.main import create_app
+from blocks.rtu_cdr.calltrace_service import (
+    MAX_CALLTRACE_ATTEMPTS,
+    PendingCalltraceRow,
+    enrich_missing_calltraces,
+    group_pending_rows_into_windows,
+    match_voipmonitor_leg,
+)
+from blocks.rtu_cdr.details_service import (
+    backfill_missing_cdr_details,
+    compute_call_status,
+    compute_call_tariff_fields,
+    compute_duration_and_minutes,
+    recalculate_cdr_details,
+)
+from blocks.variables.tariffs_seed import INITIAL_TARIFF_RECORDS
+from blocks.variables.tariffs_service import build_tariff_lookup_index
+from blocks.rtu_cdr.ftp_config import (
+    CsvParseOptions,
+    FtpRuntimeConfig,
+    RTU_CDR_GROUP_ID,
+    RtuCdrConfigError,
+    check_rtu_cdr_ftp_connection,
+    normalize_ftp_upload_dir,
+    parse_allowed_networks,
+)
+from blocks.rtu_cdr.ftp_server import BruteForceGuard, FtpConfigStore, create_ftp_server
+from blocks.rtu_cdr.ingest import (
+    archive_incoming_file,
+    collect_pending_rtu_cdr_files,
+    compute_file_sha256,
+    is_rtu_ftp_probe_file,
+    is_temporary_upload_name,
+    normalize_csv_headers,
+    parse_cdr_csv,
+    register_received_file,
+)
+from blocks.rtu_cdr.month_scope import (
+    VIEW_KEY_DETAILS,
+    VIEW_KEY_FILES,
+    VIEW_KEY_RAW,
+    current_utc_month_key,
+    format_ru_month_label,
+    rebuild_monthly_stats,
+)
+from blocks.rtu_cdr.schema import RTU_CDR_FIELD_KEYS, RTU_CDR_FIELDS, parse_rtu_cdr_timestamp
+from blocks.rtu_cdr.voipmonitor_client import (
+    VoipmonitorConfigError,
+    VoipmonitorReadOnlyViolation,
+    assert_read_only_voipmonitor_task,
+    check_voipmonitor_connection,
+    normalize_voipmonitor_base_url,
+    parse_voipmonitor_config,
+)
+from tests.conftest import bypass_auth_for_test
+
+
+def test_rtu_cdr_config_helpers_and_csv_parser() -> None:
+    # 1. Network allowlist & upload dir validation
+    nets = parse_allowed_networks("192.0.2.10, 10.20.0.0/16; 2001:db8::/32")
+    assert len(nets) == 3
+    assert parse_allowed_networks("") == ()
+    with pytest.raises(RtuCdrConfigError):
+        parse_allowed_networks("not-an-ip")
+
+    assert normalize_ftp_upload_dir("") == "/"
+    assert normalize_ftp_upload_dir("/cdr/rtu/") == "/cdr/rtu"
+    with pytest.raises(RtuCdrConfigError):
+        normalize_ftp_upload_dir("/cdr/../etc")
+
+    # 2. Temporary filename guard & RTU FTP connection probe detector
+    assert is_temporary_upload_name("cdr_2026.csv.tmp") is True
+    assert is_temporary_upload_name("cdr_2026.part") is True
+    assert is_temporary_upload_name(".hidden.csv") is True
+    assert is_temporary_upload_name("20261222_062414") is False
+
+    assert is_rtu_ftp_probe_file(b"Test", "00000000000000000000000000000001.txt") is True
+    assert is_rtu_ftp_probe_file(b"\xef\xbb\xbfTest\r\n", "probe.txt") is True
+    assert is_rtu_ftp_probe_file(b'"cdr_id";"cdr_date"\n', "20261222_062414") is False
+    assert is_rtu_ftp_probe_file(b"", "empty.csv") is False
+
+    # 3. Canonical 120-column schema & UTC timestamp parser (verbatim, no tz shift)
+    assert len(RTU_CDR_FIELDS) == 120
+    assert RTU_CDR_FIELD_KEYS[0] == "cdr_id"
+    assert RTU_CDR_FIELD_KEYS[1] == "cdr_date"
+    assert RTU_CDR_FIELD_KEYS[-1] == "disconnect_code"
+    ts = parse_rtu_cdr_timestamp("2026-12-22 06:25:17")
+    assert ts == datetime(2026, 12, 22, 6, 25, 17)
+    assert ts.tzinfo is None
+    assert parse_rtu_cdr_timestamp("0000-00-00 00:00:00") is None
+    assert parse_rtu_cdr_timestamp("") is None
+
+    # 4. Header normalization (BOM, blanks, duplicates)
+    assert normalize_csv_headers(["\ufeffcdr_id", "in_ani", "", "in_ani"]) == [
+        "cdr_id",
+        "in_ani",
+        "Колонка 3",
+        "in_ani (2)",
+    ]
+
+    # 5. Standard RTU 2.2 CSV (semicolon, double quotes, milliseconds, IP:port, empty cells)
+    csv_utf8 = (
+        '\ufeff"cdr_id";"cdr_date";"in_ani";"in_dnis";"elapsed_time";"remote_src_sig_address";"disconnect_code_string"\r\n'
+        '"202612220000004082";"2026-12-22 06:25:17";"73430000030";"89000000055";"10730";"198.51.100.67:5060";""\r\n'
+        '"202612220000004083";"2026-12-22 06:25:20";"73430000030";"78000000001";"0";"198.51.100.67:5060";"TS, 10; BYE"\r\n'
+    ).encode("utf-8")
+    parsed = parse_cdr_csv(csv_utf8, filename="20261222_062517", options=CsvParseOptions())
+    assert parsed.encoding == "utf-8"
+    assert parsed.delimiter == ";"
+    assert parsed.is_empty is False
+    assert len(parsed.rows) == 2
+    assert parsed.rows[0][1][6] is None
+    assert parsed.rows[1][1][6] == "TS, 10; BYE"
+
+    # 6. CP1251 auto-detection
+    csv_cp1251 = "cdr_id;cdr_date;disconnect_code_string\n202612220000000001;2026-12-22 06:01:00;Завершён\n".encode("cp1251")
+    parsed_1251 = parse_cdr_csv(csv_cp1251, filename="legacy.csv", options=CsvParseOptions(encoding="auto"))
+    assert parsed_1251.encoding == "cp1251"
+    assert parsed_1251.rows[0][1][2] == "Завершён"
+
+    # 7. Empty 0-byte file and header-only file ("Сохранять пустой файл" = checked in RTU 2.2)
+    empty_0 = parse_cdr_csv(b"", filename="empty.csv", options=CsvParseOptions())
+    assert empty_0.is_empty is True
+    assert empty_0.headers == ()
+
+    header_only = parse_cdr_csv(
+        '"cdr_id";"cdr_date";"in_ani"\n'.encode("utf-8"),
+        filename="header_only.csv",
+        options=CsvParseOptions(),
+    )
+    assert header_only.is_empty is True
+    assert header_only.headers == ("cdr_id", "cdr_date", "in_ani")
+
+    # 8. GZIP and ZIP transparent decompression
+    gz_payload = gzip.compress(csv_utf8)
+    parsed_gz = parse_cdr_csv(gz_payload, filename="20261222_062517.csv.gz", options=CsvParseOptions())
+    assert len(parsed_gz.rows) == 2
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("inner.csv", csv_utf8)
+    parsed_zip = parse_cdr_csv(zip_buf.getvalue(), filename="rtu.zip", options=CsvParseOptions())
+    assert len(parsed_zip.rows) == 2
+
+    # 9. BruteForceGuard
+    bf = BruteForceGuard(max_failures=3, window_seconds=60.0, ban_seconds=60.0)
+    assert bf.is_banned("198.51.100.7") is False
+    assert bf.record_failure("198.51.100.7") is False
+    assert bf.record_failure("198.51.100.7") is False
+    assert bf.record_failure("198.51.100.7") is True
+    assert bf.is_banned("198.51.100.7") is True
+    bf.record_success("198.51.100.7")
+    assert bf.is_banned("198.51.100.7") is False
+
+    # 10. Month label formatting and billing duration/minutes (3s protective interval, ceil to full minutes)
+    assert format_ru_month_label("2026-12", 162972) == "Декабрь 2026 года (162 972)"
+    assert format_ru_month_label("2027-01", 0) == "Январь 2027 года (0)"
+    assert compute_duration_and_minutes(None) == (0, 0)
+    assert compute_duration_and_minutes(0) == (0, 0)
+    assert compute_duration_and_minutes(226) == (1, 0)
+    assert compute_duration_and_minutes(2847) == (3, 0)
+    assert compute_duration_and_minutes(3000) == (3, 0)
+    assert compute_duration_and_minutes(3001) == (4, 1)
+    assert compute_duration_and_minutes(3627) == (4, 1)
+    assert compute_duration_and_minutes(60000) == (60, 1)
+    assert compute_duration_and_minutes(60001) == (61, 2)
+    assert compute_duration_and_minutes(120001) == (121, 3)
+
+    # 10b. Call status rules: Service_Parking priority > duration_sec > 0 -> Успешный > else Неуспешный
+    assert compute_call_status("Service_Parking", 0) == "Паркинг"
+    assert compute_call_status("Service_Parking", 15) == "Паркинг"
+    assert compute_call_status("  Service_Parking  ", 3) == "Паркинг"
+    assert compute_call_status("DP_Region_01_LDC", 1) == "Успешный"
+    assert compute_call_status("DP_Region_01_LDC", 75) == "Успешный"
+    assert compute_call_status(None, 5) == "Успешный"
+    assert compute_call_status("DP_Region_01_LDC", 0) == "Неуспешный"
+    assert compute_call_status(None, 0) == "Неуспешный"
+    assert compute_call_status("service_parking", 10) == "Успешный"
+
+    # 11. Outbound call_type, direction & cost resolution using Tariffs (ABC + full-number digits + local city override)
+    tariff_index = build_tariff_lookup_index(
+        [
+            {"direction": r[0], "abc": r[2], "digits": r[3], "tariff_type": r[5], "price": r[6]}
+            for r in INITIAL_TARIFF_RECORDS
+        ]
+    )
+    # Outgoing mobile (0m -> 0.00, 3m -> 5.40)
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "79000000101", 0, tariff_index) == (
+        "Мобильный",
+        "Мобильные РФ",
+        Decimal("0.00"),
+    )
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "79000000101", 3, tariff_index) == (
+        "Мобильный",
+        "Мобильные РФ",
+        Decimal("5.40"),
+    )
+    # Mobile -> Mobile stays Мобильный (local rule applies ONLY to city directions starting with "г. ")
+    assert compute_call_tariff_fields("Исходящий", "79000000123", "79000000101", 2, tariff_index) == (
+        "Мобильный",
+        "Мобильные РФ",
+        Decimal("3.60"),
+    )
+    # Local city call across different ABC prefixes of the SAME city (73832 <-> 73833 г. Новосибирск, 7495 <-> 7499 г. Москва)
+    assert compute_call_tariff_fields("Исходящий", "73832000022", "73833000012", 5, tariff_index) == (
+        "Местный",
+        "г. Новосибирск",
+        Decimal("0.00"),
+    )
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "73832000004", 4, tariff_index) == (
+        "Местный",
+        "г. Новосибирск",
+        Decimal("0.00"),
+    )
+    assert compute_call_tariff_fields("Исходящий", "74950001122", "74990004455", 3, tariff_index) == (
+        "Местный",
+        "г. Москва",
+        Decimal("0.00"),
+    )
+    # City -> Oblast (г. Новосибирск -> Новосибирская область) is NOT local -> Междугородный
+    assert compute_call_tariff_fields("Исходящий", "73832000022", "73835000022", 2, tariff_index) == (
+        "Междугородный",
+        "Новосибирская область",
+        Decimal("6.00"),
+    )
+    # Oblast -> Oblast (direction doesn't start with "г. ") stays Междугородный
+    assert compute_call_tariff_fields("Исходящий", "73835000022", "73836000022", 2, tariff_index) == (
+        "Междугородный",
+        "Новосибирская область",
+        Decimal("6.00"),
+    )
+    # City -> Different City -> Междугородный
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "74950001122", 2, tariff_index) == (
+        "Междугородный",
+        "г. Москва",
+        Decimal("1.40"),
+    )
+    # Free call 7800, International with NULL price, Invalid lengths, Non-canonical 8-prefix, Non-outgoing
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "78000000001", 5, tariff_index) == (
+        "Бесплатный вызов",
+        "Бесплатный вызов",
+        Decimal("0.00"),
+    )
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "78400000001", 2, tariff_index) == (
+        "Международный",
+        "Абхазия",
+        None,
+    )
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "789000000123", 2, tariff_index) == (
+        None,
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Исходящий", "73833000012", "89000000101", 2, tariff_index) == (
+        None,
+        None,
+        None,
+    )
+    # Incoming & Phantom: resolve ONLY call_type by a_number (with symmetric local city override); direction & cost stay None
+    assert compute_call_tariff_fields("Входящий", "79000000101", "73833000012", 2, tariff_index) == (
+        "Мобильный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "73832000022", "73833000012", 2, tariff_index) == (
+        "Местный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "74990004455", "74950001122", 2, tariff_index) == (
+        "Местный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "74950001122", "73833000012", 2, tariff_index) == (
+        "Междугородный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "73835000022", "73833000012", 2, tariff_index) == (
+        "Междугородный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "73833000012", "79000000101", 2, tariff_index) == (
+        "Междугородный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "77010000001", "73833000012", 2, tariff_index) == (
+        "Международный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "442000000001", "73833000012", 2, tariff_index) == (
+        "Международный",
+        None,
+        None,
+    )
+    # Incoming 7-digit local A-number without city prefix & non-canonical 8-prefix -> None (strict tariff match)
+    assert compute_call_tariff_fields("Входящий", "2000001", "73912000027", 2, tariff_index) == (
+        None,
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Входящий", "89000000101", "73833000012", 2, tariff_index) == (
+        None,
+        None,
+        None,
+    )
+    # Phantom calls: same A-number logic, preserving Бесплатный вызов and rejecting short FMC numbers
+    assert compute_call_tariff_fields("Фантомный", "79000000123", "73433000099", 2, tariff_index) == (
+        "Мобильный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Фантомный", "73432000022", "73433000099", 2, tariff_index) == (
+        "Местный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Фантомный", "73833000012", "79000000101", 2, tariff_index) == (
+        "Междугородный",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Фантомный", "78000000002", "73433000099", 2, tariff_index) == (
+        "Бесплатный вызов",
+        None,
+        None,
+    )
+    assert compute_call_tariff_fields("Фантомный", "7192", "79000000342", 2, tariff_index) == (
+        None,
+        None,
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rtu_cdr_live_ftp_pasv_upload_permissions_and_selfcheck(tmp_path: Path) -> None:
+    spool_dir = tmp_path / "spool"
+    ftp_root = spool_dir / "ftp_root"
+    received: list[tuple[Path, str, str | None]] = []
+    received_ev = threading.Event()
+
+    def _on_file(path: Path, filename: str, remote_ip: str | None) -> None:
+        received.append((path, filename, remote_ip))
+        received_ev.set()
+
+    initial_cfg = FtpRuntimeConfig(
+        enabled=False,
+        login="rtu_user",
+        password="secret-ftp-password",
+        upload_dir="/cdr",
+        allowed_networks=(),
+        passive_host="127.0.0.1",
+    )
+    store = FtpConfigStore(initial_cfg, ftp_root)
+    server = create_ftp_server(
+        bind_host="127.0.0.1",
+        bind_port=0,
+        config_store=store,
+        spool_dir=spool_dir,
+        pasv_min=41200,
+        pasv_max=41220,
+        max_file_bytes=5_000_000,
+        on_completed_file=_on_file,
+    )
+    bound_port = int(server.socket.getsockname()[1])
+    srv_thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"timeout": 0.2, "blocking": True, "handle_exit": False},
+        daemon=True,
+    )
+    srv_thread.start()
+    try:
+        # 1. Disabled receiver rejects login
+        with pytest.raises(ftplib.error_perm):
+            with ftplib.FTP() as ftp:
+                ftp.connect("127.0.0.1", bound_port, timeout=5)
+                ftp.login("rtu_user", "secret-ftp-password")
+
+        # 2. Enable receiver dynamically (no server restart!)
+        store.update(
+            FtpRuntimeConfig(
+                enabled=True,
+                login="rtu_user",
+                password="secret-ftp-password",
+                upload_dir="/cdr",
+                allowed_networks=(),
+                passive_host="127.0.0.1",
+            )
+        )
+
+        # 3. Anonymous login is strictly forbidden
+        with pytest.raises(ftplib.error_perm):
+            with ftplib.FTP() as ftp:
+                ftp.connect("127.0.0.1", bound_port, timeout=5)
+                ftp.login("anonymous", "anon@example.com")
+
+        # 4. Self-check succeeds in passive mode
+        check_ok = await check_rtu_cdr_ftp_connection(
+            {
+                "ftp_enabled": "true",
+                "ftp_login": "rtu_user",
+                "ftp_password": "secret-ftp-password",
+                "ftp_upload_dir": "/cdr",
+            },
+            host="127.0.0.1",
+            port=bound_port,
+        )
+        assert check_ok.ok is True
+        assert "PASV" in check_ok.message
+        assert check_ok.details["pwd"] == "/cdr"
+
+        # 5. Passive upload (STOR) + atomic temp rename (STOR .tmp -> RNTO) + write-only guard
+        with ftplib.FTP() as ftp:
+            ftp.connect("127.0.0.1", bound_port, timeout=5)
+            ftp.login("rtu_user", "secret-ftp-password")
+            ftp.set_pasv(True)
+            ftp.cwd("/cdr")
+
+            payload = b'"cdr_id";"cdr_date"\n"202612220000000001";"2026-12-22 06:00:00"\n'
+            ftp.storbinary("STOR direct_01.csv", io.BytesIO(payload))
+
+            ftp.storbinary("STOR staged_02.csv.tmp", io.BytesIO(payload))
+            time.sleep(0.15)
+            assert [name for _, name, _ in received] == ["direct_01.csv"]
+
+            ftp.rename("staged_02.csv.tmp", "staged_02.csv")
+
+            with pytest.raises(ftplib.error_perm):
+                ftp.retrbinary("RETR direct_01.csv", lambda _b: None)
+            with pytest.raises(ftplib.error_perm):
+                ftp.delete("direct_01.csv")
+
+        deadline = time.monotonic() + 2.0
+        while len(received) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert [name for _, name, _ in received] == ["direct_01.csv", "staged_02.csv"]
+    finally:
+        server.close_all()
+        srv_thread.join(timeout=3.0)
+
+
+@pytest_asyncio.fixture
+async def rtu_cdr_client():
+    app = create_app(discover_blocks=True)
+    bypass_auth_for_test(app)
+    async with app.router.lifespan_context(app):
+        pool = app.state.db.require_pool()
+        async with pool.acquire() as conn:
+            saved_settings = await conn.fetch(
+                "SELECT setting_key, value, is_secret FROM core.block_group_settings WHERE group_id = $1",
+                RTU_CDR_GROUP_ID,
+            )
+            existing_file_ids = {
+                int(r["id"])
+                for r in await conn.fetch("SELECT id FROM block_rtu_cdr.ingested_files")
+            }
+            existing_eq_ids = {
+                int(r["id"])
+                for r in await conn.fetch("SELECT id FROM block_rtu.equipment")
+            }
+            saved_tariffs = await conn.fetch(
+                "SELECT * FROM block_variables.tariffs ORDER BY id ASC"
+            )
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            try:
+                yield client, app
+            finally:
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "DELETE FROM core.block_group_settings WHERE group_id = $1",
+                            RTU_CDR_GROUP_ID,
+                        )
+                        for r in saved_settings:
+                            await conn.execute(
+                                """
+                                INSERT INTO core.block_group_settings (group_id, setting_key, value, is_secret)
+                                VALUES ($1, $2, $3, $4)
+                                """,
+                                RTU_CDR_GROUP_ID,
+                                r["setting_key"],
+                                r["value"],
+                                r["is_secret"],
+                            )
+                        if not existing_file_ids:
+                            await conn.execute("DELETE FROM block_rtu_cdr.ingested_files")
+                        else:
+                            await conn.execute(
+                                "DELETE FROM block_rtu_cdr.ingested_files WHERE NOT (id = ANY($1::bigint[]))",
+                                list(existing_file_ids),
+                            )
+                        if not existing_eq_ids:
+                            await conn.execute("DELETE FROM block_rtu.equipment")
+                        else:
+                            await conn.execute(
+                                "DELETE FROM block_rtu.equipment WHERE NOT (id = ANY($1::integer[]))",
+                                list(existing_eq_ids),
+                            )
+                        await conn.execute("DELETE FROM block_variables.tariffs")
+                        if saved_tariffs:
+                            t_cols = [c for c in saved_tariffs[0].keys() if c != "id"]
+                            await conn.copy_records_to_table(
+                                "tariffs",
+                                schema_name="block_variables",
+                                records=[tuple(r[c] for c in t_cols) for r in saved_tariffs],
+                                columns=t_cols,
+                            )
+                        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+                        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+
+
+@pytest.mark.asyncio
+async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
+    rtu_cdr_client,
+    tmp_path: Path,
+) -> None:
+    client, app = rtu_cdr_client
+    pool = app.state.db.require_pool()
+    spool_dir = tmp_path / "cdr_spool"
+
+    # 1. Verify sidebar group position & section order: Детализация first, Сырые данные second
+    catalog = (await client.get("/api/blocks")).json()
+    group_ids = [g["id"] for g in catalog["groups"]]
+    assert group_ids.index("rtu_cdr") == group_ids.index("rtu") + 1
+    cdr_blocks = [b for b in catalog["blocks"] if b["group_id"] == "rtu_cdr"]
+    assert [b["id"] for b in cdr_blocks] == ["rtu_cdr_details", "rtu_cdr_raw"]
+    assert [b["title"] for b in cdr_blocks] == ["Детализация", "Сырые данные"]
+
+    # 2. Verify settings API (FTP fields, secret redaction, connection test)
+    s_get = await client.get("/api/block-groups/rtu_cdr/settings")
+    assert s_get.status_code == 200
+    s_body = s_get.json()
+    assert s_body["group_title"] == "Трафик РТУ"
+    field_keys = {f["key"] for f in s_body["fields"]}
+    assert {
+        "ftp_enabled",
+        "ftp_login",
+        "ftp_password",
+        "ftp_upload_dir",
+        "ftp_allowed_ips",
+        "ftp_passive_host",
+        "cdr_delimiter",
+        "cdr_quotechar",
+        "cdr_encoding",
+        "cdr_file_retention_days",
+        "voipmonitor_url",
+        "voipmonitor_login",
+        "voipmonitor_password",
+        "voipmonitor_sensor_id",
+        "voipmonitor_verify_ssl",
+    }.issubset(field_keys)
+    assert [ct["id"] for ct in s_body["connection_tests"]] == [
+        "rtu_cdr_ftp_selfcheck",
+        "rtu_cdr_voipmonitor",
+    ]
+
+    put_res = await client.put(
+        "/api/block-groups/rtu_cdr/settings",
+        json={
+            "values": {
+                "ftp_enabled": True,
+                "ftp_login": "rtu_cdr",
+                "ftp_password": "very-strong-password",
+                "ftp_upload_dir": "/",
+                "cdr_delimiter": ";",
+                "cdr_quotechar": '"',
+                "cdr_encoding": "auto",
+                "voipmonitor_url": "https://voipmon.example.com",
+                "voipmonitor_login": "oss_readonly",
+                "voipmonitor_password": "vm-secret-password",
+                "voipmonitor_sensor_id": 2,
+                "voipmonitor_verify_ssl": True,
+            }
+        },
+    )
+    assert put_res.status_code == 200
+    pw_field = next(f for f in put_res.json()["fields"] if f["key"] == "ftp_password")
+    assert pw_field["has_value"] is True
+    assert pw_field["value"] == ""
+    vm_pw_field = next(f for f in put_res.json()["fields"] if f["key"] == "voipmonitor_password")
+    assert vm_pw_field["has_value"] is True
+    assert vm_pw_field["value"] == ""
+
+    # Verify dynamic link_template on Calltrace In / Out when voipmonitor_url is configured
+    det_meta_with_vm = (await client.get("/api/blocks/rtu_cdr_details/meta")).json()
+    det_cols_by_key = {c["key"]: c for c in det_meta_with_vm["columns"]}
+    assert det_cols_by_key["calltrace_in"]["link_template"] == "https://voipmon.example.com/admin.php?cdrId={value}"
+    assert det_cols_by_key["calltrace_out"]["link_template"] == "https://voipmon.example.com/admin.php?cdrId={value}"
+
+    # Clear VoIPmonitor credentials so the offline FTP/recalculate E2E test below makes zero external HTTP calls
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM core.block_group_settings WHERE group_id = $1 AND setting_key LIKE 'voipmonitor_%'",
+            RTU_CDR_GROUP_ID,
+        )
+
+    # 3. Verify static meta: strictly 2 views ("raw", "files"), month_select scope, and 120 RTU headers
+    curr_ym = current_utc_month_key()
+    curr_year, curr_month = (int(p) for p in curr_ym.split("-"))
+    prev_year, prev_month = (curr_year - 1, 12) if curr_month == 1 else (curr_year, curr_month - 1)
+    prev_ym = f"{prev_year:04d}-{prev_month:02d}"
+
+    meta = (await client.get("/api/blocks/rtu_cdr_raw/meta")).json()
+    assert meta["dynamic_columns"] is False
+    assert [v["id"] for v in meta["views"]] == ["raw", "files"]
+    assert [v["label"] for v in meta["views"]] == ["Сырые данные (CDR)", "Журнал FTP-файлов"]
+    assert any(
+        c["id"] == "month" and c["kind"] == "month_select" and c["is_scope"] is True
+        for c in meta["toolbar_controls"]
+    )
+    assert any(o["value"] == curr_ym and o["default"] is True for o in meta["toolbar_options"]["month"])
+    col_keys = [c["key"] for c in meta["columns"]]
+    col_labels = [c["label"] for c in meta["columns"]]
+    col_formats = {c["key"]: c["format"] for c in meta["columns"]}
+    assert col_keys[:120] == list(RTU_CDR_FIELD_KEYS)
+    assert col_labels[:120] == list(RTU_CDR_FIELD_KEYS)
+    assert col_keys[120:] == ["source_file", "loaded_at"]
+    assert col_formats["in_ani"] == "mono"
+    assert col_formats["in_dnis"] == "mono"
+    assert col_formats["bill_ani"] == "mono_bold"
+    assert col_formats["bill_dnis"] == "mono_bold"
+    assert meta["row_highlights"][0] == {
+        "column": "category",
+        "equals": "Фантомный",
+        "tone": "success",
+    }
+
+    # 3b. Verify "Детализация" meta: exact 20 columns, month_select scope, default sort by call_time desc
+    det_meta = (await client.get("/api/blocks/rtu_cdr_details/meta")).json()
+    assert det_meta["row_highlights"][0] == {
+        "column": "category",
+        "equals": "Фантомный",
+        "tone": "success",
+    }
+    assert [c["label"] for c in det_meta["columns"]] == [
+        "Дата",
+        "Время",
+        "Категория",
+        "Тип",
+        "Статус",
+        "А-номер",
+        "Сторона А",
+        "Б-номер",
+        "Сторона Б",
+        "Переадресация",
+        "Направление",
+        "Секунды",
+        "Минуты",
+        "Стоимость",
+        "Инициирующее устройство",
+        "Терминирующее устройство",
+        "Объект набора",
+        "Код завершения",
+        "Calltrace In",
+        "Calltrace Out",
+    ]
+    assert det_meta["default_sort"] == {"column": "call_time", "direction": "desc"}
+    det_col_formats = {c["key"]: c["format"] for c in det_meta["columns"]}
+    assert det_col_formats["cost"] == "decimal_2"
+    assert any(
+        c["id"] == "month" and c["kind"] == "month_select" and c["is_scope"] is True
+        for c in det_meta["toolbar_controls"]
+    )
+    assert any(o["value"] == curr_ym and o["default"] is True for o in det_meta["toolbar_options"]["month"])
+
+    # Seed two test RTU equipment descriptions so Сторона А / Сторона Б & Категория can be verified
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO block_rtu.equipment (id, enabled, name, description, equipment_type_code, endpoint_number)
+            VALUES
+                (990001, TRUE, 'TestPBX_73833000012', 'Тест Клиент А', 6, '73833000012'),
+                (990002, TRUE, 'TestPBX_73833000061', 'Тест Клиент Б', 6, '73833000061')
+            ON CONFLICT (id) DO UPDATE SET description = EXCLUDED.description, endpoint_number = EXCLUDED.endpoint_number
+            """
+        )
+
+    # 4. Verify partitioned DB table columns match all 120 canonical RTU keys
+    async with pool.acquire() as conn:
+        db_cols = {
+            str(r["column_name"])
+            for r in await conn.fetch(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'block_rtu_cdr' AND table_name = 'raw_cdrs'
+                """
+            )
+        }
+    assert set(RTU_CDR_FIELD_KEYS).issubset(db_cols)
+    assert "extra_fields" in db_cols
+
+    # 5. Stage realistic RTU 2.2 FTP files (including probe, reroute, multi-month, overlap dedup, extra col)
+    async def _stage_file(name: str, content: bytes, ip: str = "192.0.2.55") -> int:
+        tmp_f = tmp_path / f"upload_{time.monotonic_ns()}_{name}"
+        tmp_f.write_bytes(content)
+        sha, size = compute_file_sha256(tmp_f)
+        archived = archive_incoming_file(tmp_f, spool_dir, name)
+        return await register_received_file(
+            pool,
+            filename=name,
+            spool_path=str(archived),
+            remote_ip=ip,
+            size_bytes=size,
+            sha256=sha,
+        )
+
+    curr_d1 = f"{curr_ym}-10"
+    curr_d2 = f"{curr_ym}-22"
+    curr_d2_ru = f"22.{curr_month:02d}.{curr_year:04d}"
+    prev_d1 = f"{prev_ym}-15"
+
+    csv_curr = (
+        '"cdr_id";"cdr_date";"in_ani";"in_dnis";"out_ani";"out_dnis";"bill_ani";"bill_dnis";'
+        '"sig_node_name";"remote_src_sig_address";"conf_id";"src_name";"dst_name";"dp_name";"elapsed_time";'
+        '"setup_time";"connect_time";"disconnect_time";"route_retries";"scd";"pdd";"src_media_bytes_in";'
+        '"last_cdr";"in_orig_dnis";"out_orig_dnis";"disconnect_code_string";"disconnect_code_success";'
+        '"src_disconnect_codes";"disconnect_code"\r\n'
+        # 1. Reroute attempt 1 (last_cdr = "", unanswered, failed, Outgoing via a_party)
+        f'"202612220000004113";"{curr_d2} 06:25:49";"73833000012";"79000000101";"73833000012";"79000000101";'
+        '"73833000012";"79000000101";"signaling-1";"198.51.100.67:5060";"conf-test-0001";'
+        '"TestPBX_73833000012";"Carrier_GW_01_LDC";"DP_Region_01_LDC";"";'
+        f'"{curr_d2} 06:25:49";"";"{curr_d2} 06:26:01";"1";"";"";"0";"";"";"";'
+        '"TS, 72 - Connect timeout";"0";"";"65608"\r\n'
+        # 2. Reroute attempt 2 (last_cdr = "1", answered 7195ms -> 8s -> 1m, Outgoing)
+        f'"202612220000004115";"{curr_d2} 06:25:49";"73833000012";"79000000101";"73833000012";"79000000101";'
+        '"73833000012";"79000000101";"signaling-1";"198.51.100.67:5060";"conf-test-0001";'
+        '"TestPBX_73833000012";"Service_Parking";"Service_Parking";"7195";'
+        f'"{curr_d2} 06:25:49";"{curr_d2} 06:26:02";"{curr_d2} 06:26:09";"2";"10104";"4615";"106928";"1";"";"";'
+        '"TS, 10 - BYE received";"1";"131088";"65546"\r\n'
+        # 3. Incoming call with redirect & protective interval (2847ms -> 3s -> 0m) on earlier day (23:59:59)
+        f'"202612100000004200";"{curr_d1} 23:59:59";"79000000980";"73833000061";"79000000980";"73833000061";'
+        '"79000000980";"73833000061";"signaling-1";"198.51.100.67:5060";"c001";'
+        '"Carrier_GW_01_Local";"TestPBX_73833000061";"TestPBX_73833000061-epdp";"2847";'
+        f'"{curr_d1} 23:59:59";"{curr_d1} 23:59:59";"{curr_d1} 23:59:59";"0";"";"";"0";"1";"79000000304";"79000000304";'
+        '"TS, 10 - BYE received";"1";"";"65546"\r\n'
+        # 4. Outgoing local city call across different ABC prefixes of г. Новосибирск (73833 -> 73832, 2m -> Местный, 0.00)
+        f'"202612150000004300";"{curr_ym}-15 12:00:00";"73833000012";"73832000022";"73833000012";"73832000022";'
+        '"73833000012";"73832000022";"signaling-1";"198.51.100.67:5060";"c002";'
+        '"TestPBX_73833000012";"Carrier_GW_01_Local";"DP_Region_01_Local";"75000";'
+        f'"{curr_ym}-15 12:00:00";"{curr_ym}-15 12:00:01";"{curr_ym}-15 12:01:16";"0";"";"";"0";"1";"";"";'
+        '"TS, 10 - BYE received";"1";"";"65546"\r\n'
+    ).encode("utf-8")
+
+    # Different month (previous UTC month) + overlapping cdr_id from curr month + unknown extra column
+    # Includes 1 Phantom call and 1 Outgoing call (to verify tariff import updates ONLY current UTC month)
+    csv_prev_and_overlap = (
+        '"cdr_id";"cdr_date";"in_ani";"in_dnis";"elapsed_time";"last_cdr";"disconnect_code_success";"custom_rtu_tag"\r\n'
+        f'"202611150000000001";"{prev_d1} 23:59:59";"73430000030";"79000000055";"61200";"1";"1";"vip-trunk"\r\n'
+        f'"202611150000000002";"{prev_d1} 22:00:00";"73833000012";"79000000101";"61200";"1";"1";"prev-out"\r\n'
+        f'"202612220000004115";"{curr_d2} 06:25:49";"73833000012";"79000000101";"7195";"1";"1";"dup-row"\r\n'
+    ).encode("utf-8")
+
+    await _stage_file("00000000000000000000000000000001.txt", b"Test")  # RTU FTP probe
+    await _stage_file("20261222_062549", csv_curr)
+    await _stage_file("20261222_062549_retry", csv_curr)  # exact SHA-256 duplicate
+    await _stage_file("20261222_062600_empty0", b"")
+    await _stage_file("20261222_062601_hdr", '"cdr_id";"cdr_date"\r\n'.encode("utf-8"))
+    await _stage_file("20261115_235959", csv_prev_and_overlap)
+
+    async def _noop_notify(**_kw):
+        return 1
+
+    total = await collect_pending_rtu_cdr_files(
+        CollectorContext(
+            block_id="rtu_cdr_raw",
+            schema_name="block_rtu_cdr",
+            pool=pool,
+            notify_updated=_noop_notify,
+        ),
+        spool_dir=spool_dir,
+    )
+    assert total >= 4
+
+    # 6. Verify automatic monthly partitions were created for both raw_cdrs and cdr_details
+    prev_part_sfx = f"{prev_year:04d}_{prev_month:02d}"
+    curr_part_sfx = f"{curr_year:04d}_{curr_month:02d}"
+    async with pool.acquire() as conn:
+        part_raw_prev = await conn.fetchval(
+            f"SELECT to_regclass('block_rtu_cdr.raw_cdrs_{prev_part_sfx}') IS NOT NULL"
+        )
+        part_raw_curr = await conn.fetchval(
+            f"SELECT to_regclass('block_rtu_cdr.raw_cdrs_{curr_part_sfx}') IS NOT NULL"
+        )
+        part_det_prev = await conn.fetchval(
+            f"SELECT to_regclass('block_rtu_cdr.cdr_details_{prev_part_sfx}') IS NOT NULL"
+        )
+        part_det_curr = await conn.fetchval(
+            f"SELECT to_regclass('block_rtu_cdr.cdr_details_{curr_part_sfx}') IS NOT NULL"
+        )
+        extra_raw = await conn.fetchval(
+            "SELECT extra_fields FROM block_rtu_cdr.raw_cdrs WHERE cdr_id = '202611150000000001'"
+        )
+    assert part_raw_prev is True
+    assert part_raw_curr is True
+    assert part_det_prev is True
+    assert part_det_curr is True
+    assert json.loads(extra_raw) == {"custom_rtu_tag": "vip-trunk"}
+
+    # 7. Default query on raw_cdrs is strictly scoped to CURRENT UTC month!
+    rows_res = await client.post(
+        "/api/blocks/rtu_cdr_raw/rows",
+        json={
+            "filters": {
+                "cdr_id": {
+                    "values": [
+                        "202612220000004113",
+                        "202612220000004115",
+                        "202612100000004200",
+                        "202611150000000001",
+                    ]
+                }
+            }
+        },
+    )
+    assert rows_res.status_code == 200
+    rows_body = rows_res.json()
+    # Only the 3 current-month rows appear by default (previous month is excluded by active month scope)
+    assert rows_body["filtered_total"] == 3
+    by_id = {r["cdr_id"]: r for r in rows_body["rows"]}
+    assert "202611150000000001" not in by_id
+
+    # Month dropdown options are returned with live counts and formatted labels
+    raw_month_opts = rows_body["toolbar_options"]["month"]
+    raw_opts_by_val = {o["value"]: o for o in raw_month_opts}
+    assert curr_ym in raw_opts_by_val and prev_ym in raw_opts_by_val
+    assert raw_opts_by_val[curr_ym]["default"] is True
+    assert raw_opts_by_val[curr_ym]["count"] >= 3
+    assert raw_opts_by_val[prev_ym]["count"] >= 1
+    assert raw_opts_by_val[prev_ym]["label"] == format_ru_month_label(prev_ym, raw_opts_by_val[prev_ym]["count"])
+
+    r_fail = by_id["202612220000004113"]
+    assert r_fail["cdr_date"] == f"{curr_d2}T06:25:49"
+    assert r_fail["elapsed_time"] is None
+    assert r_fail["last_cdr"] is False
+    assert r_fail["disconnect_code_success"] is False
+    assert r_fail["route_retries"] == 1
+
+    r_ok = by_id["202612220000004115"]
+    assert r_ok["cdr_date"] == f"{curr_d2}T06:25:49"
+    assert r_ok["connect_time"] == f"{curr_d2}T06:26:02"
+    assert r_ok["elapsed_time"] == 7195
+    assert r_ok["src_media_bytes_in"] == 106928
+    assert r_ok["last_cdr"] is True
+    assert r_ok["disconnect_code_success"] is True
+    assert r_ok["disconnect_code"] == 65546
+
+    # 8. Selecting previous UTC month via custom_filters.month returns previous month rows
+    prev_res = await client.post(
+        "/api/blocks/rtu_cdr_raw/rows",
+        json={
+            "custom_filters": {"month": prev_ym},
+            "filters": {
+                "cdr_id": {"values": ["202611150000000001", "202612220000004115"]},
+            },
+        },
+    )
+    assert prev_res.status_code == 200
+    assert prev_res.json()["filtered_total"] == 1
+    assert prev_res.json()["rows"][0]["cdr_id"] == "202611150000000001"
+    assert prev_res.json()["rows"][0]["cdr_date"] == f"{prev_d1}T23:59:59"
+    # Raw CDR rows expose hidden `category` from cdr_details for Phantom row highlighting
+    assert prev_res.json()["rows"][0]["category"] == "Фантомный"
+
+    # Invalid month key returns 400
+    bad_month_res = await client.post(
+        "/api/blocks/rtu_cdr_raw/rows",
+        json={"custom_filters": {"month": "2026-13"}},
+    )
+    assert bad_month_res.status_code == 400
+
+    facets_res = await client.post("/api/blocks/rtu_cdr_raw/facets/disconnect_code_success", json={})
+    assert facets_res.status_code == 200
+    facet_vals = {item["value"] for item in facets_res.json()["items"]}
+    assert {"true", "false"}.issubset(facet_vals)
+
+    # 9. Verify "Детализация" (rtu_cdr_details): enrichment, category, redirect, seconds/minutes, chronological call_time sort
+    det_res = await client.post(
+        "/api/blocks/rtu_cdr_details/rows",
+        json={
+            "filters": {
+                "a_number": {"values": ["73833000012", "79000000980"]},
+            }
+        },
+    )
+    assert det_res.status_code == 200
+    det_body = det_res.json()
+    assert det_body["filtered_total"] == 4
+    det_rows = det_body["rows"]
+
+    # Chronological default sort (call_time DESC -> cdr_date DESC): day 22 (06:25:49) MUST precede day 15 and day 10 (23:59:59)!
+    assert det_rows[0]["call_date"] == curr_d2
+    assert det_rows[1]["call_date"] == curr_d2
+    assert det_rows[2]["call_date"] == f"{curr_ym}-15"
+    assert det_rows[3]["call_date"] == curr_d1
+    assert det_rows[3]["call_time"] == "23:59:59"
+
+    # Verify reroute attempt 1 (last_cdr=False, unanswered -> 0s / 0m, Outgoing via Тест Клиент А)
+    det_fail = next(r for r in det_rows if r["disconnect_code"] == "TS, 72 - Connect timeout")
+    assert det_fail["category"] == "Исходящий"
+    assert det_fail["call_type"] == "Мобильный"
+    assert det_fail["call_status"] == "Неуспешный"
+    assert det_fail["a_number"] == "73833000012"
+    assert det_fail["a_party"] == "Тест Клиент А"
+    assert det_fail["b_party"] is None
+    assert det_fail["direction"] == "Мобильные РФ"
+    assert det_fail["duration_sec"] == 0
+    assert det_fail["bill_minutes"] == 0
+    assert det_fail["cost"] == 0.0
+    assert det_fail["last_cdr"] is False
+    assert det_fail["disconnect_code_success"] is False
+    assert det_fail["src_device"] == "TestPBX_73833000012"
+    assert det_fail["dst_device"] == "Carrier_GW_01_LDC"
+    assert det_fail["dialpeer"] == "DP_Region_01_LDC"
+
+    # Verify reroute attempt 2 (7195ms -> 8s -> 1m, Outgoing -> 1 * 1.80 = 1.80, Service_Parking -> Паркинг)
+    det_ok = next(r for r in det_rows if r["dst_device"] == "Service_Parking")
+    assert det_ok["category"] == "Исходящий"
+    assert det_ok["call_type"] == "Мобильный"
+    assert det_ok["call_status"] == "Паркинг"
+    assert det_ok["direction"] == "Мобильные РФ"
+    assert det_ok["duration_sec"] == 8
+    assert det_ok["bill_minutes"] == 1
+    assert det_ok["cost"] == 1.8
+    assert det_ok["last_cdr"] is True
+    assert det_ok["disconnect_code"] == "TS, 10 - BYE received"
+
+    # Verify local city call (73833000012 -> 73832000022: both г. Новосибирск -> Местный, 0.00 despite 2 bill_minutes)
+    det_local = det_rows[2]
+    assert det_local["category"] == "Исходящий"
+    assert det_local["call_type"] == "Местный"
+    assert det_local["call_status"] == "Успешный"
+    assert det_local["direction"] == "г. Новосибирск"
+    assert det_local["duration_sec"] == 75
+    assert det_local["bill_minutes"] == 2
+    assert det_local["cost"] == 0.0
+
+    # Verify Incoming call with redirect & 3s protective interval (2847ms -> 3s -> 0m; call_type by a_number, no direction/cost)
+    det_inc = det_rows[3]
+    assert det_inc["category"] == "Входящий"
+    assert det_inc["call_type"] == "Мобильный"
+    assert det_inc["call_status"] == "Успешный"
+    assert det_inc["a_party"] is None
+    assert det_inc["b_number"] == "73833000061"
+    assert det_inc["b_party"] == "Тест Клиент Б"
+    assert det_inc["redirect_number"] == "79000000304"
+    assert det_inc["direction"] is None
+    assert det_inc["duration_sec"] == 3
+    assert det_inc["bill_minutes"] == 0
+    assert det_inc["cost"] is None
+
+    # Verify previous month in Детализация (Phantom -> call_type by a_number, no direction/cost; Outgoing -> 2m * 1.80 = 3.60)
+    det_prev_res = await client.post(
+        "/api/blocks/rtu_cdr_details/rows",
+        json={
+            "custom_filters": {"month": prev_ym},
+            "filters": {"a_number": {"values": ["73430000030", "73833000012"]}},
+        },
+    )
+    assert det_prev_res.status_code == 200
+    det_prev_by_a = {r["a_number"]: r for r in det_prev_res.json()["rows"]}
+    det_prev = det_prev_by_a["73430000030"]
+    assert det_prev["category"] == "Фантомный"
+    assert det_prev["call_type"] == "Междугородный"
+    assert det_prev["call_status"] == "Успешный"
+    assert det_prev["direction"] is None
+    assert det_prev["cost"] is None
+
+    # Verify call_status facets expose all three statuses in current month
+    status_facets_res = await client.post("/api/blocks/rtu_cdr_details/facets/call_status", json={})
+    assert status_facets_res.status_code == 200
+    status_facet_vals = {item["value"] for item in status_facets_res.json()["items"]}
+    assert {"Паркинг", "Успешный", "Неуспешный"}.issubset(status_facet_vals)
+    assert det_prev["duration_sec"] == 62
+    assert det_prev["bill_minutes"] == 2
+    assert det_prev["call_date"] == prev_d1
+
+    det_prev_out = det_prev_by_a["73833000012"]
+    assert det_prev_out["category"] == "Исходящий"
+    assert det_prev_out["call_type"] == "Мобильный"
+    assert det_prev_out["direction"] == "Мобильные РФ"
+    assert det_prev_out["bill_minutes"] == 2
+    assert det_prev_out["cost"] == 3.6
+
+    # Verify importing updated Tariffs XLSX auto-recalculates ONLY current UTC month (preserving previous month!)
+    t_buf = io.BytesIO()
+    t_wb = xlsxwriter.Workbook(t_buf, {"in_memory": True})
+    t_ws = t_wb.add_worksheet("Тарификация")
+    for ci, h in enumerate(["Направление", "Регион", "ABC", "Разрядность", "Нумерация", "Тип", "Цена"]):
+        t_ws.write(0, ci, h)
+    for ci, v in enumerate(["Мобильные РФ (обн.)", "Российская Федерация", "79", "11", 7, "Мобильный", 2.5]):
+        t_ws.write(1, ci, v)
+    t_wb.close()
+    imp_res = await client.post(
+        "/api/blocks/variables_tariffs/import/xlsx",
+        files={
+            "file": (
+                "tariffs_updated.xlsx",
+                t_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"mode": "replace"},
+    )
+    assert imp_res.status_code == 200
+
+    det_curr_after_tariff = await client.post(
+        "/api/blocks/rtu_cdr_details/rows",
+        json={"filters": {"a_number": {"values": ["73833000012"]}}},
+    )
+    curr_ok_after = next(
+        r for r in det_curr_after_tariff.json()["rows"] if r["dst_device"] == "Service_Parking"
+    )
+    curr_fail_after = next(
+        r for r in det_curr_after_tariff.json()["rows"] if r["disconnect_code"] == "TS, 72 - Connect timeout"
+    )
+    assert curr_ok_after["direction"] == "Мобильные РФ (обн.)"
+    assert curr_ok_after["cost"] == 2.5
+    assert curr_fail_after["direction"] == "Мобильные РФ (обн.)"
+    assert curr_fail_after["cost"] == 0.0
+
+    # Previous month MUST remain untouched with its historical tariff!
+    det_prev_after_tariff = await client.post(
+        "/api/blocks/rtu_cdr_details/rows",
+        json={
+            "custom_filters": {"month": prev_ym},
+            "filters": {"a_number": {"values": ["73833000012"]}},
+        },
+    )
+    assert det_prev_after_tariff.json()["rows"][0]["direction"] == "Мобильные РФ"
+    assert det_prev_after_tariff.json()["rows"][0]["cost"] == 3.6
+
+    # Verify DD.MM.YYYY search and range filter on call_date
+    det_date_search = await client.post(
+        "/api/blocks/rtu_cdr_details/rows",
+        json={
+            "filters": {
+                "call_date": {"contains": curr_d2_ru},
+                "a_number": {"values": ["73833000012", "79000000980"]},
+            }
+        },
+    )
+    assert det_date_search.status_code == 200
+    assert det_date_search.json()["filtered_total"] == 2
+
+    # Verify recalculate action updates party description when RTU equipment changes
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE block_rtu.equipment SET description = 'Обновлённый Клиент А' WHERE id = 990001"
+        )
+    recalc_res = await client.post(
+        "/api/blocks/rtu_cdr_details/actions/recalculate",
+        json={"payload": {"month": curr_ym}},
+    )
+    assert recalc_res.status_code == 200
+    det_after = await client.post(
+        "/api/blocks/rtu_cdr_details/rows",
+        json={"filters": {"a_number": {"values": ["73833000012"]}}},
+    )
+    assert det_after.json()["rows"][0]["a_party"] == "Обновлённый Клиент А"
+
+    # Verify startup backfill recovers deleted detail rows cleanly
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_rtu_cdr.cdr_details WHERE cdr_id = '202612220000004115'")
+    await backfill_missing_cdr_details(pool)
+    async with pool.acquire() as conn:
+        restored = await conn.fetchval(
+            "SELECT COUNT(*) FROM block_rtu_cdr.cdr_details WHERE cdr_id = '202612220000004115'"
+        )
+    assert restored == 1
+
+    # 10. XLSX export for raw_cdrs and cdr_details uses DD.MM.YYYY format
+    xlsx_res = await client.post(
+        "/api/blocks/rtu_cdr_raw/export/xlsx",
+        json={"filters": {"cdr_id": {"values": ["202612220000004115"]}}},
+    )
+    assert xlsx_res.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content))
+    ws = wb.active
+    assert ws is not None
+    exported_headers = [ws.cell(row=1, column=idx).value for idx in range(1, 123)]
+    assert exported_headers[:120] == list(RTU_CDR_FIELD_KEYS)
+    assert exported_headers[120:] == ["Файл", "Загружено"]
+    assert ws.max_row == 2
+    assert ws.cell(row=2, column=1).value == "202612220000004115"
+    assert ws.cell(row=2, column=2).value == f"{curr_d2_ru} 06:25:49"
+
+    det_xlsx_res = await client.post(
+        "/api/blocks/rtu_cdr_details/export/xlsx",
+        json={"filters": {"a_number": {"values": ["73833000012"]}}},
+    )
+    assert det_xlsx_res.status_code == 200
+    det_wb = openpyxl.load_workbook(io.BytesIO(det_xlsx_res.content))
+    det_ws = det_wb.active
+    assert det_ws is not None
+    assert det_ws.cell(row=1, column=1).value == "Дата"
+    assert det_ws.cell(row=1, column=11).value == "Направление"
+    assert det_ws.cell(row=1, column=14).value == "Стоимость"
+    assert det_ws.cell(row=2, column=1).value == curr_d2_ru
+    assert det_ws.cell(row=2, column=2).value == "06:25:49"
+    assert det_ws.cell(row=2, column=11).value == "Мобильные РФ (обн.)"
+    assert det_ws.cell(row=2, column=14).number_format == "#,##0.00"
+
+    # 11. Secondary view "files" shows probe/loaded/duplicate/empty with monthly UTC scope
+    files_res = await client.post("/api/blocks/rtu_cdr_raw/rows", json={"view": "files"})
+    assert files_res.status_code == 200
+    files_body = files_res.json()
+    assert any(o["value"] == curr_ym and o["default"] is True for o in files_body["toolbar_options"]["month"])
+    files_by_name = {r["filename"]: r for r in files_body["rows"]}
+    assert files_by_name["00000000000000000000000000000001.txt"]["status"] == "probe"
+    assert files_by_name["20261222_062549"]["status"] == "loaded"
+    assert files_by_name["20261222_062549"]["rows_inserted"] == 4
+    assert files_by_name["20261222_062549_retry"]["status"] == "duplicate"
+    assert files_by_name["20261222_062600_empty0"]["status"] == "empty"
+    assert files_by_name["20261222_062601_hdr"]["status"] == "empty"
+    assert files_by_name["20261115_235959"]["status"] == "loaded"
+    assert files_by_name["20261115_235959"]["rows_total"] == 3
+    assert files_by_name["20261115_235959"]["rows_inserted"] == 2  # 2 new + 1 deduped by cdr_id
+
+
+@pytest.mark.asyncio
+async def test_voipmonitor_client_validation_and_connection_test() -> None:
+    # 1. URL normalization strips GUI/API suffixes while preserving subpath & port
+    assert normalize_voipmonitor_base_url("http://voipmon.example.com/") == "http://voipmon.example.com"
+    assert (
+        normalize_voipmonitor_base_url("http://voipmon.example.com/admin.php")
+        == "http://voipmon.example.com"
+    )
+    assert (
+        normalize_voipmonitor_base_url("https://vm.example.com:8443/voipmon/php/api.php")
+        == "https://vm.example.com:8443/voipmon"
+    )
+    assert normalize_voipmonitor_base_url("10.20.30.40") == "https://10.20.30.40"
+
+    # SSRF / malformed URL rejections
+    for bad_url in (
+        "",
+        "http://localhost/php/api.php",
+        "http://127.0.0.1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://backend:8000",
+        "http://user:pass@voipmon.example.com",
+        "ftp://voipmon.example.com",
+    ):
+        with pytest.raises(VoipmonitorConfigError):
+            normalize_voipmonitor_base_url(bad_url)
+
+    # 2. Strictly read-only task allowlist
+    assert assert_read_only_voipmonitor_task("getVoipCalls") == "getVoipCalls"
+    assert assert_read_only_voipmonitor_task("listCdrIds") == "listCdrIds"
+    for forbidden in ("getShareURL", "handleActiveCall", "deleteCdr", ""):
+        with pytest.raises(VoipmonitorReadOnlyViolation):
+            assert_read_only_voipmonitor_task(forbidden)
+
+    # 3. Config validation (missing fields & invalid sensor_id)
+    missing_res = await check_voipmonitor_connection({"voipmonitor_url": "http://voipmon.example.com"})
+    assert missing_res.ok is False
+    assert "Логин" in missing_res.message and "Пароль" in missing_res.message
+
+    with pytest.raises(VoipmonitorConfigError):
+        parse_voipmonitor_config(
+            {
+                "voipmonitor_url": "http://voipmon.example.com",
+                "voipmonitor_login": "ro",
+                "voipmonitor_password": "secret",
+                "voipmonitor_sensor_id": "0",
+            }
+        )
+
+    # 4. Successful read-only connection check with JSON list + sensor auto-discovery
+    captured_requests: list[dict] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert str(request.url) == "http://voipmon.example.com/php/api.php"
+        parsed_form = parse_qs(request.content.decode("utf-8"), keep_blank_values=True)
+        payload = {
+            "task": parsed_form["task"][0],
+            "user": parsed_form["user"][0],
+            "password": parsed_form["password"][0],
+            "params": json.loads(parsed_form["params"][0]),
+        }
+        captured_requests.append(payload)
+        assert payload["task"] == "getVoipCalls"
+        assert payload["user"] == "oss_ro"
+        assert payload["password"] == "super-secret"
+        return httpx.Response(
+            200,
+            json={
+                "cdr": [
+                    {"cdrId": "1001", "id_sensor": "2", "callId": "cid-1"},
+                    {"cdrId": "1002", "id_sensor": "5", "callId": "cid-2"},
+                ],
+                "success": True,
+            },
+        )
+
+    ok_res = await check_voipmonitor_connection(
+        {
+            "voipmonitor_url": "http://voipmon.example.com/admin.php",
+            "voipmonitor_login": "oss_ro",
+            "voipmonitor_password": "super-secret",
+        },
+        transport=httpx.MockTransport(ok_handler),
+    )
+    assert ok_res.ok is True
+    assert "получено CDR: 2" in ok_res.message
+    assert "2, 5" in ok_res.message
+    assert ok_res.details["seen_sensors"] == ["2", "5"]
+    assert "id_sensor" not in captured_requests[0]["params"]
+
+    # 5. Sensor ID filter passed when configured
+    ok_sensor_res = await check_voipmonitor_connection(
+        {
+            "voipmonitor_url": "http://voipmon.example.com",
+            "voipmonitor_login": "oss_ro",
+            "voipmonitor_password": "super-secret",
+            "voipmonitor_sensor_id": "2",
+        },
+        transport=httpx.MockTransport(ok_handler),
+    )
+    assert ok_sensor_res.ok is True
+    assert "id_sensor=2" in ok_sensor_res.message
+    assert captured_requests[1]["params"]["id_sensor"] == 2
+
+    # 6. Auth failure (JSON success=false), HTTP 401, and HTTP 301 redirect hints
+    err_json_res = await check_voipmonitor_connection(
+        {
+            "voipmonitor_url": "http://voipmon.example.com",
+            "voipmonitor_login": "oss_ro",
+            "voipmonitor_password": "bad",
+        },
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"success": False, "errors": {"reason": "Invalid username or password"}},
+            )
+        ),
+    )
+    assert err_json_res.ok is False
+    assert "Invalid username or password" in err_json_res.message
+
+    denied_res = await check_voipmonitor_connection(
+        {
+            "voipmonitor_url": "http://voipmon.example.com",
+            "voipmonitor_login": "oss_ro",
+            "voipmonitor_password": "bad",
+        },
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"error": "access denied", "success": False},
+            )
+        ),
+    )
+    assert denied_res.ok is False
+    assert "access denied" in denied_res.message and "Username" in denied_res.message
+
+    redirect_res = await check_voipmonitor_connection(
+        {
+            "voipmonitor_url": "http://voipmon.example.com",
+            "voipmonitor_login": "oss_ro",
+            "voipmonitor_password": "secret",
+        },
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                301,
+                headers={"Location": "https://voipmon.example.com/php/api.php"},
+            )
+        ),
+    )
+    assert redirect_res.ok is False
+    assert "HTTP 301" in redirect_res.message and "https://" in redirect_res.message
+
+    html_res = await check_voipmonitor_connection(
+        {
+            "voipmonitor_url": "http://voipmon.example.com",
+            "voipmonitor_login": "oss_ro",
+            "voipmonitor_password": "secret",
+        },
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, text="<html><body>Login</body></html>")
+        ),
+    )
+    assert html_res.ok is False
+    assert "HTML вместо JSON" in html_res.message
+
+
+def test_calltrace_four_factor_strict_matcher_and_window_grouping() -> None:
+    ref = datetime(2026, 12, 22, 11, 5, 55)
+    valid_cand = {
+        "cdrId": "3398119",
+        "id_sensor": "10",
+        "callId": "5df7d440@198.51.100.67:5060",
+        "sipcallerip": "198.51.100.67",
+        "sipcalledip": "203.0.113.180",
+        "calldate": "2026-12-22 11:05:55.412",
+    }
+
+    # Exact 4-factor match succeeds (strips :port from RTU sig addresses)
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id="5df7d440@198.51.100.67:5060",
+            expected_src_ip="198.51.100.67:5060",
+            expected_dst_ip="203.0.113.180:5060",
+            ref_time=ref,
+            candidates=[valid_cand],
+        )
+        == "3398119"
+    )
+
+    # Identical cdrId repeated across overlap boundary deduplicates cleanly
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id="5df7d440@198.51.100.67:5060",
+            expected_src_ip="198.51.100.67:5060",
+            expected_dst_ip="203.0.113.180:5060",
+            ref_time=ref,
+            candidates=[valid_cand, dict(valid_cand)],
+        )
+        == "3398119"
+    )
+
+    # Ambiguity (>1 distinct cdrId) returns None (zero guessing!)
+    dup_cand = {**valid_cand, "cdrId": "3398120", "id_sensor": "13"}
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id="5df7d440@198.51.100.67:5060",
+            expected_src_ip="198.51.100.67:5060",
+            expected_dst_ip="203.0.113.180:5060",
+            ref_time=ref,
+            candidates=[valid_cand, dup_cand],
+        )
+        is None
+    )
+
+    # Optional required_sensor_id resolves ambiguity cleanly
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id="5df7d440@198.51.100.67:5060",
+            expected_src_ip="198.51.100.67:5060",
+            expected_dst_ip="203.0.113.180:5060",
+            ref_time=ref,
+            candidates=[valid_cand, dup_cand],
+            required_sensor_id=10,
+        )
+        == "3398119"
+    )
+
+    # Wrong IP direction / wrong IP / time > 15s / missing inputs all rejected
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id="5df7d440@198.51.100.67:5060",
+            expected_src_ip="203.0.113.180:5060",
+            expected_dst_ip="198.51.100.67:5060",
+            ref_time=ref,
+            candidates=[valid_cand],
+        )
+        is None
+    )
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id="5df7d440@198.51.100.67:5060",
+            expected_src_ip="198.51.100.67:5060",
+            expected_dst_ip="203.0.113.180:5060",
+            ref_time=ref + timedelta(seconds=20),
+            candidates=[valid_cand],
+        )
+        is None
+    )
+    assert (
+        match_voipmonitor_leg(
+            expected_call_id=None,
+            expected_src_ip="198.51.100.67:5060",
+            expected_dst_ip="203.0.113.180:5060",
+            ref_time=ref,
+            candidates=[valid_cand],
+        )
+        is None
+    )
+
+    # Window grouping splits gaps > 30 minutes into minimal chunks
+    def _mk_row(idx: int, dt: datetime) -> PendingCalltraceRow:
+        return PendingCalltraceRow(
+            cdr_date=dt,
+            cdr_id=f"c{idx}",
+            calltrace_in=None,
+            calltrace_out=None,
+            calltrace_attempts=0,
+            setup_time=dt,
+            term_setup_time=dt,
+            src_in_leg_call_id=f"in-{idx}",
+            src_out_leg_call_id=f"out-{idx}",
+            remote_src_sig_address="192.0.2.1:5060",
+            local_src_sig_address="203.0.113.180:5060",
+            local_dst_sig_address="203.0.113.180:5060",
+            remote_dst_sig_address="192.0.2.2:5060",
+        )
+
+    t0 = datetime(2026, 12, 22, 8, 0, 0)
+    windows = group_pending_rows_into_windows(
+        [
+            _mk_row(1, t0),
+            _mk_row(2, t0 + timedelta(minutes=10)),
+            _mk_row(3, t0 + timedelta(minutes=29)),
+            _mk_row(4, t0 + timedelta(hours=2)),
+        ]
+    )
+    assert [len(w) for w in windows] == [3, 1]
+
+
+@pytest.mark.asyncio
+async def test_voipmonitor_calltrace_e2e_enrichment_links_and_recalculate_preservation(
+    rtu_cdr_client,
+    tmp_path: Path,
+) -> None:
+    client, app = rtu_cdr_client
+    pool = app.state.db.require_pool()
+    spool_dir = tmp_path / "ct_spool"
+
+    curr_ym = current_utc_month_key()
+    curr_year, curr_month = (int(p) for p in curr_ym.split("-"))
+    call_dt_str = f"{curr_year:04d}-{curr_month:02d}-10 10:00:00"
+    # Failover outgoing leg starts 45 seconds after incoming setup_time!
+    term_dt_str = f"{curr_year:04d}-{curr_month:02d}-10 10:00:45"
+
+    # Configure VoIPmonitor settings (no sensor_id filter -> matches sensors 10 and 14)
+    put_res = await client.put(
+        "/api/block-groups/rtu_cdr/settings",
+        json={
+            "values": {
+                "voipmonitor_url": "https://voipmon.example.com",
+                "voipmonitor_login": "oss_ro",
+                "voipmonitor_password": "vm-secret-password",
+                "voipmonitor_verify_ssl": True,
+            }
+        },
+    )
+    assert put_res.status_code == 200
+
+    # Ingest 2 RTU CDRs:
+    # 1) Normal call (Service_Parking failover: In on sensor 10, Out on sensor 14, +45s term_setup_time)
+    # 2) Failed call before outgoing leg created (src_out_leg_call_id empty -> Out stays NULL, attempts=MAX)
+    csv_body = (
+        '"cdr_id";"cdr_date";"setup_time";"term_setup_time";"bill_ani";"bill_dnis";'
+        '"src_in_leg_call_id";"src_out_leg_call_id";'
+        '"remote_src_sig_address";"local_src_sig_address";'
+        '"local_dst_sig_address";"remote_dst_sig_address";'
+        '"dp_name";"elapsed_time";"last_cdr";"disconnect_code_success"\n'
+        f'"ct_call_1";"{call_dt_str}";"{call_dt_str}";"{term_dt_str}";"73430000030";"79000000950";'
+        '"in-cid-1@198.51.100.67:5060";"out-cid-0001";'
+        '"198.51.100.67:5060";"203.0.113.180:5060";'
+        '"203.0.113.180:5060";"203.0.113.183:5060";'
+        '"Service_Parking";"12000";"1";"1"\n'
+        f'"ct_call_2";"{call_dt_str}";"{call_dt_str}";"";"73430000030";"79000000951";'
+        '"in-cid-2@198.51.100.67:5060";"";'
+        '"198.51.100.67:5060";"203.0.113.180:5060";'
+        '"203.0.113.180:5060";"";'
+        '"Route_Failed";"0";"1";"0"\n'
+    ).encode("utf-8")
+
+    in_path = tmp_path / "ct_batch.csv"
+    in_path.write_bytes(csv_body)
+    sha, size = compute_file_sha256(in_path)
+    archived = archive_incoming_file(in_path, spool_dir, "ct_batch.csv")
+    fid = await register_received_file(
+        pool,
+        filename="ct_batch.csv",
+        spool_path=str(archived),
+        remote_ip="10.0.0.1",
+        size_bytes=size,
+        sha256=sha,
+    )
+
+    from blocks.rtu_cdr.ingest import ingest_file_record
+
+    res_ing = await ingest_file_record(pool, fid, CsvParseOptions())
+    assert res_ing["rows_inserted"] == 2
+
+    vm_calls_seen = 0
+
+    def mock_vm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vm_calls_seen
+        vm_calls_seen += 1
+        return httpx.Response(
+            200,
+            json={
+                "cdr": [
+                    {
+                        "cdrId": "3398119",
+                        "id_sensor": "10",
+                        "callId": "in-cid-1@198.51.100.67:5060",
+                        "sipcallerip": "198.51.100.67",
+                        "sipcalledip": "203.0.113.180",
+                        "calldate": f"{call_dt_str}.566",
+                    },
+                    {
+                        "cdrId": "3398225",
+                        "id_sensor": "14",
+                        "callId": "out-cid-0001",
+                        "sipcallerip": "203.0.113.180",
+                        "sipcalledip": "203.0.113.183",
+                        "calldate": f"{term_dt_str}.210",
+                    },
+                    {
+                        "cdrId": "3398120",
+                        "id_sensor": "10",
+                        "callId": "in-cid-2@198.51.100.67:5060",
+                        "sipcallerip": "198.51.100.67",
+                        "sipcalledip": "203.0.113.180",
+                        "calldate": f"{call_dt_str}.800",
+                    },
+                ],
+                "success": True,
+            },
+        )
+
+    enrich_stats = await enrich_missing_calltraces(
+        pool,
+        transport=httpx.MockTransport(mock_vm_handler),
+        notify=False,
+    )
+    assert vm_calls_seen == 1
+    assert enrich_stats["updated_rows"] == 2
+    assert enrich_stats["matched_in"] == 2
+    assert enrich_stats["matched_out"] == 1
+
+    # Second pass immediately skips both rows (call 1 fully resolved, call 2 has NULL out Call-ID -> marked done)
+    enrich_stats_2 = await enrich_missing_calltraces(
+        pool,
+        transport=httpx.MockTransport(mock_vm_handler),
+        notify=False,
+    )
+    assert vm_calls_seen == 1
+    assert enrich_stats_2["checked"] == 0
+
+    async with pool.acquire() as conn:
+        db_rows = {
+            r["cdr_id"]: dict(r)
+            for r in await conn.fetch(
+                """
+                SELECT cdr_id, calltrace_in, calltrace_out, calltrace_attempts
+                FROM block_rtu_cdr.cdr_details
+                WHERE cdr_id IN ('ct_call_1', 'ct_call_2')
+                """
+            )
+        }
+    assert db_rows["ct_call_1"]["calltrace_in"] == "3398119"
+    assert db_rows["ct_call_1"]["calltrace_out"] == "3398225"
+    assert db_rows["ct_call_1"]["calltrace_attempts"] == MAX_CALLTRACE_ATTEMPTS
+    assert db_rows["ct_call_2"]["calltrace_in"] == "3398120"
+    assert db_rows["ct_call_2"]["calltrace_out"] is None
+    assert db_rows["ct_call_2"]["calltrace_attempts"] == MAX_CALLTRACE_ATTEMPTS
+
+    # Recalculate preserves already verified calltrace_in / calltrace_out!
+    await recalculate_cdr_details(pool, month_key=curr_ym)
+    async with pool.acquire() as conn:
+        kept = await conn.fetchrow(
+            "SELECT calltrace_in, calltrace_out FROM block_rtu_cdr.cdr_details WHERE cdr_id = 'ct_call_1'"
+        )
+    assert kept["calltrace_in"] == "3398119"
+    assert kept["calltrace_out"] == "3398225"
+
+    # XLSX export writes clickable VoIPmonitor hyperlinks for Calltrace In and Calltrace Out
+    xlsx_res = await client.post(
+        "/api/blocks/rtu_cdr_details/export/xlsx",
+        json={"filters": {"b_number": {"values": ["79000000950"]}}},
+    )
+    assert xlsx_res.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content))
+    ws = wb.active
+    assert ws is not None
+    headers = {ws.cell(row=1, column=idx).value: idx for idx in range(1, ws.max_column + 1)}
+    ct_in_cell = ws.cell(row=2, column=headers["Calltrace In"])
+    ct_out_cell = ws.cell(row=2, column=headers["Calltrace Out"])
+    assert ct_in_cell.value == "3398119"
+    assert ct_in_cell.hyperlink is not None
+    assert ct_in_cell.hyperlink.target == "https://voipmon.example.com/admin.php?cdrId=3398119"
+    assert ct_out_cell.value == "3398225"
+    assert ct_out_cell.hyperlink is not None
+    assert ct_out_cell.hyperlink.target == "https://voipmon.example.com/admin.php?cdrId=3398225"
+
+
+def test_cdr_decompress_size_limit_and_secret_repr_redaction() -> None:
+    from blocks.itoolabs.client import ItooLabsConfig, ItooLabsConfigError, normalize_itoolabs_base_url
+    from blocks.rtu.client import RtuConfigError, normalize_rtu_wsdl_url
+    from blocks.rtu_cdr.ingest import decompress_cdr_payload
+    from blocks.rtu_cdr.voipmonitor_client import VoipmonitorConfig
+
+    # 1. Bounded gzip and zip decompression rejects payloads exceeding max_bytes
+    big_text = b"A" * 4096
+    gz_big = gzip.compress(big_text)
+    with pytest.raises(ValueError, match="лимит"):
+        decompress_cdr_payload(gz_big, "bomb.csv.gz", max_bytes=1024)
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb.csv", big_text)
+    with pytest.raises(ValueError, match="лимит"):
+        decompress_cdr_payload(zip_buf.getvalue(), "bomb.zip", max_bytes=1024)
+
+    # 2. Passwords are excluded from repr() of config dataclasses
+    vm_cfg = VoipmonitorConfig(
+        base_url="https://voipmon.example.com",
+        login="ro",
+        password="super-secret-vm-password",
+    )
+    assert "super-secret-vm-password" not in repr(vm_cfg)
+
+    ftp_cfg = FtpRuntimeConfig(
+        enabled=True,
+        login="rtu_user",
+        password="super-secret-ftp-password",
+        upload_dir="/",
+        allowed_networks=(),
+        passive_host="",
+    )
+    assert "super-secret-ftp-password" not in repr(ftp_cfg)
+
+    itoo_cfg = ItooLabsConfig(
+        base_url="https://pbx.example.com/sys/boss/v1",
+        login="sysop",
+        password="super-secret-itoolabs-password",
+    )
+    assert "super-secret-itoolabs-password" not in repr(itoo_cfg)
+
+    # 3. SSRF hardening: credentials in RTU URL + CGNAT/NAT64/site-local blocked
+    with pytest.raises(RtuConfigError):
+        normalize_rtu_wsdl_url("https://user:pass@rtu.example.com:8445")
+    for blocked_ip in ("100.64.0.1", "[64:ff9b::1]", "[fec0::1]"):
+        with pytest.raises(RtuConfigError):
+            normalize_rtu_wsdl_url(f"https://{blocked_ip}:8445")
+        with pytest.raises(ItooLabsConfigError):
+            normalize_itoolabs_base_url(f"https://{blocked_ip}")
+        with pytest.raises(VoipmonitorConfigError):
+            normalize_voipmonitor_base_url(f"https://{blocked_ip}")

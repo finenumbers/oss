@@ -1,0 +1,221 @@
+# Portainer production stack — self-contained, no host bind mounts.
+#
+# Portainer → Stacks → Add stack → Repository:
+#   Repository URL: https://github.com/finenumbers/oss
+#   Compose path:   docker-compose.portainer.yml
+#
+# Images (linux/amd64, public GHCR):
+#   ghcr.io/finenumbers/oss-backend:latest
+#   ghcr.io/finenumbers/oss-web:latest
+#
+# Nginx Proxy Manager (external Docker network `proxy`):
+#   Forward Hostname / IP: finenumbers-oss-web
+#   Forward Port:          80
+#
+# Automatic redeploy on GitHub Release:
+#   Enable Portainer Stack Webhook and save its URL into GitHub Actions secret
+#   `PORTAINER_STACK_WEBHOOK_URL` (see docs/deploy-portainer.md).
+#
+# Required environment variable in Portainer → Stack → Environment variables:
+#   POSTGRES_PASSWORD
+# Full template: portainer.env.example
+
+name: oss
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: finenumbers-oss-postgres
+    restart: unless-stopped
+    shm_size: 256m
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-finenumbers_oss}
+      POSTGRES_USER: ${POSTGRES_USER:-oss}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Portainer stack env}
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - oss_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-oss} -d ${POSTGRES_DB:-finenumbers_oss}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - oss_internal
+
+  backend:
+    image: ghcr.io/finenumbers/oss-backend:${OSS_IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: finenumbers-oss-backend
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Portainer stack env}@db:5432/${POSTGRES_DB:-finenumbers_oss}
+      OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
+      OSS_DEFAULT_PAGE_SIZE: ${OSS_DEFAULT_PAGE_SIZE:-100}
+      OSS_MAX_PAGE_SIZE: ${OSS_MAX_PAGE_SIZE:-1000}
+      OSS_FACET_PAGE_SIZE: ${OSS_FACET_PAGE_SIZE:-50}
+      OSS_SSE_HEARTBEAT_SECONDS: ${OSS_SSE_HEARTBEAT_SECONDS:-20.0}
+      OSS_SSE_MAX_CONNECTIONS: ${OSS_SSE_MAX_CONNECTIONS:-200}
+      OSS_DB_COMMAND_TIMEOUT: ${OSS_DB_COMMAND_TIMEOUT:-30.0}
+      OSS_XLSX_EXPORT_MAX_ROWS: ${OSS_XLSX_EXPORT_MAX_ROWS:-500000}
+      OSS_XLSX_EXPORT_TIMEOUT_SECONDS: ${OSS_XLSX_EXPORT_TIMEOUT_SECONDS:-300.0}
+      OSS_XLSX_EXPORT_MAX_CONCURRENCY: ${OSS_XLSX_EXPORT_MAX_CONCURRENCY:-2}
+      OSS_SESSION_TTL_DAYS: ${OSS_SESSION_TTL_DAYS:-7}
+      OSS_SESSION_REFRESH_AFTER_SECONDS: ${OSS_SESSION_REFRESH_AFTER_SECONDS:-3600}
+      OSS_COOKIE_SECURE: ${OSS_COOKIE_SECURE:-auto}
+      OSS_AUTH_MIN_PASSWORD_LENGTH: ${OSS_AUTH_MIN_PASSWORD_LENGTH:-8}
+      OSS_TRUSTED_PROXIES: ${OSS_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7}
+      OSS_SETUP_TOKEN: ${OSS_SETUP_TOKEN:-}
+      OSS_ALLOW_WEB_SETUP: ${OSS_ALLOW_WEB_SETUP:-true}
+      OSS_SCRYPT_MAX_CONCURRENCY: ${OSS_SCRYPT_MAX_CONCURRENCY:-4}
+      OSS_GEOIP_PROXY_URL: ${OSS_GEOIP_PROXY_URL:-}
+      OSS_SETTINGS_ENCRYPTION_KEY: ${OSS_SETTINGS_ENCRYPTION_KEY:-}
+      OSS_FTP_INTERNAL_HOST: ftp
+      OSS_FTP_PORT: ${OSS_FTP_PORT:-2233}
+      OSS_FTP_PASV_MIN: ${OSS_FTP_PASV_MIN:-30000}
+      OSS_FTP_PASV_MAX: ${OSS_FTP_PASV_MAX:-30019}
+      OSS_FTP_PUBLIC_HOST: ${OSS_FTP_PUBLIC_HOST:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - oss_internal
+
+  worker:
+    image: ghcr.io/finenumbers/oss-backend:${OSS_IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: finenumbers-oss-worker
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Portainer stack env}@db:5432/${POSTGRES_DB:-finenumbers_oss}
+      OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
+      OSS_WORKER_POLL_INTERVAL: ${OSS_WORKER_POLL_INTERVAL:-2.0}
+      OSS_SYNC_COMMANDS_RETENTION_DAYS: ${OSS_SYNC_COMMANDS_RETENTION_DAYS:-30}
+      OSS_NUMBERING_SSL_VERIFY: ${OSS_NUMBERING_SSL_VERIFY:-true}
+      OSS_NUMBERING_PROXY_URL: ${OSS_NUMBERING_PROXY_URL:-}
+      OSS_NUMBERING_LOCAL_DIR: ${OSS_NUMBERING_LOCAL_DIR:-}
+      OSS_GEOIP_PROXY_URL: ${OSS_GEOIP_PROXY_URL:-}
+      OSS_GEOIP_LOCAL_DIR: ${OSS_GEOIP_LOCAL_DIR:-}
+      OSS_SETTINGS_ENCRYPTION_KEY: ${OSS_SETTINGS_ENCRYPTION_KEY:-}
+      OSS_FTP_SPOOL_DIR: /var/lib/oss/cdr_spool
+    volumes:
+      - oss_cdr_spool:/var/lib/oss/cdr_spool
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - oss_internal
+
+  ftp:
+    image: ghcr.io/finenumbers/oss-backend:${OSS_IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: finenumbers-oss-ftp
+    command: ["python", "-m", "blocks.rtu_cdr.ftp_server"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Portainer stack env}@db:5432/${POSTGRES_DB:-finenumbers_oss}
+      OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
+      OSS_SETTINGS_ENCRYPTION_KEY: ${OSS_SETTINGS_ENCRYPTION_KEY:-}
+      OSS_FTP_BIND_HOST: 0.0.0.0
+      OSS_FTP_PORT: 2233
+      OSS_FTP_PASV_MIN: 30000
+      OSS_FTP_PASV_MAX: 30019
+      OSS_FTP_PUBLIC_HOST: ${OSS_FTP_PUBLIC_HOST:-}
+      OSS_FTP_SPOOL_DIR: /var/lib/oss/cdr_spool
+    ports:
+      - "${OSS_FTP_PORT:-2233}:2233"
+      - "30000-30019:30000-30019"
+    volumes:
+      - oss_cdr_spool:/var/lib/oss/cdr_spool
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - oss_internal
+
+  web:
+    image: ghcr.io/finenumbers/oss-web:${OSS_IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: finenumbers-oss-web
+    restart: unless-stopped
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/index.html"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - oss_internal
+      - proxy
+
+volumes:
+  oss_pg_data:
+    name: oss_pg_data
+  oss_cdr_spool:
+    name: oss_cdr_spool
+
+networks:
+  oss_internal:
+    name: oss_internal
+    driver: bridge
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-proxy}
