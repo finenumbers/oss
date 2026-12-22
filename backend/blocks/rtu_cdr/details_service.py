@@ -125,6 +125,7 @@ SELECT COUNT(*) FROM ins
 """
 
 _RAW_SOURCE_COLUMNS_SQL = """
+    id,
     file_id,
     cdr_id,
     cdr_date,
@@ -331,6 +332,18 @@ def build_cdr_detail_record(
     return cdr_date, record
 
 
+async def ensure_rtu_cdr_details_partitions(
+    conn: asyncpg.Connection,
+    months: set[tuple[int, int]] | Sequence[tuple[int, int]],
+) -> None:
+    """Create monthly `cdr_details` partitions in short statements before any bulk COPY transaction."""
+    for year, month in sorted(set(months)):
+        await conn.execute(
+            "SELECT block_rtu_cdr.ensure_cdr_details_partition($1::timestamp)",
+            datetime(year, month, 1, 0, 0, 0),
+        )
+
+
 async def _write_detail_records_in_tx(
     conn: asyncpg.Connection,
     raw_rows: Sequence[Mapping[str, Any]],
@@ -338,8 +351,10 @@ async def _write_detail_records_in_tx(
     tariff_index: TariffPrefixIndex = (),
     *,
     upsert: bool = False,
+    ensure_partitions: bool = True,
+    refresh_stats: bool = True,
 ) -> tuple[int, set[tuple[int, int]]]:
-    """Ensure partitions, COPY into a temp stage, and insert/upsert into `cdr_details`."""
+    """COPY into a temp stage and insert/upsert into `cdr_details`."""
     if not raw_rows:
         return 0, set()
 
@@ -350,11 +365,8 @@ async def _write_detail_records_in_tx(
         months.add((cdr_date.year, cdr_date.month))
         records.append(rec)
 
-    for year, month in sorted(months):
-        await conn.execute(
-            "SELECT block_rtu_cdr.ensure_cdr_details_partition($1::timestamp)",
-            datetime(year, month, 1, 0, 0, 0),
-        )
+    if ensure_partitions:
+        await ensure_rtu_cdr_details_partitions(conn, months)
 
     await conn.execute(
         f"""
@@ -375,7 +387,8 @@ async def _write_detail_records_in_tx(
 
     sql = _UPSERT_DETAILS_FROM_STAGE_SQL if upsert else _INSERT_DETAILS_FROM_STAGE_DO_NOTHING_SQL
     affected = int(await conn.fetchval(sql) or 0)
-    await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
+    if refresh_stats:
+        await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
     return affected, months
 
 
@@ -385,17 +398,35 @@ async def sync_cdr_details_for_file_in_tx(
     file_id: int,
     description_by_number: Mapping[str, str],
     tariff_index: TariffPrefixIndex = (),
+    min_cdr_date: datetime | None = None,
+    max_cdr_date: datetime | None = None,
+    ensure_partitions: bool = True,
 ) -> int:
     """Incrementally populate `cdr_details` for all `raw_cdrs` rows belonging to `file_id`."""
-    raw_rows = await conn.fetch(
-        f"""
-        SELECT {_RAW_SOURCE_COLUMNS_SQL}
-        FROM block_rtu_cdr.raw_cdrs
-        WHERE file_id = $1
-        ORDER BY cdr_date ASC, id ASC
-        """,
-        file_id,
-    )
+    if min_cdr_date is not None and max_cdr_date is not None:
+        raw_rows = await conn.fetch(
+            f"""
+            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+            FROM block_rtu_cdr.raw_cdrs
+            WHERE file_id = $1
+              AND cdr_date >= $2
+              AND cdr_date <= $3
+            ORDER BY cdr_date ASC, id ASC
+            """,
+            file_id,
+            min_cdr_date,
+            max_cdr_date,
+        )
+    else:
+        raw_rows = await conn.fetch(
+            f"""
+            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+            FROM block_rtu_cdr.raw_cdrs
+            WHERE file_id = $1
+            ORDER BY cdr_date ASC, id ASC
+            """,
+            file_id,
+        )
     if not raw_rows:
         return 0
     inserted, _months = await _write_detail_records_in_tx(
@@ -404,6 +435,7 @@ async def sync_cdr_details_for_file_in_tx(
         description_by_number,
         tariff_index,
         upsert=False,
+        ensure_partitions=ensure_partitions,
     )
     return inserted
 
@@ -413,7 +445,15 @@ async def notify_rtu_cdr_details_updated(pool: asyncpg.Pool) -> int:
     now = datetime.now(timezone.utc)
     async with pool.acquire() as conn:
         total_rows = int(
-            await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_DETAILS,
+            )
+            or 0
         )
         version: int = await conn.fetchval(
             """
@@ -460,9 +500,10 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
 
     if raw_count == 0:
         async with pool.acquire() as conn:
-            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
-            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
-            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+            async with conn.transaction():
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
         return 0
 
     if det_count >= raw_count:
@@ -472,7 +513,8 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
                 VIEW_KEY_DETAILS,
             )
             if not has_det_stats:
-                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                async with conn.transaction():
+                    await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
         return det_count
 
     description_by_number = await fetch_equipment_description_by_number(pool)
@@ -484,6 +526,7 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
             missing_rows = await conn.fetch(
                 f"""
                 SELECT
+                    r.id,
                     r.file_id,
                     r.cdr_id,
                     r.cdr_date,
@@ -516,6 +559,8 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
             )
             if not missing_rows:
                 break
+            chunk_months = {(r["cdr_date"].year, r["cdr_date"].month) for r in missing_rows}
+            await ensure_rtu_cdr_details_partitions(conn, chunk_months)
             async with conn.transaction():
                 inserted, _months = await _write_detail_records_in_tx(
                     conn,
@@ -523,18 +568,31 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
                     description_by_number,
                     tariff_index,
                     upsert=False,
+                    ensure_partitions=False,
+                    refresh_stats=False,
                 )
                 total_inserted += inserted
             if len(missing_rows) < _BACKFILL_CHUNK_SIZE:
                 break
 
     async with pool.acquire() as conn:
-        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
-        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
-        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+        async with conn.transaction():
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
         if total_inserted > 0:
             await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
-        final_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0)
+        final_count = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_DETAILS,
+            )
+            or 0
+        )
 
     if total_inserted > 0:
         logger.info("Backfilled %d RTU CDR detail row(s) (total=%d)", total_inserted, final_count)
@@ -546,7 +604,7 @@ async def recalculate_cdr_details(
     *,
     month_key: str | None = None,
 ) -> dict[str, int]:
-    """Recompute `cdr_details` from `raw_cdrs`, current `block_rtu.equipment` descriptions, and `block_variables.tariffs`."""
+    """Recompute `cdr_details` from `raw_cdrs`, current equipment descriptions, and tariffs in 50k chunks."""
     description_by_number = await fetch_equipment_description_by_number(pool)
     tariff_index = await fetch_tariff_lookup_index(pool)
 
@@ -570,40 +628,90 @@ async def recalculate_cdr_details(
     for year, month in target_months:
         start, end = month_bounds_naive_utc(year, month)
         async with pool.acquire() as conn:
-            raw_rows = await conn.fetch(
-                f"""
-                SELECT {_RAW_SOURCE_COLUMNS_SQL}
-                FROM block_rtu_cdr.raw_cdrs
-                WHERE cdr_date >= $1 AND cdr_date < $2
-                ORDER BY cdr_date ASC, id ASC
-                """,
-                start,
-                end,
-            )
-            async with conn.transaction():
-                if raw_rows:
+            await ensure_rtu_cdr_details_partitions(conn, [(year, month)])
+
+        cursor_ts: datetime | None = None
+        cursor_id: int | None = None
+        while True:
+            async with pool.acquire() as conn:
+                if cursor_ts is None:
+                    raw_rows = await conn.fetch(
+                        f"""
+                        SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                        FROM block_rtu_cdr.raw_cdrs
+                        WHERE cdr_date >= $1 AND cdr_date < $2
+                        ORDER BY cdr_date ASC, id ASC
+                        LIMIT $3
+                        """,
+                        start,
+                        end,
+                        _BACKFILL_CHUNK_SIZE,
+                    )
+                else:
+                    raw_rows = await conn.fetch(
+                        f"""
+                        SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                        FROM block_rtu_cdr.raw_cdrs
+                        WHERE cdr_date >= $1 AND cdr_date < $2
+                          AND (cdr_date, id) > ($3, $4)
+                        ORDER BY cdr_date ASC, id ASC
+                        LIMIT $5
+                        """,
+                        start,
+                        end,
+                        cursor_ts,
+                        cursor_id,
+                        _BACKFILL_CHUNK_SIZE,
+                    )
+
+                if not raw_rows:
+                    break
+
+                async with conn.transaction():
                     affected, _months = await _write_detail_records_in_tx(
                         conn,
                         raw_rows,
                         description_by_number,
                         tariff_index,
                         upsert=True,
+                        ensure_partitions=False,
+                        refresh_stats=False,
                     )
                     updated_total += affected
-                else:
-                    await refresh_monthly_stats_for_months(
-                        conn,
-                        view_key=VIEW_KEY_DETAILS,
-                        months=[(year, month)],
-                    )
+
+                last = raw_rows[-1]
+                cursor_ts = last["cdr_date"]
+                cursor_id = int(last["id"])
+                if len(raw_rows) < _BACKFILL_CHUNK_SIZE:
+                    break
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await refresh_monthly_stats_for_months(
+                    conn,
+                    view_key=VIEW_KEY_DETAILS,
+                    months=[(year, month)],
+                )
 
     async with pool.acquire() as conn:
-        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
-        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
-        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
+        if month_key is None:
+            async with conn.transaction():
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
         if updated_total > 0:
             await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
-        total_rows = int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0)
+        total_rows = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_DETAILS,
+            )
+            or 0
+        )
 
     logger.info(
         "Recalculated RTU CDR details (month=%s): updated=%d, total=%d",

@@ -130,6 +130,10 @@ class BlockWorker:
         self._cmd_wakeup = asyncio.Event()
         self._schedule_events: dict[str, asyncio.Event] = {}
         self._block_locks: dict[str, asyncio.Lock] = {}
+        self._max_concurrent_commands = max(1, int(settings.oss_worker_max_concurrent_commands))
+        self._cmd_semaphore = asyncio.Semaphore(self._max_concurrent_commands)
+        self._active_cmd_tasks: set[asyncio.Task[None]] = set()
+        self._busy_command_blocks: set[str] = set()
 
     def _schedule_event_for(self, block_id: str) -> asyncio.Event:
         ev = self._schedule_events.get(block_id)
@@ -154,12 +158,17 @@ class BlockWorker:
             self._block_locks[block_id] = lock
         return lock
 
-    async def run_collector_once(self, block: BlockDefinition) -> dict[str, Any]:
+    async def run_collector_once(
+        self,
+        block: BlockDefinition,
+        *,
+        wait_if_running: bool = False,
+    ) -> dict[str, Any]:
         if block.collector is None:
             return {"status": "skipped", "reason": "no_collector"}
 
         lock = self._lock_for(block.id)
-        if lock.locked():
+        if not wait_if_running and lock.locked():
             return {"status": "skipped", "reason": "already_running"}
 
         async with lock:
@@ -330,6 +339,15 @@ class BlockWorker:
             return
         self._cmd_wakeup.set()
 
+    async def _broadcast_resync(self) -> None:
+        """Broadcast a global resync notification so SSE clients refresh after a PG disconnect."""
+        if self.db.pool is None:
+            return
+        payload = json.dumps({"resync": True, "ts": datetime.now(timezone.utc).isoformat()})
+        with suppress(Exception):
+            async with self.db.pool.acquire() as conn:
+                await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+
     async def _listen_commands(self) -> None:
         backoff = 0.5
         ever_connected = False
@@ -344,10 +362,11 @@ class BlockWorker:
                 )
                 await conn.add_listener(WORKER_COMMAND_CHANNEL, self._handle_worker_notify)
                 backoff = 0.5
-                if ever_connected and had_disconnect:
+                if had_disconnect:
                     logger.info("Worker command LISTEN reconnected; waking command & schedule loops")
                     self._cmd_wakeup.set()
                     self._wake_group_schedulers(None)
+                    await self._broadcast_resync()
                 ever_connected = True
                 had_disconnect = False
 
@@ -375,46 +394,52 @@ class BlockWorker:
                     with suppress(Exception):
                         await conn.close()
 
-    async def _process_pending_commands(self) -> None:
+    async def _execute_claimed_command(
+        self,
+        cmd_id: int,
+        block_id: str,
+        action_id: str,
+        payload: dict[str, Any],
+    ) -> None:
         pool = self.db.require_pool()
-        while not self._stop_event.is_set():
-            async with pool.acquire() as conn:
-                cmd = await conn.fetchrow(
-                    """
-                    UPDATE core.sync_commands
-                    SET status = 'running'
-                    WHERE id = (
-                        SELECT id FROM core.sync_commands
-                        WHERE status = 'pending'
-                        ORDER BY id ASC
-                        FOR UPDATE SKIP LOCKED
-                        LIMIT 1
-                    )
-                    RETURNING id, block_id, action_id, payload
-                    """
-                )
-            if cmd is None:
-                return
-
-            cmd_id = cmd["id"]
-            block_id = cmd["block_id"]
-            action_id = cmd["action_id"]
-            payload = json.loads(cmd["payload"]) if isinstance(cmd["payload"], str) else (cmd["payload"] or {})
-
-            block = self.registry.get(block_id)
-            try:
+        block = self.registry.get(block_id)
+        try:
+            async with self._cmd_semaphore:
                 if block is None:
                     raise ValueError(f"Unknown block {block_id!r}")
                 if action_id in block.action_handlers:
-                    ctx = CollectorContext(
-                        block_id=block.id,
-                        schema_name=block.resolved_schema,
-                        pool=pool,
-                        notify_updated=lambda **kw: self.db.bump_block_version(block.id, **kw),
-                    )
-                    result = await block.action_handlers[action_id](payload, ctx)
+                    lock = self._lock_for(block.id)
+                    async with lock:
+                        await self.db.set_block_sync_status(block.id, "running")
+                        ctx = CollectorContext(
+                            block_id=block.id,
+                            schema_name=block.resolved_schema,
+                            pool=pool,
+                            notify_updated=lambda **kw: self.db.bump_block_version(block.id, **kw),
+                        )
+                        try:
+                            result = await block.action_handlers[action_id](payload, ctx)
+                        except asyncio.CancelledError:
+                            with suppress(BaseException):
+                                await asyncio.wait_for(
+                                    self.db.set_block_sync_status(
+                                        block.id,
+                                        "error",
+                                        last_error=CANCELLED_CMD_ERROR,
+                                    ),
+                                    timeout=3.0,
+                                )
+                            raise
+                        except Exception as exc:
+                            with suppress(Exception):
+                                await self.db.set_block_sync_status(
+                                    block.id,
+                                    "error",
+                                    last_error=str(exc),
+                                )
+                            raise
                 elif action_id == "sync_now":
-                    result = await self.run_collector_once(block)
+                    result = await self.run_collector_once(block, wait_if_running=True)
                 else:
                     raise ValueError(f"Action {action_id!r} has no worker handler in block {block_id!r}")
 
@@ -428,25 +453,26 @@ class BlockWorker:
                         cmd_id,
                         json.dumps(result),
                     )
-            except asyncio.CancelledError:
-                logger.warning("Command #%d (%s/%s) cancelled during shutdown", cmd_id, block_id, action_id)
-                with suppress(BaseException):
-                    async with pool.acquire() as conn:
-                        await asyncio.wait_for(
-                            conn.execute(
-                                """
-                                UPDATE core.sync_commands
-                                SET status = 'error', error = $2, processed_at = NOW()
-                                WHERE id = $1 AND status = 'running'
-                                """,
-                                cmd_id,
-                                CANCELLED_CMD_ERROR,
-                            ),
-                            timeout=3.0,
-                        )
-                raise
-            except Exception as exc:
-                logger.exception("Failed command #%d (%s/%s)", cmd_id, block_id, action_id)
+        except asyncio.CancelledError:
+            logger.warning("Command #%d (%s/%s) cancelled during shutdown", cmd_id, block_id, action_id)
+            with suppress(BaseException):
+                async with pool.acquire() as conn:
+                    await asyncio.wait_for(
+                        conn.execute(
+                            """
+                            UPDATE core.sync_commands
+                            SET status = 'error', error = $2, processed_at = NOW()
+                            WHERE id = $1 AND status = 'running'
+                            """,
+                            cmd_id,
+                            CANCELLED_CMD_ERROR,
+                        ),
+                        timeout=3.0,
+                    )
+            raise
+        except Exception as exc:
+            logger.exception("Failed command #%d (%s/%s)", cmd_id, block_id, action_id)
+            with suppress(Exception):
                 async with pool.acquire() as conn:
                     await conn.execute(
                         """
@@ -457,16 +483,68 @@ class BlockWorker:
                         cmd_id,
                         str(exc),
                     )
+        finally:
+            self._busy_command_blocks.discard(block_id)
+            self._cmd_wakeup.set()
+
+    async def drain_active_commands(self) -> None:
+        """Wait until all currently dispatched command tasks finish."""
+        while self._active_cmd_tasks:
+            tasks = list(self._active_cmd_tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _process_pending_commands(self, *, wait: bool = False) -> None:
+        pool = self.db.require_pool()
+        while not self._stop_event.is_set() and len(self._active_cmd_tasks) < self._max_concurrent_commands:
+            busy_blocks = list(self._busy_command_blocks)
+            async with pool.acquire() as conn:
+                cmd = await conn.fetchrow(
+                    """
+                    UPDATE core.sync_commands
+                    SET status = 'running'
+                    WHERE id = (
+                        SELECT id FROM core.sync_commands
+                        WHERE status = 'pending'
+                          AND NOT (block_id = ANY($1::text[]))
+                        ORDER BY id ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT 1
+                    )
+                    RETURNING id, block_id, action_id, payload
+                    """,
+                    busy_blocks,
+                )
+            if cmd is None:
+                break
+
+            cmd_id = int(cmd["id"])
+            block_id = str(cmd["block_id"])
+            action_id = str(cmd["action_id"])
+            raw_payload = cmd["payload"]
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else (raw_payload or {})
+
+            self._busy_command_blocks.add(block_id)
+            task = asyncio.create_task(
+                self._execute_claimed_command(cmd_id, block_id, action_id, payload),
+                name=f"worker-cmd-{cmd_id}-{block_id}",
+            )
+            self._active_cmd_tasks.add(task)
+            task.add_done_callback(self._active_cmd_tasks.discard)
+
+        if wait:
+            await self.drain_active_commands()
 
     async def _command_loop(self) -> None:
         while not self._stop_event.is_set():
+            # Clear wakeup BEFORE claiming pending commands so notifications arriving during
+            # processing are never lost.
+            self._cmd_wakeup.clear()
             try:
                 await self._process_pending_commands()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Command processing loop error")
-            self._cmd_wakeup.clear()
             wait_cmd = asyncio.create_task(self._cmd_wakeup.wait())
             wait_stop = asyncio.create_task(self._stop_event.wait())
             try:
@@ -501,7 +579,11 @@ class BlockWorker:
         await self.db.connect()
         self.registry.discover("blocks")
         blocks = self.registry.list_blocks()
-        await sync_registered_blocks_db(self.db.require_pool(), blocks)
+        await sync_registered_blocks_db(
+            self.db.require_pool(),
+            blocks,
+            run_startup_hooks=True,
+        )
         await migrate_plaintext_secrets_in_db(self.db.require_pool())
         await recover_stale_running_states(self.db.require_pool())
 
@@ -521,9 +603,10 @@ class BlockWorker:
         try:
             await self._stop_event.wait()
         finally:
-            for t in tasks:
+            all_tasks = list(tasks) + list(self._active_cmd_tasks)
+            for t in all_tasks:
                 t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*all_tasks, return_exceptions=True)
             await self.db.close()
             logger.info("OSS worker stopped cleanly")
 

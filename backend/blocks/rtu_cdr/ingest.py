@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import gzip
 import hashlib
@@ -12,6 +13,7 @@ import shutil
 import time
 import uuid
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +27,7 @@ from app.core.settings_store import get_group_settings_raw
 from blocks.rtu.calls_collector import fetch_equipment_description_by_number
 from blocks.rtu_cdr.calltrace_service import enrich_missing_calltraces_safe
 from blocks.rtu_cdr.details_service import (
+    ensure_rtu_cdr_details_partitions,
     notify_rtu_cdr_details_updated,
     sync_cdr_details_for_file_in_tx,
 )
@@ -44,6 +47,10 @@ from blocks.rtu_cdr.schema import (
 logger = logging.getLogger("oss.rtu_cdr.ingest")
 
 _COPY_BATCH_SIZE = 50_000
+_PRUNE_INTERVAL_SECONDS = 3600.0
+_ANALYZE_INTERVAL_SECONDS = 900.0
+_last_prune_by_spool: dict[str, float] = {}
+_last_analyze_at: float = 0.0
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TEMP_FILE_SUFFIXES = (".tmp", ".part", ".uploading", ".filepart", ".partial")
 _COPY_COLUMNS_SQL = ", ".join(quote_ident(col) for col in RTU_CDR_COPY_COLUMNS)
@@ -385,6 +392,72 @@ async def register_received_file(
     return file_id
 
 
+def _read_and_check_rtu_file(
+    spool_path: Path,
+    filename: str,
+    options: CsvParseOptions,
+) -> tuple[bool, ParsedCdrFile | None]:
+    if not spool_path.is_file():
+        raise FileNotFoundError(f"Файл не найден в хранилище spool: {spool_path}")
+    raw_bytes = spool_path.read_bytes()
+    if is_rtu_ftp_probe_file(raw_bytes, filename):
+        return True, None
+    return False, parse_cdr_csv(raw_bytes, filename=filename, options=options)
+
+
+def _hash_and_archive_sync(entry: Path, spool_dir: Path) -> tuple[str, int, Path]:
+    sha256, size_bytes = compute_file_sha256(entry)
+    archived = archive_incoming_file(entry, spool_dir, entry.name)
+    return sha256, size_bytes, archived
+
+
+async def recover_stale_processing_rtu_files(pool: asyncpg.Pool) -> int:
+    """Reset orphaned RTU files stuck in `'processing'` back to `'received'` after a crash."""
+    async with pool.acquire() as conn:
+        has_table = await conn.fetchval(
+            "SELECT to_regclass('block_rtu_cdr.ingested_files') IS NOT NULL"
+        )
+        if not has_table:
+            return 0
+        tag = await conn.execute(
+            """
+            UPDATE block_rtu_cdr.ingested_files
+            SET status = 'received',
+                error_message = NULL
+            WHERE status = 'processing'
+            """
+        )
+    try:
+        recovered = int(tag.split()[-1])
+    except (ValueError, IndexError):
+        recovered = 0
+    if recovered:
+        logger.warning("Recovered %d orphaned RTU CDR file(s) from 'processing' state", recovered)
+    return recovered
+
+
+async def startup_sync_rtu_cdr(pool: asyncpg.Pool) -> int | None:
+    """Recover stale `'processing'` files on worker startup and return current raw CDR row count."""
+    await recover_stale_processing_rtu_files(pool)
+    async with pool.acquire() as conn:
+        has_stats = await conn.fetchval(
+            "SELECT to_regclass('block_rtu_cdr.monthly_stats') IS NOT NULL"
+        )
+        if not has_stats:
+            return None
+        return int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_RAW,
+            )
+            or 0
+        )
+
+
 async def scan_orphaned_incoming_files(
     pool: asyncpg.Pool,
     spool_dir: Path,
@@ -393,13 +466,21 @@ async def scan_orphaned_incoming_files(
     incoming_dir = spool_dir / "incoming"
     if not incoming_dir.is_dir():
         return 0
+    entries = await asyncio.to_thread(
+        lambda: [
+            e
+            for e in sorted(incoming_dir.iterdir())
+            if e.is_file() and not is_temporary_upload_name(e.name)
+        ]
+    )
     recovered = 0
-    for entry in sorted(incoming_dir.iterdir()):
-        if not entry.is_file() or is_temporary_upload_name(entry.name):
-            continue
+    for entry in entries:
         try:
-            sha256, size_bytes = compute_file_sha256(entry)
-            archived = archive_incoming_file(entry, spool_dir, entry.name)
+            sha256, size_bytes, archived = await asyncio.to_thread(
+                _hash_and_archive_sync,
+                entry,
+                spool_dir,
+            )
             await register_received_file(
                 pool,
                 filename=entry.name,
@@ -443,13 +524,75 @@ async def ingest_file_record(
     file_month = (file_rec_utc.year, file_rec_utc.month)
 
     try:
-        if not spool_path.is_file():
-            raise FileNotFoundError(f"Файл не найден в хранилище spool: {spool_path}")
+        # Early SHA-256 deduplication BEFORE reading/decompressing/parsing the file
+        async with pool.acquire() as conn:
+            dup_row = await conn.fetchrow(
+                """
+                SELECT
+                    id,
+                    detected_encoding,
+                    detected_delimiter,
+                    headers_count,
+                    headers_preview,
+                    headers_json,
+                    rows_total
+                FROM block_rtu_cdr.ingested_files
+                WHERE sha256 = $1
+                  AND status = 'loaded'
+                  AND rows_total > 0
+                  AND id <> $2
+                LIMIT 1
+                """,
+                sha256,
+                file_id,
+            )
+            if dup_row is not None:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE block_rtu_cdr.ingested_files
+                        SET status = 'duplicate',
+                            detected_encoding = $2,
+                            detected_delimiter = $3,
+                            headers_count = $4,
+                            headers_preview = $5,
+                            headers_json = $6,
+                            rows_total = $7,
+                            rows_inserted = 0,
+                            error_message = $8,
+                            processed_at = NOW()
+                        WHERE id = $1
+                        """,
+                        file_id,
+                        dup_row["detected_encoding"],
+                        dup_row["detected_delimiter"],
+                        dup_row["headers_count"],
+                        dup_row["headers_preview"],
+                        dup_row["headers_json"],
+                        dup_row["rows_total"],
+                        f"Дубликат ранее загруженного файла #{dup_row['id']}",
+                    )
+                    await refresh_monthly_stats_for_months(
+                        conn,
+                        view_key=VIEW_KEY_FILES,
+                        months=[file_month],
+                    )
+                return {
+                    "status": "duplicate",
+                    "file_id": file_id,
+                    "filename": filename,
+                    "rows_inserted": 0,
+                }
 
-        raw_bytes = spool_path.read_bytes()
+        is_probe, parsed = await asyncio.to_thread(
+            _read_and_check_rtu_file,
+            spool_path,
+            filename,
+            options,
+        )
 
         # Detect RTU 2.2 FTP connection test probe file ("Test") before CSV parsing
-        if is_rtu_ftp_probe_file(raw_bytes, filename):
+        if is_probe:
             async with pool.acquire() as conn:
                 await conn.execute(
                     """
@@ -476,7 +619,7 @@ async def ingest_file_record(
                 "rows_inserted": 0,
             }
 
-        parsed = parse_cdr_csv(raw_bytes, filename=filename, options=options)
+        assert parsed is not None
         headers_preview = ", ".join(parsed.headers) if parsed.headers else None
         headers_json = json.dumps(list(parsed.headers), ensure_ascii=False)
 
@@ -520,6 +663,8 @@ async def ingest_file_record(
 
         months: set[tuple[int, int]] = set()
         typed_records: list[tuple[Any, ...]] = []
+        min_cdr_date: datetime | None = None
+        max_cdr_date: datetime | None = None
         for line_no, cells in parsed.rows:
             cdr_date, record = coerce_rtu_cdr_row(
                 file_id=file_id,
@@ -531,6 +676,10 @@ async def ingest_file_record(
                 extra_indices=extra_indices,
             )
             months.add((cdr_date.year, cdr_date.month))
+            if min_cdr_date is None or cdr_date < min_cdr_date:
+                min_cdr_date = cdr_date
+            if max_cdr_date is None or cdr_date > max_cdr_date:
+                max_cdr_date = cdr_date
             typed_records.append(record)
 
         eq_desc_map = (
@@ -545,8 +694,17 @@ async def ingest_file_record(
         )
 
         async with pool.acquire() as conn:
+            # Ensure monthly partitions in separate short autocommit statements BEFORE bulk COPY tx
+            # so ACCESS EXCLUSIVE DDL lock is never held across COPY/details generation.
+            for year, month in sorted(months):
+                await conn.execute(
+                    "SELECT block_rtu_cdr.ensure_raw_cdrs_partition($1::timestamp)",
+                    datetime(year, month, 1, 0, 0, 0),
+                )
+            await ensure_rtu_cdr_details_partitions(conn, months)
+
             async with conn.transaction():
-                # File-level deduplication by SHA-256 for non-empty loaded files
+                # Re-check file-level deduplication by SHA-256 inside transaction
                 dup_id = await conn.fetchval(
                     """
                     SELECT id
@@ -585,19 +743,17 @@ async def ingest_file_record(
                         len(parsed.rows),
                         f"Дубликат ранее загруженного файла #{dup_id}",
                     )
+                    await refresh_monthly_stats_for_months(
+                        conn,
+                        view_key=VIEW_KEY_FILES,
+                        months=[file_month],
+                    )
                     return {
                         "status": "duplicate",
                         "file_id": file_id,
                         "filename": filename,
                         "rows_inserted": 0,
                     }
-
-                # Ensure monthly partitions exist for every month in this batch
-                for year, month in sorted(months):
-                    await conn.execute(
-                        "SELECT block_rtu_cdr.ensure_raw_cdrs_partition($1::timestamp)",
-                        datetime(year, month, 1, 0, 0, 0),
-                    )
 
                 # COPY into a transaction-local staging table, then INSERT with row-level dedup
                 await conn.execute(
@@ -629,6 +785,9 @@ async def ingest_file_record(
                         file_id=file_id,
                         description_by_number=eq_desc_map,
                         tariff_index=eff_tariff_index,
+                        min_cdr_date=min_cdr_date,
+                        max_cdr_date=max_cdr_date,
+                        ensure_partitions=False,
                     )
                 await refresh_monthly_stats_for_months(
                     conn,
@@ -686,6 +845,22 @@ async def ingest_file_record(
             "rows_inserted": loaded_count,
             "columns": len(parsed.headers),
         }
+    except asyncio.CancelledError:
+        logger.warning("RTU CDR file #%d (%s) ingest cancelled; resetting to 'received'", file_id, filename)
+        with suppress(BaseException):
+            async with pool.acquire() as conn:
+                await asyncio.wait_for(
+                    conn.execute(
+                        """
+                        UPDATE block_rtu_cdr.ingested_files
+                        SET status = 'received', error_message = NULL
+                        WHERE id = $1 AND status = 'processing'
+                        """,
+                        file_id,
+                    ),
+                    timeout=3.0,
+                )
+        raise
     except Exception as exc:
         logger.exception("Failed to ingest RTU CDR file #%d (%s)", file_id, filename)
         async with pool.acquire() as conn:
@@ -708,16 +883,24 @@ async def ingest_file_record(
         }
 
 
-def prune_old_spool_files(spool_dir: Path, retention_days: int) -> int:
-    """Remove archived raw CDR files older than `retention_days` (keeps DB records intact)."""
+def prune_old_spool_files(
+    spool_dir: Path,
+    retention_days: int,
+    *,
+    protected_paths: set[str] | None = None,
+) -> int:
+    """Remove archived raw CDR files older than `retention_days` (preserving pending/processing files)."""
     archive_dir = spool_dir / "archive"
     if not archive_dir.is_dir():
         return 0
+    protected = protected_paths or set()
     cutoff = time.time() - max(1, retention_days) * 86400.0
     removed = 0
     for root, _dirs, files in os.walk(archive_dir):
         for name in files:
             fpath = Path(root) / name
+            if str(fpath) in protected:
+                continue
             try:
                 if fpath.stat().st_mtime < cutoff:
                     fpath.unlink()
@@ -739,8 +922,10 @@ async def collect_pending_rtu_cdr_files(
     ctx: CollectorContext,
     *,
     spool_dir: Path | None = None,
+    force_prune: bool = False,
 ) -> int:
     """Process all queued FTP CDR files into `block_rtu_cdr.raw_cdrs` and prune expired spool files."""
+    global _last_analyze_at
     resolved_spool = spool_dir or Path(settings.oss_ftp_spool_dir)
     raw_settings = await get_group_settings_raw(ctx.pool, RTU_CDR_GROUP_ID)
     options = parse_csv_options(raw_settings)
@@ -774,12 +959,42 @@ async def collect_pending_rtu_cdr_files(
         if res.get("rows_inserted", 0) > 0:
             inserted_any = True
 
-    prune_old_spool_files(resolved_spool, options.retention_days)
+    now_mono = time.monotonic()
+    spool_key = str(resolved_spool)
+    if force_prune or (now_mono - _last_prune_by_spool.get(spool_key, 0.0)) >= _PRUNE_INTERVAL_SECONDS:
+        async with ctx.pool.acquire() as conn:
+            protected_rows = await conn.fetch(
+                """
+                SELECT spool_path
+                FROM block_rtu_cdr.ingested_files
+                WHERE status IN ('received', 'processing')
+                """
+            )
+            protected_paths = {str(r["spool_path"]) for r in protected_rows}
+
+        await asyncio.to_thread(
+            prune_old_spool_files,
+            resolved_spool,
+            options.retention_days,
+            protected_paths=protected_paths,
+        )
+        _last_prune_by_spool[spool_key] = now_mono
 
     async with ctx.pool.acquire() as conn:
-        if inserted_any:
+        if inserted_any and (now_mono - _last_analyze_at) >= _ANALYZE_INTERVAL_SECONDS:
             await conn.execute("ANALYZE block_rtu_cdr.raw_cdrs; ANALYZE block_rtu_cdr.cdr_details;")
-        total_rows: int = await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.raw_cdrs") or 0
+            _last_analyze_at = now_mono
+        total_rows: int = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_RAW,
+            )
+            or 0
+        )
 
     if inserted_any:
         await notify_rtu_cdr_details_updated(ctx.pool)

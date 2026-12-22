@@ -123,8 +123,9 @@ async def execute_block_action(
         raise HTTPException(status_code=404, detail=f"Action '{action_id}' not found in block '{block_id}'")
 
     db = request.app.state.db
+    action_spec = known_actions[action_id]
     handler = block.action_handlers.get(action_id)
-    if handler is not None:
+    if handler is not None and not action_spec.run_in_worker:
         ctx = CollectorContext(
             block_id=block.id,
             schema_name=block.resolved_schema,
@@ -134,7 +135,7 @@ async def execute_block_action(
         result = await handler(body.payload, ctx)
         return {"status": "ok", "mode": "direct", "result": result}
 
-    # Default: enqueue asynchronous command for isolated worker process
+    # Enqueue asynchronous command for isolated worker process
     deduplicate = action_id == "sync_now" and not body.payload
     cmd_id, deduplicated = await db.enqueue_worker_command_ex(
         block.id,

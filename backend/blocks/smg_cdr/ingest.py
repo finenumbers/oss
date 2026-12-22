@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import ipaddress
@@ -8,6 +9,7 @@ import logging
 import os
 import re
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +38,7 @@ from blocks.smg_cdr.config import (
     sync_smg_sources_table_in_tx,
 )
 from blocks.smg_cdr.details_service import (
+    ensure_smg_cdr_details_partitions,
     notify_smg_cdr_details_updated,
     sync_smg_cdr_details_for_file_in_tx,
 )
@@ -57,6 +60,10 @@ from blocks.smg_cdr.scope import (
 logger = logging.getLogger("oss.smg_cdr.ingest")
 
 _COPY_BATCH_SIZE = 50_000
+_PRUNE_INTERVAL_SECONDS = 3600.0
+_ANALYZE_INTERVAL_SECONDS = 900.0
+_last_prune_by_spool: dict[str, float] = {}
+_last_analyze_at: float = 0.0
 _COPY_COLUMNS_SQL = ", ".join(quote_ident(c) for c in SMG_CDR_COPY_COLUMNS)
 _INSERT_FROM_STAGE_SQL = f"""
 WITH ins AS (
@@ -79,6 +86,7 @@ __all__ = [
     "parse_smg_cdr_csv",
     "parse_unmodified_wall_clock",
     "prune_old_smg_spool_files",
+    "recover_stale_processing_smg_files",
     "register_received_file",
     "resolve_source_by_remote_ip",
     "scan_orphaned_incoming_files",
@@ -298,6 +306,48 @@ async def register_received_file(
     return file_id
 
 
+def _read_and_parse_smg_file(
+    spool_path: Path,
+    filename: str,
+    options: CsvParseOptions,
+) -> ParsedSmgCdrFile:
+    if not spool_path.is_file():
+        raise FileNotFoundError(f"Файл не найден в хранилище spool: {spool_path}")
+    raw_bytes = spool_path.read_bytes()
+    return parse_smg_cdr_csv(raw_bytes, filename=filename, options=options)
+
+
+def _hash_and_archive_sync(entry: Path, spool_dir: Path) -> tuple[str, int, Path]:
+    sha256, size_bytes = compute_file_sha256(entry)
+    archived = archive_incoming_file(entry, spool_dir, entry.name)
+    return sha256, size_bytes, archived
+
+
+async def recover_stale_processing_smg_files(pool: asyncpg.Pool) -> int:
+    """Reset orphaned SMG files stuck in `'processing'` back to `'received'` after a crash."""
+    async with pool.acquire() as conn:
+        has_table = await conn.fetchval(
+            "SELECT to_regclass('block_smg_cdr.ingested_files') IS NOT NULL"
+        )
+        if not has_table:
+            return 0
+        tag = await conn.execute(
+            """
+            UPDATE block_smg_cdr.ingested_files
+            SET status = 'received',
+                error_message = NULL
+            WHERE status = 'processing'
+            """
+        )
+    try:
+        recovered = int(tag.split()[-1])
+    except (ValueError, IndexError):
+        recovered = 0
+    if recovered:
+        logger.warning("Recovered %d orphaned SMG CDR file(s) from 'processing' state", recovered)
+    return recovered
+
+
 async def scan_orphaned_incoming_files(
     pool: asyncpg.Pool,
     spool_dir: Path,
@@ -306,13 +356,21 @@ async def scan_orphaned_incoming_files(
     incoming_dir = spool_dir / "incoming"
     if not incoming_dir.is_dir():
         return 0
+    entries = await asyncio.to_thread(
+        lambda: [
+            e
+            for e in sorted(incoming_dir.iterdir())
+            if e.is_file() and not is_temporary_upload_name(e.name)
+        ]
+    )
     recovered = 0
-    for entry in sorted(incoming_dir.iterdir()):
-        if not entry.is_file() or is_temporary_upload_name(entry.name):
-            continue
+    for entry in entries:
         try:
-            sha256, size_bytes = compute_file_sha256(entry)
-            archived = archive_incoming_file(entry, spool_dir, entry.name)
+            sha256, size_bytes, archived = await asyncio.to_thread(
+                _hash_and_archive_sync,
+                entry,
+                spool_dir,
+            )
             await register_received_file(
                 pool,
                 filename=entry.name,
@@ -360,11 +418,82 @@ async def ingest_smg_file_record(
     received_naive = file_rec_utc.replace(tzinfo=None)
 
     try:
-        if not spool_path.is_file():
-            raise FileNotFoundError(f"Файл не найден в хранилище spool: {spool_path}")
+        # Early SHA-256 deduplication BEFORE reading/decompressing/parsing the file
+        async with pool.acquire() as conn:
+            dup_row = await conn.fetchrow(
+                """
+                SELECT
+                    id,
+                    source_marker,
+                    source_node_name,
+                    source_address,
+                    source_timezone,
+                    file_header_line,
+                    detected_encoding,
+                    detected_delimiter,
+                    headers_count,
+                    headers_preview,
+                    headers_json,
+                    rows_total
+                FROM block_smg_cdr.ingested_files
+                WHERE sha256 = $1
+                  AND status = 'loaded'
+                  AND rows_total > 0
+                  AND id <> $2
+                LIMIT 1
+                """,
+                sha256,
+                file_id,
+            )
+            if dup_row is not None:
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        UPDATE block_smg_cdr.ingested_files
+                        SET status = 'duplicate',
+                            source_marker = $2,
+                            source_node_name = $3,
+                            source_address = $4,
+                            source_timezone = $5,
+                            file_header_line = $6,
+                            detected_encoding = $7,
+                            detected_delimiter = $8,
+                            headers_count = $9,
+                            headers_preview = $10,
+                            headers_json = $11,
+                            rows_total = $12,
+                            rows_inserted = 0,
+                            error_message = $13,
+                            processed_at = NOW()
+                        WHERE id = $1
+                        """,
+                        file_id,
+                        dup_row["source_marker"],
+                        dup_row["source_node_name"],
+                        dup_row["source_address"],
+                        dup_row["source_timezone"],
+                        dup_row["file_header_line"],
+                        dup_row["detected_encoding"],
+                        dup_row["detected_delimiter"],
+                        dup_row["headers_count"],
+                        dup_row["headers_preview"],
+                        dup_row["headers_json"],
+                        dup_row["rows_total"],
+                        f"Дубликат ранее загруженного файла #{dup_row['id']}",
+                    )
+                    await refresh_monthly_node_stats_for_slices(
+                        conn,
+                        view_key=VIEW_KEY_FILES,
+                        months=[file_month],
+                    )
+                return {
+                    "status": "duplicate",
+                    "file_id": file_id,
+                    "filename": filename,
+                    "rows_inserted": 0,
+                }
 
-        raw_bytes = spool_path.read_bytes()
-        parsed = parse_smg_cdr_csv(raw_bytes, filename=filename, options=options)
+        parsed = await asyncio.to_thread(_read_and_parse_smg_file, spool_path, filename, options)
         headers_preview = ", ".join(parsed.headers) if parsed.headers else None
         headers_json = json.dumps(list(parsed.headers), ensure_ascii=False)
 
@@ -417,12 +546,25 @@ async def ingest_smg_file_record(
                 "rows_inserted": 0,
             }
 
-        # Identify SMG gateway(s) strictly by the 1st CSV column ("Отличительный признак" / "Device Sign")
+        header_to_canonical, extra_indices = map_smg_csv_headers_to_schema(parsed.headers)
+        if not header_to_canonical:
+            raise ValueError(
+                "В заголовках CSV не найдено ни одного известного столбца CDR Eltex SMG-1016M "
+                f"(обнаружено: {headers_preview or 'нет заголовков'})"
+            )
+
+        # Resolve gateway marker column strictly via mapped `device_sign` header (fallback to col 0)
+        device_sign_idx = next(
+            (idx for idx, canonical in header_to_canonical.items() if canonical == "device_sign"),
+            0,
+        )
+
         unknown_markers: list[str] = []
         known_markers_in_file: list[str] = []
         has_blank_marker = False
         for _ln, cells in parsed.rows:
-            marker = (cells[0] or "").strip() if cells else ""
+            raw_marker = cells[device_sign_idx] if device_sign_idx < len(cells) else None
+            marker = (raw_marker or "").strip()
             if not marker:
                 has_blank_marker = True
                 continue
@@ -443,11 +585,13 @@ async def ingest_smg_file_record(
                     "Добавьте его в настройках блока «Трафик SMG» и нажмите «Обработать очередь»."
                 )
                 marker_summary = (
-                    unknown_markers[0] if len(unknown_markers) == 1 else ", ".join(unknown_markers[:5])
+                    unknown_markers[0]
+                    if len(unknown_markers) == 1
+                    else ", ".join(unknown_markers[:50])
                 )
             else:
                 err_msg = (
-                    "В первом столбце CDR («Отличительный признак») обнаружены пустые значения — "
+                    "В столбце CDR «Device Sign» («Отличительный признак») обнаружены пустые значения — "
                     "невозможно определить источник SMG-1016M."
                 )
                 marker_summary = None
@@ -504,13 +648,6 @@ async def ingest_smg_file_record(
                 "rows_inserted": 0,
             }
 
-        header_to_canonical, extra_indices = map_smg_csv_headers_to_schema(parsed.headers)
-        if not header_to_canonical:
-            raise ValueError(
-                "В заголовках CSV не найдено ни одного известного столбца CDR Eltex SMG-1016M "
-                f"(обнаружено: {headers_preview or 'нет заголовков'})"
-            )
-
         primary_marker = known_markers_in_file[0]
         primary_source = sources_by_marker[primary_marker]
         fallback_dt = fallback_smg_timestamp(
@@ -521,8 +658,11 @@ async def ingest_smg_file_record(
 
         months: set[tuple[int, int]] = set()
         typed_records: list[tuple[Any, ...]] = []
+        min_call_time: datetime | None = None
+        max_call_time: datetime | None = None
         for line_no, cells in parsed.rows:
-            marker = (cells[0] or "").strip()
+            raw_marker = cells[device_sign_idx] if device_sign_idx < len(cells) else None
+            marker = (raw_marker or "").strip()
             src = sources_by_marker[marker]
             call_dt, record = coerce_smg_cdr_row(
                 file_id=file_id,
@@ -538,9 +678,28 @@ async def ingest_smg_file_record(
                 fallback_dt=fallback_dt,
             )
             months.add((call_dt.year, call_dt.month))
+            if min_call_time is None or call_dt < min_call_time:
+                min_call_time = call_dt
+            if max_call_time is None or call_dt > max_call_time:
+                max_call_time = call_dt
             typed_records.append(record)
 
         async with pool.acquire() as conn:
+            # Ensure monthly partitions in separate short autocommit statements BEFORE bulk COPY tx
+            # so ACCESS EXCLUSIVE DDL lock is never held across COPY/details generation.
+            for year, month in sorted(months):
+                await conn.execute(
+                    "SELECT block_smg_cdr.ensure_raw_cdrs_partition($1::timestamp)",
+                    datetime(year, month, 1, 0, 0, 0),
+                )
+            has_details = bool(
+                await conn.fetchval(
+                    "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+                )
+            )
+            if has_details:
+                await ensure_smg_cdr_details_partitions(conn, months)
+
             async with conn.transaction():
                 dup_id = await conn.fetchval(
                     """
@@ -601,13 +760,6 @@ async def ingest_smg_file_record(
                         "filename": filename,
                         "rows_inserted": 0,
                     }
-
-                # Ensure monthly partitions exist for every unmodified SMG wall-clock month in this file
-                for year, month in sorted(months):
-                    await conn.execute(
-                        "SELECT block_smg_cdr.ensure_raw_cdrs_partition($1::timestamp)",
-                        datetime(year, month, 1, 0, 0, 0),
-                    )
 
                 # COPY into transaction-local staging table, then INSERT with row-level deduplication
                 await conn.execute(
@@ -676,7 +828,14 @@ async def ingest_smg_file_record(
                         view_key=VIEW_KEY_RAW,
                         months=months,
                     )
-                    await sync_smg_cdr_details_for_file_in_tx(conn, file_id=file_id)
+                    if has_details:
+                        await sync_smg_cdr_details_for_file_in_tx(
+                            conn,
+                            file_id=file_id,
+                            min_call_time=min_call_time,
+                            max_call_time=max_call_time,
+                            ensure_partitions=False,
+                        )
                 await refresh_monthly_node_stats_for_slices(
                     conn,
                     view_key=VIEW_KEY_FILES,
@@ -703,6 +862,22 @@ async def ingest_smg_file_record(
             "rows_inserted": loaded_count,
             "columns": len(parsed.headers),
         }
+    except asyncio.CancelledError:
+        logger.warning("SMG CDR file #%d (%s) ingest cancelled; resetting to 'received'", file_id, filename)
+        with suppress(BaseException):
+            async with pool.acquire() as conn:
+                await asyncio.wait_for(
+                    conn.execute(
+                        """
+                        UPDATE block_smg_cdr.ingested_files
+                        SET status = 'received', error_message = NULL
+                        WHERE id = $1 AND status = 'processing'
+                        """,
+                        file_id,
+                    ),
+                    timeout=3.0,
+                )
+        raise
     except Exception as exc:
         logger.exception("Failed to ingest SMG CDR file #%d (%s)", file_id, filename)
         async with pool.acquire() as conn:
@@ -767,13 +942,15 @@ def prune_old_smg_spool_files(
 
 
 async def startup_sync_smg_cdr(pool: asyncpg.Pool) -> int | None:
-    """Ensure `block_smg_cdr.sources`, empty-file IP attribution, and `monthly_node_stats` are consistent."""
+    """Recover stale 'processing' files and ensure `sources`, empty-file IP attribution, and stats are consistent."""
     async with pool.acquire() as conn:
         has_sources = await conn.fetchval(
             "SELECT to_regclass('block_smg_cdr.sources') IS NOT NULL"
         )
         if not has_sources:
             return None
+
+    await recover_stale_processing_smg_files(pool)
 
     raw_settings = await get_group_settings_raw(pool, SMG_CDR_GROUP_ID)
     sources = parse_smg_sources(raw_settings)
@@ -789,15 +966,27 @@ async def startup_sync_smg_cdr(pool: asyncpg.Pool) -> int | None:
             )
             if has_details:
                 await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
-        return int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.raw_cdrs") or 0)
+        return int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_smg_cdr.monthly_node_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_RAW,
+            )
+            or 0
+        )
 
 
 async def collect_pending_smg_cdr_files(
     ctx: CollectorContext,
     *,
     spool_dir: Path | None = None,
+    force_prune: bool = False,
 ) -> int:
     """Process all queued (`received` and newly-matched `unknown_source`) SMG CDR files."""
+    global _last_analyze_at
     resolved_spool = spool_dir or (Path(settings.oss_ftp_spool_dir) / "smg_cdr")
     raw_settings = await get_group_settings_raw(ctx.pool, SMG_CDR_GROUP_ID)
     options = parse_csv_options(raw_settings)
@@ -826,11 +1015,11 @@ async def collect_pending_smg_cdr_files(
         if st == "received":
             pending_ids.append(int(row["id"]))
         elif st == "unknown_source" and sources_by_marker:
-            # Retry unknown_source files only when at least one configured source could resolve them
+            # Retry unknown_source files ONLY when all recorded missing markers are now configured
+            # (blank-marker files with NULL source_marker cannot be resolved by adding sources).
             marker_str = str(row["source_marker"] or "").strip()
-            if not marker_str or any(
-                part.strip() in sources_by_marker for part in marker_str.split(",")
-            ):
+            parts = [part.strip() for part in marker_str.split(",") if part.strip()]
+            if parts and all(part in sources_by_marker for part in parts):
                 pending_ids.append(int(row["id"]))
 
     inserted_any = False
@@ -845,31 +1034,47 @@ async def collect_pending_smg_cdr_files(
         if res.get("rows_inserted", 0) > 0:
             inserted_any = True
 
-    async with ctx.pool.acquire() as conn:
-        protected_rows = await conn.fetch(
-            """
-            SELECT spool_path
-            FROM block_smg_cdr.ingested_files
-            WHERE status IN ('received', 'unknown_source')
-            """
+    now_mono = time.monotonic()
+    spool_key = str(resolved_spool)
+    if force_prune or (now_mono - _last_prune_by_spool.get(spool_key, 0.0)) >= _PRUNE_INTERVAL_SECONDS:
+        async with ctx.pool.acquire() as conn:
+            protected_rows = await conn.fetch(
+                """
+                SELECT spool_path
+                FROM block_smg_cdr.ingested_files
+                WHERE status IN ('received', 'processing', 'unknown_source')
+                """
+            )
+            protected_paths = {str(r["spool_path"]) for r in protected_rows}
+
+        await asyncio.to_thread(
+            prune_old_smg_spool_files,
+            resolved_spool,
+            options.retention_days,
+            protected_paths=protected_paths,
         )
-        protected_paths = {str(r["spool_path"]) for r in protected_rows}
-
-    prune_old_smg_spool_files(
-        resolved_spool,
-        options.retention_days,
-        protected_paths=protected_paths,
-    )
+        _last_prune_by_spool[spool_key] = now_mono
 
     async with ctx.pool.acquire() as conn:
-        if inserted_any:
+        if inserted_any and (now_mono - _last_analyze_at) >= _ANALYZE_INTERVAL_SECONDS:
             await conn.execute("ANALYZE block_smg_cdr.raw_cdrs;")
             has_details = await conn.fetchval(
                 "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
             )
             if has_details:
                 await conn.execute("ANALYZE block_smg_cdr.cdr_details;")
-        total_rows: int = await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.raw_cdrs") or 0
+            _last_analyze_at = now_mono
+        total_rows: int = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_smg_cdr.monthly_node_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_RAW,
+            )
+            or 0
+        )
 
     if inserted_any:
         await notify_smg_cdr_details_updated(ctx.pool)

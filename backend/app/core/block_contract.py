@@ -82,6 +82,7 @@ class ActionSpec:
     kind: ActionKind = "button"
     description: str | None = None
     confirm: str | None = None
+    run_in_worker: bool = False
 
     def __post_init__(self) -> None:
         validate_identifier(self.id, "action id")

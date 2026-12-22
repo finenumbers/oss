@@ -134,9 +134,16 @@ async def refresh_monthly_stats_for_months(
     months: Iterable[tuple[int, int]],
 ) -> None:
     """Recount exact monthly row counts for affected `(year, month)` slices and upsert `monthly_stats`."""
-    unique_months = sorted({(int(y), int(m)) for y, m in months})
+    unique_months = sorted(
+        {(int(y), int(m)) for y, m in months if 2000 <= int(y) <= 2100 and 1 <= int(m) <= 12}
+    )
     if not unique_months:
         return
+
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        f"block_rtu_cdr:monthly_stats:{view_key}",
+    )
 
     for year, month in unique_months:
         month_key = f"{year:04d}-{month:02d}"
@@ -196,6 +203,10 @@ async def refresh_monthly_stats_for_months(
 
 async def rebuild_monthly_stats(conn: asyncpg.Connection, *, view_key: str) -> None:
     """Recompute all monthly counts for a given `view_key` cleanly."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        f"block_rtu_cdr:monthly_stats:{view_key}",
+    )
     await conn.execute("DELETE FROM block_rtu_cdr.monthly_stats WHERE view_key = $1", view_key)
     if view_key == VIEW_KEY_RAW:
         await conn.execute(
@@ -203,7 +214,12 @@ async def rebuild_monthly_stats(conn: asyncpg.Connection, *, view_key: str) -> N
             INSERT INTO block_rtu_cdr.monthly_stats (view_key, month_key, row_count, updated_at)
             SELECT 'raw', to_char(date_trunc('month', cdr_date), 'YYYY-MM'), COUNT(*)::bigint, NOW()
             FROM block_rtu_cdr.raw_cdrs
+            WHERE cdr_date >= TIMESTAMP '2000-01-01 00:00:00'
+              AND cdr_date < TIMESTAMP '2101-01-01 00:00:00'
             GROUP BY 1, 2
+            ON CONFLICT (view_key, month_key) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
             """
         )
     elif view_key == VIEW_KEY_DETAILS:
@@ -212,7 +228,12 @@ async def rebuild_monthly_stats(conn: asyncpg.Connection, *, view_key: str) -> N
             INSERT INTO block_rtu_cdr.monthly_stats (view_key, month_key, row_count, updated_at)
             SELECT 'details', to_char(date_trunc('month', cdr_date), 'YYYY-MM'), COUNT(*)::bigint, NOW()
             FROM block_rtu_cdr.cdr_details
+            WHERE cdr_date >= TIMESTAMP '2000-01-01 00:00:00'
+              AND cdr_date < TIMESTAMP '2101-01-01 00:00:00'
             GROUP BY 1, 2
+            ON CONFLICT (view_key, month_key) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
             """
         )
     elif view_key == VIEW_KEY_FILES:
@@ -221,7 +242,12 @@ async def rebuild_monthly_stats(conn: asyncpg.Connection, *, view_key: str) -> N
             INSERT INTO block_rtu_cdr.monthly_stats (view_key, month_key, row_count, updated_at)
             SELECT 'files', to_char(date_trunc('month', received_at AT TIME ZONE 'UTC'), 'YYYY-MM'), COUNT(*)::bigint, NOW()
             FROM block_rtu_cdr.ingested_files
+            WHERE received_at >= TIMESTAMPTZ '2000-01-01 00:00:00+00'
+              AND received_at < TIMESTAMPTZ '2101-01-01 00:00:00+00'
             GROUP BY 1, 2
+            ON CONFLICT (view_key, month_key) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
             """
         )
     else:
@@ -247,7 +273,11 @@ def make_month_options_loader(view_key: str) -> ToolbarOptionsLoader:
             )
 
         for row in rows:
-            mk = str(row["month_key"])
+            mk_raw = str(row["month_key"] or "").strip()
+            try:
+                _, _, mk = parse_month_key(mk_raw)
+            except QueryValidationError:
+                continue
             cnt = int(row["row_count"] or 0)
             if cnt > 0 or mk == curr_key:
                 counts_by_month[mk] = cnt

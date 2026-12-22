@@ -38,6 +38,7 @@ class LiveBlockPoller:
         self.registry = registry
         self._viewer_counts: dict[str, int] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._all_tasks: set[asyncio.Task[None]] = set()
         self._stop_events: dict[str, asyncio.Event] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._closed = False
@@ -84,6 +85,8 @@ class LiveBlockPoller:
                 name=f"live-poll-{block_id}",
             )
             self._tasks[block_id] = task
+            self._all_tasks.add(task)
+            task.add_done_callback(self._all_tasks.discard)
             logger.info(
                 "Started on-demand live polling for %r every %.1fs (viewers=%d)",
                 block_id,
@@ -115,7 +118,7 @@ class LiveBlockPoller:
         for stop_ev in list(self._stop_events.values()):
             stop_ev.set()
         self._stop_events.clear()
-        tasks = list(self._tasks.values())
+        tasks = list(self._all_tasks | set(self._tasks.values()))
         self._tasks.clear()
         for task in tasks:
             if not task.done():
@@ -163,6 +166,8 @@ class LiveBlockPoller:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if self._closed or stop_ev.is_set():
+                        break
                     logger.warning("On-demand live poll for %r failed: %s", block.id, exc)
                     await _close_live_cache(live_cache)
                     with suppress(Exception):
@@ -181,7 +186,8 @@ class LiveBlockPoller:
         except asyncio.CancelledError:
             raise
         finally:
-            await _close_live_cache(live_cache)
+            with suppress(BaseException):
+                await asyncio.wait_for(_close_live_cache(live_cache), timeout=3.0)
             if self._tasks.get(block.id) is asyncio.current_task():
                 self._tasks.pop(block.id, None)
             if self._stop_events.get(block.id) is stop_ev:

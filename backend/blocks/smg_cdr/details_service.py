@@ -109,6 +109,7 @@ SELECT COUNT(*) FROM ins
 """
 
 _RAW_SOURCE_COLUMNS_SQL = """
+    id,
     file_id,
     source_marker,
     call_time,
@@ -258,13 +259,27 @@ def build_smg_cdr_detail_record(raw_row: Mapping[str, Any]) -> tuple[datetime, t
     return call_time, record
 
 
+async def ensure_smg_cdr_details_partitions(
+    conn: asyncpg.Connection,
+    months: set[tuple[int, int]] | Sequence[tuple[int, int]],
+) -> None:
+    """Create monthly `cdr_details` partitions in short statements before any bulk COPY transaction."""
+    for year, month in sorted(set(months)):
+        await conn.execute(
+            "SELECT block_smg_cdr.ensure_cdr_details_partition($1::timestamp)",
+            datetime(year, month, 1, 0, 0, 0),
+        )
+
+
 async def _write_smg_detail_records_in_tx(
     conn: asyncpg.Connection,
     raw_rows: Sequence[Mapping[str, Any]],
     *,
     upsert: bool = False,
+    ensure_partitions: bool = True,
+    refresh_stats: bool = True,
 ) -> tuple[int, set[tuple[int, int]]]:
-    """Ensure monthly partitions, COPY into a temp staging table, and insert/upsert into `cdr_details`."""
+    """COPY into a temp staging table and insert/upsert into `cdr_details`."""
     if not raw_rows:
         return 0, set()
 
@@ -275,11 +290,8 @@ async def _write_smg_detail_records_in_tx(
         months.add((call_dt.year, call_dt.month))
         records.append(rec)
 
-    for year, month in sorted(months):
-        await conn.execute(
-            "SELECT block_smg_cdr.ensure_cdr_details_partition($1::timestamp)",
-            datetime(year, month, 1, 0, 0, 0),
-        )
+    if ensure_partitions:
+        await ensure_smg_cdr_details_partitions(conn, months)
 
     await conn.execute(
         f"""
@@ -300,11 +312,12 @@ async def _write_smg_detail_records_in_tx(
 
     sql = _UPSERT_DETAILS_SQL if upsert else _INSERT_DETAILS_DO_NOTHING_SQL
     affected = int(await conn.fetchval(sql) or 0)
-    await refresh_monthly_node_stats_for_slices(
-        conn,
-        view_key=VIEW_KEY_DETAILS,
-        months=months,
-    )
+    if refresh_stats:
+        await refresh_monthly_node_stats_for_slices(
+            conn,
+            view_key=VIEW_KEY_DETAILS,
+            months=months,
+        )
     return affected, months
 
 
@@ -312,6 +325,9 @@ async def sync_smg_cdr_details_for_file_in_tx(
     conn: asyncpg.Connection,
     *,
     file_id: int,
+    min_call_time: datetime | None = None,
+    max_call_time: datetime | None = None,
+    ensure_partitions: bool = True,
 ) -> int:
     """Incrementally populate `block_smg_cdr.cdr_details` for all `raw_cdrs` rows belonging to `file_id`."""
     has_details = await conn.fetchval(
@@ -320,18 +336,38 @@ async def sync_smg_cdr_details_for_file_in_tx(
     if not has_details:
         return 0
 
-    raw_rows = await conn.fetch(
-        f"""
-        SELECT {_RAW_SOURCE_COLUMNS_SQL}
-        FROM block_smg_cdr.raw_cdrs
-        WHERE file_id = $1
-        ORDER BY call_time ASC, id ASC
-        """,
-        file_id,
-    )
+    if min_call_time is not None and max_call_time is not None:
+        raw_rows = await conn.fetch(
+            f"""
+            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+            FROM block_smg_cdr.raw_cdrs
+            WHERE file_id = $1
+              AND call_time >= $2
+              AND call_time <= $3
+            ORDER BY call_time ASC, id ASC
+            """,
+            file_id,
+            min_call_time,
+            max_call_time,
+        )
+    else:
+        raw_rows = await conn.fetch(
+            f"""
+            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+            FROM block_smg_cdr.raw_cdrs
+            WHERE file_id = $1
+            ORDER BY call_time ASC, id ASC
+            """,
+            file_id,
+        )
     if not raw_rows:
         return 0
-    inserted, _months = await _write_smg_detail_records_in_tx(conn, raw_rows, upsert=False)
+    inserted, _months = await _write_smg_detail_records_in_tx(
+        conn,
+        raw_rows,
+        upsert=False,
+        ensure_partitions=ensure_partitions,
+    )
     return inserted
 
 
@@ -345,7 +381,15 @@ async def notify_smg_cdr_details_updated(pool: asyncpg.Pool) -> int:
         if not has_details:
             return 0
         total_rows = int(
-            await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_smg_cdr.monthly_node_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_DETAILS,
+            )
+            or 0
         )
         version: int = await conn.fetchval(
             """
@@ -392,7 +436,8 @@ async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
 
     if raw_count == 0:
         async with pool.acquire() as conn:
-            await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+            async with conn.transaction():
+                await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
         return 0
 
     if det_count >= raw_count:
@@ -402,7 +447,8 @@ async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
                 VIEW_KEY_DETAILS,
             )
             if not has_stats:
-                await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+                async with conn.transaction():
+                    await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
         return det_count
 
     total_inserted = 0
@@ -411,6 +457,7 @@ async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
             missing_rows = await conn.fetch(
                 f"""
                 SELECT
+                    r.id,
                     r.file_id,
                     r.source_marker,
                     r.call_time,
@@ -445,21 +492,36 @@ async def backfill_missing_smg_cdr_details(pool: asyncpg.Pool) -> int:
             )
             if not missing_rows:
                 break
+            chunk_months = {(r["call_time"].year, r["call_time"].month) for r in missing_rows}
+            await ensure_smg_cdr_details_partitions(conn, chunk_months)
             async with conn.transaction():
                 inserted, _months = await _write_smg_detail_records_in_tx(
                     conn,
                     missing_rows,
                     upsert=False,
+                    ensure_partitions=False,
+                    refresh_stats=False,
                 )
                 total_inserted += inserted
             if len(missing_rows) < _BACKFILL_CHUNK_SIZE:
                 break
 
     async with pool.acquire() as conn:
-        await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+        async with conn.transaction():
+            await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
         if total_inserted > 0:
             await conn.execute("ANALYZE block_smg_cdr.cdr_details")
-        final_count = int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0)
+        final_count = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_smg_cdr.monthly_node_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_DETAILS,
+            )
+            or 0
+        )
 
     if total_inserted > 0:
         logger.info("Backfilled %d SMG CDR detail row(s) (total=%d)", total_inserted, final_count)
@@ -472,7 +534,7 @@ async def recalculate_smg_cdr_details(
     month_key: str | None = None,
     source_marker: str | None = None,
 ) -> dict[str, int]:
-    """Recompute `block_smg_cdr.cdr_details` from `raw_cdrs` (optionally scoped by month and/or SMG node)."""
+    """Recompute `block_smg_cdr.cdr_details` from `raw_cdrs` in bounded 50k chunks."""
     clean_marker = _clean_str(source_marker)
     if clean_marker in (ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE):
         clean_marker = None
@@ -510,50 +572,121 @@ async def recalculate_smg_cdr_details(
     for year, month in target_months:
         start, end = month_bounds_naive_utc(year, month)
         async with pool.acquire() as conn:
-            if clean_marker:
-                raw_rows = await conn.fetch(
-                    f"""
-                    SELECT {_RAW_SOURCE_COLUMNS_SQL}
-                    FROM block_smg_cdr.raw_cdrs
-                    WHERE call_time >= $1 AND call_time < $2
-                      AND source_marker = $3
-                    ORDER BY call_time ASC, id ASC
-                    """,
-                    start,
-                    end,
-                    clean_marker,
-                )
-            else:
-                raw_rows = await conn.fetch(
-                    f"""
-                    SELECT {_RAW_SOURCE_COLUMNS_SQL}
-                    FROM block_smg_cdr.raw_cdrs
-                    WHERE call_time >= $1 AND call_time < $2
-                    ORDER BY call_time ASC, id ASC
-                    """,
-                    start,
-                    end,
-                )
-            async with conn.transaction():
-                if raw_rows:
+            await ensure_smg_cdr_details_partitions(conn, [(year, month)])
+
+        cursor_ts: datetime | None = None
+        cursor_id: int | None = None
+        while True:
+            async with pool.acquire() as conn:
+                if clean_marker:
+                    if cursor_ts is None:
+                        raw_rows = await conn.fetch(
+                            f"""
+                            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                            FROM block_smg_cdr.raw_cdrs
+                            WHERE call_time >= $1 AND call_time < $2
+                              AND source_marker = $3
+                            ORDER BY call_time ASC, id ASC
+                            LIMIT $4
+                            """,
+                            start,
+                            end,
+                            clean_marker,
+                            _BACKFILL_CHUNK_SIZE,
+                        )
+                    else:
+                        raw_rows = await conn.fetch(
+                            f"""
+                            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                            FROM block_smg_cdr.raw_cdrs
+                            WHERE call_time >= $1 AND call_time < $2
+                              AND source_marker = $3
+                              AND (call_time, id) > ($4, $5)
+                            ORDER BY call_time ASC, id ASC
+                            LIMIT $6
+                            """,
+                            start,
+                            end,
+                            clean_marker,
+                            cursor_ts,
+                            cursor_id,
+                            _BACKFILL_CHUNK_SIZE,
+                        )
+                else:
+                    if cursor_ts is None:
+                        raw_rows = await conn.fetch(
+                            f"""
+                            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                            FROM block_smg_cdr.raw_cdrs
+                            WHERE call_time >= $1 AND call_time < $2
+                            ORDER BY call_time ASC, id ASC
+                            LIMIT $3
+                            """,
+                            start,
+                            end,
+                            _BACKFILL_CHUNK_SIZE,
+                        )
+                    else:
+                        raw_rows = await conn.fetch(
+                            f"""
+                            SELECT {_RAW_SOURCE_COLUMNS_SQL}
+                            FROM block_smg_cdr.raw_cdrs
+                            WHERE call_time >= $1 AND call_time < $2
+                              AND (call_time, id) > ($3, $4)
+                            ORDER BY call_time ASC, id ASC
+                            LIMIT $5
+                            """,
+                            start,
+                            end,
+                            cursor_ts,
+                            cursor_id,
+                            _BACKFILL_CHUNK_SIZE,
+                        )
+
+                if not raw_rows:
+                    break
+
+                async with conn.transaction():
                     affected, _months = await _write_smg_detail_records_in_tx(
                         conn,
                         raw_rows,
                         upsert=True,
+                        ensure_partitions=False,
+                        refresh_stats=False,
                     )
                     updated_total += affected
-                else:
-                    await refresh_monthly_node_stats_for_slices(
-                        conn,
-                        view_key=VIEW_KEY_DETAILS,
-                        months=[(year, month)],
-                    )
+
+                last = raw_rows[-1]
+                cursor_ts = last["call_time"]
+                cursor_id = int(last["id"])
+                if len(raw_rows) < _BACKFILL_CHUNK_SIZE:
+                    break
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await refresh_monthly_node_stats_for_slices(
+                    conn,
+                    view_key=VIEW_KEY_DETAILS,
+                    months=[(year, month)],
+                )
 
     async with pool.acquire() as conn:
-        await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
+        if month_key is None and clean_marker is None:
+            async with conn.transaction():
+                await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_DETAILS)
         if updated_total > 0:
             await conn.execute("ANALYZE block_smg_cdr.cdr_details")
-        total_rows = int(await conn.fetchval("SELECT COUNT(*) FROM block_smg_cdr.cdr_details") or 0)
+        total_rows = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_smg_cdr.monthly_node_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_DETAILS,
+            )
+            or 0
+        )
 
     logger.info(
         "Recalculated SMG CDR details (month=%s, node=%s): updated=%d, total=%d",

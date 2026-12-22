@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     oss_sse_heartbeat_seconds: float = 20.0
     oss_sse_max_connections: int = 200
     oss_worker_poll_interval: float = 2.0
+    oss_worker_max_concurrent_commands: int = 4
     oss_sync_commands_retention_days: int = 30
     oss_db_command_timeout: float = 30.0
     oss_xlsx_export_max_rows: int = 500_000

@@ -416,7 +416,7 @@ async def test_multi_account_ftp_server_isolation_and_selfcheck(tmp_path: Path) 
 
 @pytest_asyncio.fixture
 async def smg_cdr_client():
-    app = create_app()
+    app = create_app(run_startup_hooks=True)
     bypass_auth_for_test(app)
     async with app.router.lifespan_context(app):
         pool = app.state.db.require_pool()
@@ -1139,17 +1139,38 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert det_msk_prev["table_total"] == 1
     assert det_msk_prev["rows"][0]["call_hms"] == "14:20:05"
 
-    # Scoped recalculate action works for active month + node
+    # Scoped recalculate action queues to worker and runs chunked recalculation for active month + node
     recalc_res = await client.post(
         "/api/blocks/smg_cdr_details/actions/recalculate",
         json={"payload": {"month": curr_ym, "node": "SMG-NSK-01"}},
     )
     assert recalc_res.status_code == 200
     recalc_body = recalc_res.json()
-    assert recalc_body["status"] == "ok"
-    assert recalc_body["mode"] == "direct"
-    assert recalc_body["result"]["updated"] == 2
-    assert recalc_body["result"]["total"] == 5
+    assert recalc_body["status"] == "queued"
+    assert recalc_body["mode"] == "worker"
+    cmd_id = recalc_body["command_id"]
+
+    from app.worker import BlockWorker
+
+    worker = BlockWorker()
+    worker.db = app.state.db
+    worker.registry = app.state.registry
+    await worker._process_pending_commands(wait=True)
+
+    async with pool.acquire() as conn:
+        cmd_row = await conn.fetchrow(
+            "SELECT status, result FROM core.sync_commands WHERE id = $1",
+            cmd_id,
+        )
+    assert cmd_row is not None
+    assert cmd_row["status"] == "done"
+    cmd_result = (
+        __import__("json").loads(cmd_row["result"])
+        if isinstance(cmd_row["result"], str)
+        else cmd_row["result"]
+    )
+    assert cmd_result["updated"] == 2
+    assert cmd_result["total"] == 5
 
     # Startup backfill restores missing detail rows cleanly
     async with pool.acquire() as conn:

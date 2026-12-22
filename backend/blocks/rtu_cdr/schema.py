@@ -194,22 +194,35 @@ RTU_CDR_CANONICAL_COLUMNS: tuple[ColumnSpec, ...] = tuple(f.to_column_spec() for
 RTU_CDR_COPY_COLUMNS: tuple[str, ...] = ("file_id", "source_file", "line_no", *RTU_CDR_FIELD_KEYS, "extra_fields")
 
 
+_MIN_CDR_YEAR = 2000
+_MAX_CDR_YEAR = 2100
+
+
+def _validate_rtu_utc_dt(dt: datetime) -> datetime | None:
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    if dt.year < _MIN_CDR_YEAR or dt.year > _MAX_CDR_YEAR:
+        return None
+    return dt
+
+
 def parse_rtu_cdr_timestamp(raw: str | None) -> datetime | None:
-    """Parse an RTU UTC timestamp verbatim into a naive datetime (no timezone shift)."""
+    """Parse an RTU UTC timestamp into a naive UTC datetime (converting any explicit offset to UTC)."""
     if raw is None:
         return None
     text = raw.strip()
     if not text or text.lower() in _ZERO_TIMESTAMPS:
         return None
-    cleaned = text[:-1] if text.endswith("Z") else text
+    cleaned = text[:-1] if text.endswith(("Z", "z")) else text
     for fmt in _TIMESTAMP_FORMATS:
         try:
-            return datetime.strptime(cleaned, fmt)
+            return _validate_rtu_utc_dt(datetime.strptime(cleaned, fmt))
         except ValueError:
             continue
     try:
-        dt = datetime.fromisoformat(cleaned)
-        return dt.replace(tzinfo=None)
+        iso_text = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso_text)
+        return _validate_rtu_utc_dt(dt)
     except ValueError as exc:
         raise ValueError(f"Некорректный формат даты/времени RTU CDR: {raw!r}") from exc
 
@@ -244,7 +257,11 @@ def fallback_timestamp_from_filename(filename: str) -> datetime:
     match = _FILENAME_TS_RE.search(filename)
     if match:
         try:
-            return datetime.strptime(f"{match.group(1)}_{match.group(2)}", "%Y%m%d_%H%M%S")
+            parsed = _validate_rtu_utc_dt(
+                datetime.strptime(f"{match.group(1)}_{match.group(2)}", "%Y%m%d_%H%M%S")
+            )
+            if parsed is not None:
+                return parsed
         except ValueError:
             pass
     return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)

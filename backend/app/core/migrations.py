@@ -74,8 +74,14 @@ async def apply_directory_migrations(
 async def sync_registered_blocks_db(
     pool: asyncpg.Pool,
     blocks: Iterable[BlockDefinition],
+    *,
+    run_startup_hooks: bool = False,
 ) -> None:
-    """Ensure core tables, block schema migrations, and block_state rows exist."""
+    """Ensure core tables, block schema migrations, and block_state rows exist.
+
+    Heavy post-migration `startup_hook`s (seeds, backfills, cross-block rebuilds) run ONLY when
+    `run_startup_hooks=True` (i.e. inside the isolated `worker` process without API query timeouts).
+    """
     await ensure_settings_table(pool)
     blocks_list = list(blocks)
     seen_migration_dirs: set[tuple[str, Path]] = set()
@@ -99,6 +105,9 @@ async def sync_registered_blocks_db(
                 """,
                 block.id,
             )
+
+    if not run_startup_hooks:
+        return
 
     # Run optional post-migration startup hooks (e.g. one-time seeds or cross-block sync)
     for block in blocks_list:

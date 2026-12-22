@@ -157,14 +157,14 @@ services:
       OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
       OSS_SETTINGS_ENCRYPTION_KEY: ${OSS_SETTINGS_ENCRYPTION_KEY:-}
       OSS_FTP_BIND_HOST: 0.0.0.0
-      OSS_FTP_PORT: 2233
-      OSS_FTP_PASV_MIN: 30000
-      OSS_FTP_PASV_MAX: 30019
+      OSS_FTP_PORT: ${OSS_FTP_PORT:-2233}
+      OSS_FTP_PASV_MIN: ${OSS_FTP_PASV_MIN:-30000}
+      OSS_FTP_PASV_MAX: ${OSS_FTP_PASV_MAX:-30019}
       OSS_FTP_PUBLIC_HOST: ${OSS_FTP_PUBLIC_HOST:-}
       OSS_FTP_SPOOL_DIR: /var/lib/oss/cdr_spool
     ports:
-      - "${OSS_FTP_PORT:-2233}:2233"
-      - "30000-30019:30000-30019"
+      - "${OSS_FTP_PORT:-2233}:${OSS_FTP_PORT:-2233}"
+      - "${OSS_FTP_PASV_MIN:-30000}-${OSS_FTP_PASV_MAX:-30019}:${OSS_FTP_PASV_MIN:-30000}-${OSS_FTP_PASV_MAX:-30019}"
     volumes:
       - oss_cdr_spool:/var/lib/oss/cdr_spool
     depends_on:

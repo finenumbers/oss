@@ -63,23 +63,39 @@ def extract_ip_only(addr: Any) -> str | None:
     return s
 
 
+_MIN_VM_YEAR = 2000
+_MAX_VM_YEAR = 2100
+_MAX_CONSECUTIVE_WINDOW_ERRORS = 3
+
+
+def _to_naive_utc(dt: datetime) -> datetime | None:
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    if dt.year < _MIN_VM_YEAR or dt.year > _MAX_VM_YEAR:
+        return None
+    return dt
+
+
 def parse_voipmonitor_timestamp(raw: Any) -> datetime | None:
-    """Parse VoIPmonitor UTC timestamp (with or without milliseconds) into naive UTC datetime."""
+    """Parse VoIPmonitor UTC timestamp (with or without milliseconds/offset) into naive UTC datetime."""
     if raw is None:
         return None
     if isinstance(raw, datetime):
-        return raw.replace(tzinfo=None)
+        return _to_naive_utc(raw)
     s = str(raw).strip()
     if not s:
         return None
-    if s.endswith("Z"):
-        s = s[:-1]
+    cleaned = s[:-1] if s.endswith(("Z", "z")) else s
     for fmt in _VM_DT_FORMATS:
         try:
-            return datetime.strptime(s, fmt)
+            return _to_naive_utc(datetime.strptime(cleaned, fmt))
         except ValueError:
             continue
-    return None
+    try:
+        iso_text = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
+        return _to_naive_utc(datetime.fromisoformat(iso_text))
+    except ValueError:
+        return None
 
 
 def _clean_str(val: Any) -> str | None:
@@ -172,7 +188,9 @@ def match_voipmonitor_leg(
     exp_dst = extract_ip_only(expected_dst_ip)
     if not exp_cid or not exp_src or not exp_dst or ref_time is None:
         return None
-    ref_naive = ref_time.replace(tzinfo=None)
+    ref_naive = _to_naive_utc(ref_time)
+    if ref_naive is None:
+        return None
 
     matched_ids: set[str] = set()
     for cand in candidates:
@@ -270,9 +288,16 @@ def _is_row_due_for_attempt(
     backoff_idx = min(attempts, len(CALLTRACE_RETRY_BACKOFF_MINUTES) - 1)
     required_delay = timedelta(minutes=CALLTRACE_RETRY_BACKOFF_MINUTES[backoff_idx])
     checked_aware = (
-        checked_at.replace(tzinfo=timezone.utc) if checked_at.tzinfo is None else checked_at
+        checked_at.replace(tzinfo=timezone.utc)
+        if checked_at.tzinfo is None
+        else checked_at.astimezone(timezone.utc)
     )
-    return (now_utc - checked_aware) >= required_delay
+    now_aware = (
+        now_utc.replace(tzinfo=timezone.utc)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(timezone.utc)
+    )
+    return (now_aware - checked_aware) >= required_delay
 
 
 async def reset_calltrace_attempts(
@@ -318,16 +343,23 @@ async def _fetch_pending_rows(
     month_key: str | None = None,
     limit: int = CALLTRACE_MAX_PENDING_PER_RUN,
 ) -> list[PendingCalltraceRow]:
-    params: list[Any] = [MAX_CALLTRACE_ATTEMPTS]
+    now_aware = (
+        now_utc.replace(tzinfo=timezone.utc)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(timezone.utc)
+    )
+    params: list[Any] = [MAX_CALLTRACE_ATTEMPTS, now_aware]
     month_sql = ""
     if month_key:
         year, month, _ = parse_month_key(month_key)
         start, end = month_bounds_naive_utc(year, month)
-        month_sql = "AND d.cdr_date >= $2 AND d.cdr_date < $3"
+        month_sql = "AND d.cdr_date >= $3 AND d.cdr_date < $4"
         params.extend([start, end])
     params.append(limit)
     limit_param = f"${len(params)}"
 
+    # Enforce retry backoff directly in SQL so rows waiting on backoff NEVER fill LIMIT
+    # and starve freshly arrived calls (calltrace_attempts = 0).
     sql = f"""
         SELECT
             d.cdr_date,
@@ -349,6 +381,18 @@ async def _fetch_pending_rows(
           ON r.cdr_date = d.cdr_date AND r.cdr_id = d.cdr_id
         WHERE (d.calltrace_in IS NULL OR d.calltrace_out IS NULL)
           AND d.calltrace_attempts < $1
+          AND (
+              d.calltrace_attempts <= 0
+              OR d.calltrace_checked_at IS NULL
+              OR d.calltrace_checked_at <= $2::timestamptz - (
+                  CASE d.calltrace_attempts
+                      WHEN 1 THEN INTERVAL '2 minutes'
+                      WHEN 2 THEN INTERVAL '5 minutes'
+                      WHEN 3 THEN INTERVAL '15 minutes'
+                      ELSE INTERVAL '30 minutes'
+                  END
+              )
+          )
           {month_sql}
         ORDER BY d.cdr_date ASC, d.cdr_id ASC
         LIMIT {limit_param}
@@ -359,7 +403,7 @@ async def _fetch_pending_rows(
     due: list[PendingCalltraceRow] = []
     for rec in records:
         attempts = int(rec["calltrace_attempts"] or 0)
-        if not _is_row_due_for_attempt(attempts, rec["calltrace_checked_at"], now_utc):
+        if not _is_row_due_for_attempt(attempts, rec["calltrace_checked_at"], now_aware):
             continue
         due.append(
             PendingCalltraceRow(
@@ -486,16 +530,44 @@ async def enrich_missing_calltraces(
             total_updated_rows = 0
             total_matched_in = 0
             total_matched_out = 0
+            succeeded_windows = 0
+            failed_windows = 0
+            consecutive_errors = 0
+            last_window_error: Exception | None = None
 
             async with VoipmonitorClient(cfg, transport=transport) as client:
                 for win_rows in windows:
                     win_min = min(r.min_ref_time for r in win_rows) - CALLTRACE_WINDOW_PADDING
                     win_max = max(r.max_ref_time for r in win_rows) + CALLTRACE_WINDOW_PADDING
-                    vm_rows = await client.get_voip_calls(
-                        start_time=win_min.strftime("%Y-%m-%d %H:%M:%S"),
-                        start_time_to=win_max.strftime("%Y-%m-%d %H:%M:%S"),
-                        sensor_id=cfg.sensor_id,
-                    )
+                    start_str = win_min.strftime("%Y-%m-%d %H:%M:%S")
+                    end_str = win_max.strftime("%Y-%m-%d %H:%M:%S")
+                    try:
+                        vm_rows = await client.get_voip_calls(
+                            start_time=start_str,
+                            start_time_to=end_str,
+                            sensor_id=cfg.sensor_id,
+                        )
+                    except (VoipmonitorApiError, httpx.HTTPError) as exc:
+                        failed_windows += 1
+                        consecutive_errors += 1
+                        last_window_error = exc
+                        logger.warning(
+                            "VoIPmonitor Calltrace window %s..%s failed (%d row(s) deferred): %s",
+                            start_str,
+                            end_str,
+                            len(win_rows),
+                            exc,
+                        )
+                        if consecutive_errors >= _MAX_CONSECUTIVE_WINDOW_ERRORS:
+                            logger.warning(
+                                "Aborting remaining VoIPmonitor Calltrace windows after %d consecutive errors",
+                                consecutive_errors,
+                            )
+                            break
+                        continue
+
+                    consecutive_errors = 0
+                    succeeded_windows += 1
                     by_call_id: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
                     for vm_row in vm_rows:
                         cid = _clean_str(vm_row.get("callId"))
@@ -553,22 +625,27 @@ async def enrich_missing_calltraces(
 
             if total_updated_rows > 0:
                 logger.info(
-                    "Enriched VoIPmonitor Calltrace: checked=%d, updated_rows=%d, matched_in=%d, matched_out=%d, windows=%d",
+                    "Enriched VoIPmonitor Calltrace: checked=%d, updated_rows=%d, matched_in=%d, matched_out=%d, windows=%d, failed_windows=%d",
                     total_checked,
                     total_updated_rows,
                     total_matched_in,
                     total_matched_out,
-                    len(windows),
+                    succeeded_windows,
+                    failed_windows,
                 )
                 if notify:
                     await notify_rtu_cdr_details_updated(pool)
+
+            if failed_windows > 0 and succeeded_windows == 0 and last_window_error is not None:
+                raise last_window_error
 
             return {
                 "checked": total_checked,
                 "updated_rows": total_updated_rows,
                 "matched_in": total_matched_in,
                 "matched_out": total_matched_out,
-                "windows": len(windows),
+                "windows": succeeded_windows,
+                "failed_windows": failed_windows,
             }
         finally:
             if not lock_conn.is_closed():
@@ -600,4 +677,13 @@ async def collect_rtu_cdr_calltraces(ctx: CollectorContext) -> int:
     """Periodic worker collector for `rtu_cdr_details`: enriches all pending Calltrace In/Out."""
     await enrich_missing_calltraces(ctx.pool, month_key=None, notify=False)
     async with ctx.pool.acquire() as conn:
-        return int(await conn.fetchval("SELECT COUNT(*) FROM block_rtu_cdr.cdr_details") or 0)
+        return int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = 'details'
+                """
+            )
+            or 0
+        )

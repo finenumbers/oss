@@ -58,6 +58,15 @@ CREATE INDEX IF NOT EXISTS idx_sync_commands_pending
     ON core.sync_commands (status, created_at)
     WHERE status = 'pending';
 
+CREATE TABLE IF NOT EXISTS core.block_group_settings (
+    group_id TEXT NOT NULL,
+    setting_key TEXT NOT NULL,
+    value TEXT NOT NULL DEFAULT '',
+    is_secret BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (group_id, setting_key)
+);
+
 CREATE TABLE IF NOT EXISTS core.auth_users (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     username TEXT NOT NULL UNIQUE,
@@ -97,7 +106,11 @@ class Database:
             command_timeout=self.command_timeout,
         )
         async with self.pool.acquire() as conn:
-            await conn.execute(CORE_BOOTSTRAP_SQL)
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(742911, hashtext('core:bootstrap'))"
+                )
+                await conn.execute(CORE_BOOTSTRAP_SQL)
         logger.info("Connected to PostgreSQL and verified core schema")
 
     async def close(self) -> None:

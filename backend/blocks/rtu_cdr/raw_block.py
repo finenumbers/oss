@@ -12,7 +12,7 @@ from app.core.block_contract import (
 )
 from blocks.rtu.calls_collector import CALL_CATEGORY_PHANTOM
 from blocks.rtu_cdr.ftp_config import RTU_CDR_GROUP_ID
-from blocks.rtu_cdr.ingest import collect_pending_rtu_cdr_files
+from blocks.rtu_cdr.ingest import collect_pending_rtu_cdr_files, startup_sync_rtu_cdr
 from blocks.rtu_cdr.month_scope import (
     RTU_CDR_MONTH_CONTROL,
     VIEW_KEY_FILES,
@@ -245,6 +245,7 @@ RTU_CDR_RAW_BLOCK = BlockDefinition(
         interval_seconds=300.0,
         run_on_start=True,
     ),
+    startup_hook=startup_sync_rtu_cdr,
     migrations_dir=Path(__file__).resolve().parent / "migrations",
     migrations_scope="block:block_rtu_cdr",
     global_search_enabled=True,

@@ -22,6 +22,10 @@ async def _validate_rtu_cdr_settings(
     except RtuCdrConfigError as exc:
         raise SettingsValidationError(str(exc)) from exc
     if ftp_cfg.login:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            "core:ftp_login_uniqueness",
+        )
         other_login = await conn.fetchval(
             """
             SELECT value
@@ -29,7 +33,7 @@ async def _validate_rtu_cdr_settings(
             WHERE group_id = 'smg_cdr' AND setting_key = 'ftp_login'
             """
         )
-        if other_login is not None and str(other_login).strip() == ftp_cfg.login:
+        if other_login is not None and str(other_login).strip().lower() == ftp_cfg.login.lower():
             raise SettingsValidationError(
                 f"Логин FTP «{ftp_cfg.login}» уже используется в блоке «Трафик SMG». "
                 "Укажите отдельный логин для «Трафик РТУ»."

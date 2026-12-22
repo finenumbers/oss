@@ -112,8 +112,8 @@ services:
       OSS_FTP_PUBLIC_HOST: ${OSS_FTP_PUBLIC_HOST:-}
       OSS_FTP_SPOOL_DIR: /var/lib/oss/cdr_spool
     ports:
-      - "${OSS_FTP_PORT:-2233}:2233"
-      - "${OSS_FTP_PASV_MIN:-30000}-${OSS_FTP_PASV_MAX:-30019}:30000-30019"
+      - "${OSS_FTP_PORT:-2233}:${OSS_FTP_PORT:-2233}"
+      - "${OSS_FTP_PASV_MIN:-30000}-${OSS_FTP_PASV_MAX:-30019}:${OSS_FTP_PASV_MIN:-30000}-${OSS_FTP_PASV_MAX:-30019}"
     volumes:
       - cdr_spool:/var/lib/oss/cdr_spool
     depends_on:

@@ -221,6 +221,7 @@ RTU_CDR_DETAILS_BLOCK = BlockDefinition(
                 "Пересчитать детализацию из сырых CDR, актуальных описаний оборудования РТУ, "
                 "Тарификации и дообогатить незаполненные ссылки VoIPmonitor Calltrace"
             ),
+            run_in_worker=True,
         ),
     ),
     action_handlers={

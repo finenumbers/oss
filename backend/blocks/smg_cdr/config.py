@@ -12,7 +12,7 @@ import asyncpg
 from app.config import settings
 from app.core.block_contract import ConnectionTestResult
 from app.core.settings_store import SettingsValidationError
-from app.db import BLOCK_UPDATED_CHANNEL, WORKER_COMMAND_CHANNEL
+from app.db import BLOCK_UPDATED_CHANNEL, WORKER_COMMAND_CHANNEL, _truncate_notify_error
 from blocks.rtu_cdr.ftp_config import (
     RTU_CDR_GROUP_ID,
     RtuCdrConfigError,
@@ -109,6 +109,10 @@ async def validate_smg_group_settings(
         raise SettingsValidationError(str(exc)) from exc
 
     if ftp_cfg.login:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            "core:ftp_login_uniqueness",
+        )
         other_login = await conn.fetchval(
             """
             SELECT value
@@ -117,7 +121,7 @@ async def validate_smg_group_settings(
             """,
             RTU_CDR_GROUP_ID,
         )
-        if other_login is not None and str(other_login).strip() == ftp_cfg.login:
+        if other_login is not None and str(other_login).strip().lower() == ftp_cfg.login.lower():
             raise SettingsValidationError(
                 f"Логин FTP «{ftp_cfg.login}» уже используется в блоке «Трафик РТУ». "
                 "Укажите отдельный логин для «Трафик SMG»."
@@ -237,14 +241,18 @@ async def sync_smg_sources_after_save(
         )
         if has_unknown:
             has_cmds = await conn.fetchval(
-                "SELECT to_regclass('core.worker_commands') IS NOT NULL"
+                "SELECT to_regclass('core.sync_commands') IS NOT NULL"
             )
             if has_cmds:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"sync_cmd:{SMG_CDR_RAW_BLOCK_ID}:sync_now",
+                )
                 existing_cmd = await conn.fetchval(
                     """
                     SELECT id
-                    FROM core.worker_commands
-                    WHERE block_id = $1 AND action = 'sync_now' AND status = 'pending'
+                    FROM core.sync_commands
+                    WHERE block_id = $1 AND action_id = 'sync_now' AND status = 'pending'
                     LIMIT 1
                     """,
                     SMG_CDR_RAW_BLOCK_ID,
@@ -252,7 +260,7 @@ async def sync_smg_sources_after_save(
                 if existing_cmd is None:
                     cmd_id = await conn.fetchval(
                         """
-                        INSERT INTO core.worker_commands (block_id, action, payload, status)
+                        INSERT INTO core.sync_commands (block_id, action_id, payload, status)
                         VALUES ($1, 'sync_now', '{}'::jsonb, 'pending')
                         RETURNING id
                         """,
@@ -261,7 +269,7 @@ async def sync_smg_sources_after_save(
                     await conn.execute(
                         "SELECT pg_notify($1, $2)",
                         WORKER_COMMAND_CHANNEL,
-                        json.dumps({"id": cmd_id, "block_id": SMG_CDR_RAW_BLOCK_ID, "action": "sync_now"}),
+                        json.dumps({"id": cmd_id, "block_id": SMG_CDR_RAW_BLOCK_ID, "action_id": "sync_now"}),
                     )
 
     # Broadcast SSE refresh so open "Детализация" and "Сырые данные" tabs immediately update their "Узел связи" dropdown.
@@ -271,7 +279,7 @@ async def sync_smg_sources_after_save(
     if has_state:
         now = datetime.now(timezone.utc)
         for target_block_id in (SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID):
-            version = await conn.fetchval(
+            state_row = await conn.fetchrow(
                 """
                 INSERT INTO core.block_state (
                     block_id, data_version, sync_status, last_synced_at, last_error, updated_at
@@ -280,7 +288,7 @@ async def sync_smg_sources_after_save(
                 ON CONFLICT (block_id) DO UPDATE SET
                     data_version = core.block_state.data_version + 1,
                     updated_at = $2
-                RETURNING data_version
+                RETURNING data_version, sync_status, last_error
                 """,
                 target_block_id,
                 now,
@@ -291,9 +299,9 @@ async def sync_smg_sources_after_save(
                 json.dumps(
                     {
                         "block_id": target_block_id,
-                        "version": int(version or 1),
-                        "sync_status": "ok",
-                        "last_error": None,
+                        "version": int(state_row["data_version"] or 1) if state_row is not None else 1,
+                        "sync_status": str(state_row["sync_status"]) if state_row is not None else "ok",
+                        "last_error": _truncate_notify_error(state_row["last_error"]) if state_row is not None else None,
                         "ts": now.isoformat(),
                     }
                 ),

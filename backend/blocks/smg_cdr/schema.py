@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 
 from app.core.block_contract import ColumnSpec, ColumnType
@@ -212,6 +212,26 @@ SMG_CDR_COPY_COLUMNS: tuple[str, ...] = (
 )
 
 
+_MIN_CDR_YEAR = 2000
+_MAX_CDR_YEAR = 2100
+
+
+def _checked_wall_clock(
+    year: int,
+    month: int,
+    day: int,
+    hour: int = 0,
+    minute: int = 0,
+    second: int = 0,
+) -> datetime | None:
+    if year < _MIN_CDR_YEAR or year > _MAX_CDR_YEAR:
+        return None
+    try:
+        return datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return None
+
+
 def parse_unmodified_wall_clock(raw: str | None) -> datetime | None:
     """Parse an SMG CDR date/time string strictly into a naive `datetime` without any timezone shift."""
     if raw is None:
@@ -222,61 +242,44 @@ def parse_unmodified_wall_clock(raw: str | None) -> datetime | None:
 
     m = _DT_YMD_HMS_RE.match(s)
     if m:
-        try:
-            return datetime(
-                int(m.group(1)),
-                int(m.group(2)),
-                int(m.group(3)),
-                int(m.group(4)),
-                int(m.group(5)),
-                int(m.group(6)),
-            )
-        except ValueError:
-            return None
+        return _checked_wall_clock(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6)),
+        )
 
     m = _DT_DMY_HMS_RE.match(s)
     if m:
-        try:
-            return datetime(
-                int(m.group(3)),
-                int(m.group(2)),
-                int(m.group(1)),
-                int(m.group(4)),
-                int(m.group(5)),
-                int(m.group(6)),
-            )
-        except ValueError:
-            return None
+        return _checked_wall_clock(
+            int(m.group(3)),
+            int(m.group(2)),
+            int(m.group(1)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6)),
+        )
 
     m = _DT_COMPACT_14_RE.match(s)
     if m:
-        try:
-            year = int(m.group(1))
-            if 2000 <= year <= 2100:
-                return datetime(
-                    year,
-                    int(m.group(2)),
-                    int(m.group(3)),
-                    int(m.group(4)),
-                    int(m.group(5)),
-                    int(m.group(6)),
-                )
-        except ValueError:
-            return None
+        return _checked_wall_clock(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6)),
+        )
 
     m = _DT_YMD_ONLY_RE.match(s)
     if m:
-        try:
-            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), 0, 0, 0)
-        except ValueError:
-            return None
+        return _checked_wall_clock(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
     m = _DT_DMY_ONLY_RE.match(s)
     if m:
-        try:
-            return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)), 0, 0, 0)
-        except ValueError:
-            return None
+        return _checked_wall_clock(int(m.group(3)), int(m.group(2)), int(m.group(1)))
 
     return None
 
@@ -311,18 +314,20 @@ def fallback_smg_timestamp(
                 return parsed
     m = _FILENAME_TS_RE.search(filename)
     if m:
-        try:
-            return datetime(
-                int(m.group(1)),
-                int(m.group(2)),
-                int(m.group(3)),
-                int(m.group(4)),
-                int(m.group(5)),
-                int(m.group(6)),
-            )
-        except ValueError:
-            pass
-    return received_naive.replace(tzinfo=None)
+        parsed = _checked_wall_clock(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6)),
+        )
+        if parsed is not None:
+            return parsed
+    naive = received_naive.replace(tzinfo=None)
+    if _MIN_CDR_YEAR <= naive.year <= _MAX_CDR_YEAR:
+        return naive
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
 
 def map_smg_csv_headers_to_schema(

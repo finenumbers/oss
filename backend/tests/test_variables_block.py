@@ -182,7 +182,7 @@ def test_tariff_digits_and_prefix_matcher() -> None:
 
 @pytest_asyncio.fixture
 async def variables_client():
-    app = create_app(discover_blocks=True)
+    app = create_app(discover_blocks=True, run_startup_hooks=True)
     bypass_auth_for_test(app)
     async with app.router.lifespan_context(app):
         pool = app.state.db.require_pool()

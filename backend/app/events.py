@@ -142,6 +142,9 @@ class BlockEventHub:
             return
 
         block_id = data.get("block_id")
+        if data.get("resync") is True and not block_id:
+            self._broadcast_resync()
+            return
         if block_id:
             for q in list(self._subscribers.get(block_id, ())):
                 self._enqueue(q, data)
@@ -165,7 +168,7 @@ class BlockEventHub:
                 self._ready_event.set()
                 logger.info("LISTEN active on channel %s", BLOCK_UPDATED_CHANNEL)
 
-                if ever_connected and had_disconnect:
+                if had_disconnect:
                     logger.info("LISTEN reconnected; broadcasting resync to active SSE subscribers")
                     self._broadcast_resync()
                 ever_connected = True

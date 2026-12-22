@@ -130,18 +130,22 @@ def _validate_and_serialize_items_list(raw_val: Any, field: SettingFieldSpec) ->
 async def ensure_settings_table(pool: asyncpg.Pool) -> None:
     """Idempotently ensure core.block_group_settings exists even on already-initialized DBs."""
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS core.block_group_settings (
-                group_id TEXT NOT NULL,
-                setting_key TEXT NOT NULL,
-                value TEXT NOT NULL DEFAULT '',
-                is_secret BOOLEAN NOT NULL DEFAULT FALSE,
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY (group_id, setting_key)
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(742911, hashtext('core:settings_table'))"
             )
-            """
-        )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS core.block_group_settings (
+                    group_id TEXT NOT NULL,
+                    setting_key TEXT NOT NULL,
+                    value TEXT NOT NULL DEFAULT '',
+                    is_secret BOOLEAN NOT NULL DEFAULT FALSE,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (group_id, setting_key)
+                )
+                """
+            )
 
 
 async def get_group_settings_raw(

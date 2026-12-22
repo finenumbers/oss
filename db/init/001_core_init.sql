@@ -46,3 +46,24 @@ CREATE TABLE IF NOT EXISTS core.block_group_settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (group_id, setting_key)
 );
+
+CREATE TABLE IF NOT EXISTS core.auth_users (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS core.auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id SMALLINT NOT NULL REFERENCES core.auth_users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    ip_address TEXT,
+    user_agent TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at
+    ON core.auth_sessions (expires_at);

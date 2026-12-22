@@ -29,7 +29,7 @@ def configure_logging() -> None:
     )
 
 
-def create_app(*, discover_blocks: bool = True) -> FastAPI:
+def create_app(*, discover_blocks: bool = True, run_startup_hooks: bool = False) -> FastAPI:
     configure_logging()
 
     @asynccontextmanager
@@ -41,7 +41,11 @@ def create_app(*, discover_blocks: bool = True) -> FastAPI:
         if discover_blocks:
             reg.discover("blocks")
 
-        await sync_registered_blocks_db(db.require_pool(), reg.list_blocks())
+        await sync_registered_blocks_db(
+            db.require_pool(),
+            reg.list_blocks(),
+            run_startup_hooks=run_startup_hooks,
+        )
         await migrate_plaintext_secrets_in_db(db.require_pool())
 
         hub = BlockEventHub(settings.database_url)

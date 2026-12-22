@@ -115,7 +115,7 @@ def test_management_rtu_numbers_pure_helpers() -> None:
 
 @pytest_asyncio.fixture
 async def management_client():
-    app = create_app(discover_blocks=True)
+    app = create_app(discover_blocks=True, run_startup_hooks=True)
     bypass_auth_for_test(app)
     async with app.router.lifespan_context(app):
         pool = app.state.db.require_pool()

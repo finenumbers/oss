@@ -468,7 +468,7 @@ async def test_rtu_cdr_live_ftp_pasv_upload_permissions_and_selfcheck(tmp_path: 
 
 @pytest_asyncio.fixture
 async def rtu_cdr_client():
-    app = create_app(discover_blocks=True)
+    app = create_app(discover_blocks=True, run_startup_hooks=True)
     bypass_auth_for_test(app)
     async with app.router.lifespan_context(app):
         pool = app.state.db.require_pool()
@@ -1073,7 +1073,7 @@ async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
     assert det_date_search.status_code == 200
     assert det_date_search.json()["filtered_total"] == 2
 
-    # Verify recalculate action updates party description when RTU equipment changes
+    # Verify recalculate action queues to worker and updates party description when RTU equipment changes
     async with pool.acquire() as conn:
         await conn.execute(
             "UPDATE block_rtu.equipment SET description = 'Обновлённый Клиент А' WHERE id = 990001"
@@ -1083,6 +1083,17 @@ async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
         json={"payload": {"month": curr_ym}},
     )
     assert recalc_res.status_code == 200
+    recalc_body = recalc_res.json()
+    assert recalc_body["status"] == "queued"
+    assert recalc_body["mode"] == "worker"
+
+    from app.worker import BlockWorker
+
+    worker = BlockWorker()
+    worker.db = app.state.db
+    worker.registry = app.state.registry
+    await worker._process_pending_commands(wait=True)
+
     det_after = await client.post(
         "/api/blocks/rtu_cdr_details/rows",
         json={"filters": {"a_number": {"values": ["73833000012"]}}},

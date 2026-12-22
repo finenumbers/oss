@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
 
@@ -13,6 +14,7 @@ from app.core.block_contract import (
     ToolbarOptionsLoader,
     quote_ident,
 )
+from app.core.query_engine import QueryValidationError
 from blocks.rtu_cdr.month_scope import (
     MONTH_CONTROL_ID,
     current_utc_month_key,
@@ -47,6 +49,23 @@ SMG_CDR_NODE_CONTROL = ToolbarControlSpec(
 )
 
 
+_MIN_YEAR = 2000
+_MAX_YEAR = 2100
+
+
+def _is_valid_year_month(year: int, month: int) -> bool:
+    return _MIN_YEAR <= year <= _MAX_YEAR and 1 <= month <= 12
+
+
+def _current_local_month_key(tz_name: str | None) -> str:
+    if tz_name:
+        try:
+            return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m")
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            pass
+    return current_utc_month_key()
+
+
 def _format_count(count: int) -> str:
     return f"{max(0, int(count)):,}".replace(",", " ")
 
@@ -55,13 +74,14 @@ def make_smg_raw_scope_builder(
     *,
     time_column: str = "call_time",
     marker_column: str = "source_marker",
+    view_key: str = VIEW_KEY_RAW,
 ) -> ExtraWhereBuilder:
-    """Scope `raw_cdrs_view` strictly to ONE individual SMG node and ONE unmodified wall-clock month.
+    """Scope `raw_cdrs_view` / `cdr_details` strictly to ONE individual SMG node and ONE unmodified wall-clock month.
 
     Never returns a combined multi-SMG call array:
     - If `node` is explicitly provided (and not a reserved sentinel), filters by `source_marker = $3`.
-    - If `node` is omitted, defaults strictly to the first configured SMG node in `block_smg_cdr.sources`
-      (yielding 0 rows if no SMG sources are configured yet).
+    - If `node` is omitted, defaults strictly to the first configured SMG node in `block_smg_cdr.sources`,
+      falling back to the first historical node with data if `sources` is empty (yielding 0 rows if none).
     - If a caller attempts to pass `ALL_FILES_NODE_VALUE` or `UNASSIGNED_NODE_VALUE`, returns `FALSE`.
     """
     time_ident = quote_ident(time_column)
@@ -82,10 +102,14 @@ def make_smg_raw_scope_builder(
             p_node = add_param(node_val)
             clauses.append(f"{marker_ident} = {p_node}")
         else:
+            p_view = add_param(view_key)
             clauses.append(
-                f"{marker_ident} = ("
-                "SELECT source_marker FROM block_smg_cdr.sources "
-                "ORDER BY sort_order ASC, node_name ASC LIMIT 1"
+                f"{marker_ident} = COALESCE("
+                "(SELECT source_marker FROM block_smg_cdr.sources "
+                "ORDER BY sort_order ASC, node_name ASC LIMIT 1), "
+                f"(SELECT source_marker FROM block_smg_cdr.monthly_node_stats "
+                f"WHERE view_key = {p_view} AND source_marker <> '' AND row_count > 0 "
+                "ORDER BY source_marker ASC LIMIT 1)"
                 ")"
             )
         return clauses
@@ -128,9 +152,16 @@ async def refresh_monthly_node_stats_for_slices(
     months: Iterable[tuple[int, int]],
 ) -> None:
     """Recompute exact `(month_key, source_marker)` row counts for affected months."""
-    unique_months = sorted({(int(y), int(m)) for y, m in months})
+    unique_months = sorted(
+        {(int(y), int(m)) for y, m in months if _is_valid_year_month(int(y), int(m))}
+    )
     if not unique_months:
         return
+
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        f"block_smg_cdr:monthly_node_stats:{view_key}",
+    )
 
     for year, month in unique_months:
         month_key = f"{year:04d}-{month:02d}"
@@ -153,6 +184,9 @@ async def refresh_monthly_node_stats_for_slices(
                 FROM block_smg_cdr.raw_cdrs
                 WHERE call_time >= $2 AND call_time < $3
                 GROUP BY source_marker
+                ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                    row_count = EXCLUDED.row_count,
+                    updated_at = EXCLUDED.updated_at
                 """,
                 month_key,
                 start,
@@ -169,6 +203,9 @@ async def refresh_monthly_node_stats_for_slices(
                 FROM block_smg_cdr.cdr_details
                 WHERE call_time >= $2 AND call_time < $3
                 GROUP BY source_marker
+                ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                    row_count = EXCLUDED.row_count,
+                    updated_at = EXCLUDED.updated_at
                 """,
                 month_key,
                 start,
@@ -185,6 +222,9 @@ async def refresh_monthly_node_stats_for_slices(
                 FROM block_smg_cdr.ingested_files
                 WHERE received_at >= $2 AND received_at < $3
                 GROUP BY COALESCE(source_marker, '')
+                ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                    row_count = EXCLUDED.row_count,
+                    updated_at = EXCLUDED.updated_at
                 """,
                 month_key,
                 start_aw,
@@ -196,6 +236,10 @@ async def refresh_monthly_node_stats_for_slices(
 
 async def rebuild_monthly_node_stats(conn: asyncpg.Connection, *, view_key: str) -> None:
     """Full rebuild of `block_smg_cdr.monthly_node_stats` for a given view."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        f"block_smg_cdr:monthly_node_stats:{view_key}",
+    )
     await conn.execute(
         "DELETE FROM block_smg_cdr.monthly_node_stats WHERE view_key = $1",
         view_key,
@@ -213,7 +257,12 @@ async def rebuild_monthly_node_stats(conn: asyncpg.Connection, *, view_key: str)
                 COUNT(*)::bigint,
                 NOW()
             FROM block_smg_cdr.raw_cdrs
+            WHERE call_time >= TIMESTAMP '2000-01-01 00:00:00'
+              AND call_time < TIMESTAMP '2101-01-01 00:00:00'
             GROUP BY 2, 3
+            ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
             """
         )
     elif view_key == VIEW_KEY_DETAILS:
@@ -229,7 +278,12 @@ async def rebuild_monthly_node_stats(conn: asyncpg.Connection, *, view_key: str)
                 COUNT(*)::bigint,
                 NOW()
             FROM block_smg_cdr.cdr_details
+            WHERE call_time >= TIMESTAMP '2000-01-01 00:00:00'
+              AND call_time < TIMESTAMP '2101-01-01 00:00:00'
             GROUP BY 2, 3
+            ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
             """
         )
     elif view_key == VIEW_KEY_FILES:
@@ -245,7 +299,12 @@ async def rebuild_monthly_node_stats(conn: asyncpg.Connection, *, view_key: str)
                 COUNT(*)::bigint,
                 NOW()
             FROM block_smg_cdr.ingested_files
+            WHERE received_at >= TIMESTAMPTZ '2000-01-01 00:00:00+00'
+              AND received_at < TIMESTAMPTZ '2101-01-01 00:00:00+00'
             GROUP BY 2, 3
+            ON CONFLICT (view_key, month_key, source_marker) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
             """
         )
     else:
@@ -255,8 +314,8 @@ async def rebuild_monthly_node_stats(conn: asyncpg.Connection, *, view_key: str)
 def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
     """Return mutually-consistent dropdown options for `month` and `node` (`Узел связи`).
 
-    - In `raw` view («Сырые данные (CDR)»): `node` lists strictly individual configured SMG nodes
-      (no combined multi-SMG option), defaulting to the first configured node.
+    - In `raw` / `details` views: `node` lists strictly individual SMG nodes (configured +
+      historical archived nodes that still have data; never a combined multi-SMG option).
     - In `files` view («Журнал FTP-файлов»): `node` lists `Все файлы`, each configured node,
       and `Неопознанные / без узла` (so `unknown_source` / `empty` / `error` files are always visible).
     """
@@ -267,16 +326,19 @@ def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
         custom_filters: dict[str, Any] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         cflt = custom_filters or {}
-        curr_key = current_utc_month_key()
-        try:
-            _, _, active_month = parse_month_key(cflt.get(MONTH_CONTROL_ID))
-        except Exception:
-            active_month = curr_key
+        raw_month_in = cflt.get(MONTH_CONTROL_ID)
+        has_explicit_month = raw_month_in is not None and str(raw_month_in).strip() != ""
+        explicit_month: str | None = None
+        if has_explicit_month:
+            try:
+                _, _, explicit_month = parse_month_key(raw_month_in)
+            except QueryValidationError:
+                explicit_month = None
 
         async with pool.acquire() as conn:
             source_rows = await conn.fetch(
                 """
-                SELECT source_marker, node_name, sort_order
+                SELECT source_marker, node_name, timezone, sort_order
                 FROM block_smg_cdr.sources
                 ORDER BY sort_order ASC, node_name ASC
                 """
@@ -290,28 +352,76 @@ def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
                 view_key,
             )
 
-        known_markers = {str(r["source_marker"]) for r in source_rows}
-        # Map: (month_key, source_marker) -> count
-        counts: dict[tuple[str, str], int] = {}
-        for sr in stat_rows:
-            mk = str(sr["month_key"])
-            sm = str(sr["source_marker"] or "")
-            counts[(mk, sm)] = int(sr["row_count"] or 0)
+            known_markers = {str(r["source_marker"]) for r in source_rows}
+            tz_by_marker = {str(r["source_marker"]): str(r["timezone"] or "") for r in source_rows}
+            # Map: (month_key, source_marker) -> count (skip any corrupt/out-of-range month_key rows)
+            counts: dict[tuple[str, str], int] = {}
+            marker_totals: dict[str, int] = {}
+            for sr in stat_rows:
+                mk_raw = str(sr["month_key"] or "").strip()
+                try:
+                    _, _, mk = parse_month_key(mk_raw)
+                except QueryValidationError:
+                    continue
+                sm = str(sr["source_marker"] or "")
+                cnt = int(sr["row_count"] or 0)
+                counts[(mk, sm)] = cnt
+                if sm and cnt > 0:
+                    marker_totals[sm] = marker_totals.get(sm, 0) + cnt
+
+            historical_markers = sorted(
+                sm for sm, total in marker_totals.items() if total > 0 and sm not in known_markers
+            )
+            hist_names: dict[str, str] = {}
+            if historical_markers and view_key in (VIEW_KEY_RAW, VIEW_KEY_DETAILS):
+                hist_rows = await conn.fetch(
+                    """
+                    SELECT DISTINCT ON (source_marker) source_marker, source_node_name
+                    FROM block_smg_cdr.ingested_files
+                    WHERE source_marker = ANY($1::text[])
+                      AND source_node_name IS NOT NULL
+                      AND btrim(source_node_name) <> ''
+                    ORDER BY source_marker, id DESC
+                    """,
+                    historical_markers,
+                )
+                hist_names = {str(r["source_marker"]): str(r["source_node_name"]) for r in hist_rows}
 
         raw_node = cflt.get(NODE_CONTROL_ID)
         req_node = str(raw_node).strip() if raw_node is not None else ""
 
         if view_key in (VIEW_KEY_RAW, VIEW_KEY_DETAILS):
-            # Strictly individual SMG nodes ONLY (never a combined array)
-            if req_node in known_markers:
-                active_node = req_node
-            elif source_rows:
-                active_node = str(source_rows[0]["source_marker"])
+            all_valid_markers = known_markers | set(historical_markers)
+            if source_rows:
+                default_node = str(source_rows[0]["source_marker"])
+            elif historical_markers:
+                default_node = historical_markers[0]
             else:
-                active_node = ""
+                default_node = ""
+
+            active_node = req_node if req_node in all_valid_markers else default_node
+            local_curr_key = _current_local_month_key(tz_by_marker.get(active_node))
+
+            month_counts: dict[str, int] = {}
+            if active_node:
+                for (mk, sm), cnt in counts.items():
+                    if sm == active_node and cnt > 0:
+                        month_counts[mk] = month_counts.get(mk, 0) + cnt
+            if local_curr_key not in month_counts:
+                month_counts[local_curr_key] = 0
+
+            non_empty_months = [mk for mk, cnt in month_counts.items() if cnt > 0]
+            if month_counts.get(local_curr_key, 0) > 0 or not non_empty_months:
+                default_month = local_curr_key
+            else:
+                default_month = max(non_empty_months)
+
+            active_month = explicit_month or default_month
+            if active_month not in month_counts:
+                month_counts[active_month] = 0
 
             node_options: list[dict[str, Any]] = []
-            for idx, src in enumerate(source_rows):
+            for src in source_rows:
                 marker = str(src["source_marker"])
                 name = str(src["node_name"])
                 cnt_in_month = counts.get((active_month, marker), 0)
@@ -320,26 +430,27 @@ def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
                         "value": marker,
                         "label": f"{name} ({_format_count(cnt_in_month)})",
                         "count": cnt_in_month,
-                        "default": idx == 0,
+                        "default": marker == default_node,
                     }
                 )
-
-            month_counts: dict[str, int] = {}
-            if active_node:
-                for (mk, sm), cnt in counts.items():
-                    if sm == active_node and cnt > 0:
-                        month_counts[mk] = month_counts.get(mk, 0) + cnt
-            if curr_key not in month_counts:
-                month_counts[curr_key] = 0
-            if active_month not in month_counts:
-                month_counts[active_month] = 0
+            for marker in historical_markers:
+                hist_label_base = hist_names.get(marker, marker)
+                cnt_in_month = counts.get((active_month, marker), 0)
+                node_options.append(
+                    {
+                        "value": marker,
+                        "label": f"{hist_label_base} (архив) ({_format_count(cnt_in_month)})",
+                        "count": cnt_in_month,
+                        "default": marker == default_node,
+                    }
+                )
 
             month_options = [
                 {
                     "value": mk,
                     "label": format_ru_month_label(mk, month_counts[mk]),
                     "count": month_counts[mk],
-                    "default": mk == curr_key,
+                    "default": mk == default_month,
                 }
                 for mk in sorted(month_counts.keys(), reverse=True)
             ]
@@ -349,6 +460,32 @@ def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
             }
 
         # VIEW_KEY_FILES («Журнал FTP-файлов»)
+        curr_key = current_utc_month_key()
+        month_counts = {}
+        for (mk, sm), cnt in counts.items():
+            if cnt <= 0:
+                continue
+            if req_node == UNASSIGNED_NODE_VALUE:
+                if not sm or sm not in known_markers:
+                    month_counts[mk] = month_counts.get(mk, 0) + cnt
+            elif req_node and req_node != ALL_FILES_NODE_VALUE:
+                if sm == req_node:
+                    month_counts[mk] = month_counts.get(mk, 0) + cnt
+            else:
+                month_counts[mk] = month_counts.get(mk, 0) + cnt
+
+        if curr_key not in month_counts:
+            month_counts[curr_key] = 0
+        non_empty_file_months = [mk for mk, cnt in month_counts.items() if cnt > 0]
+        if month_counts.get(curr_key, 0) > 0 or not non_empty_file_months:
+            default_month = curr_key
+        else:
+            default_month = max(non_empty_file_months)
+
+        active_month = explicit_month or default_month
+        if active_month not in month_counts:
+            month_counts[active_month] = 0
+
         total_in_month = sum(cnt for (mk, _sm), cnt in counts.items() if mk == active_month)
         unassigned_in_month = sum(
             cnt
@@ -386,30 +523,12 @@ def make_smg_toolbar_options_loader(view_key: str) -> ToolbarOptionsLoader:
                 }
             )
 
-        month_counts = {}
-        for (mk, sm), cnt in counts.items():
-            if cnt <= 0:
-                continue
-            if req_node == UNASSIGNED_NODE_VALUE:
-                if not sm or sm not in known_markers:
-                    month_counts[mk] = month_counts.get(mk, 0) + cnt
-            elif req_node and req_node != ALL_FILES_NODE_VALUE:
-                if sm == req_node:
-                    month_counts[mk] = month_counts.get(mk, 0) + cnt
-            else:
-                month_counts[mk] = month_counts.get(mk, 0) + cnt
-
-        if curr_key not in month_counts:
-            month_counts[curr_key] = 0
-        if active_month not in month_counts:
-            month_counts[active_month] = 0
-
         month_options = [
             {
                 "value": mk,
                 "label": format_ru_month_label(mk, month_counts[mk]),
                 "count": month_counts[mk],
-                "default": mk == curr_key,
+                "default": mk == default_month,
             }
             for mk in sorted(month_counts.keys(), reverse=True)
         ]

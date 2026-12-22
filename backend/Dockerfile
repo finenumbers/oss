@@ -29,7 +29,7 @@ RUN pip install --no-deps --no-build-isolation -e .
 COPY tests ./tests
 
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]
 
 # Production runtime stage (default target): strictly app + blocks, no tests/ or pytest
 FROM base AS runtime
@@ -38,4 +38,4 @@ COPY blocks ./blocks
 RUN pip install --no-deps --no-build-isolation -e .
 
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

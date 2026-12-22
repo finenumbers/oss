@@ -153,6 +153,7 @@ SMG_CDR_DETAILS_BLOCK = BlockDefinition(
     scope_where_builder=make_smg_raw_scope_builder(
         time_column="call_time",
         marker_column="source_marker",
+        view_key=VIEW_KEY_DETAILS,
     ),
     toolbar_options_loader=make_smg_toolbar_options_loader(VIEW_KEY_DETAILS),
     row_highlights=SMG_CDR_DETAILS_HIGHLIGHTS,
@@ -163,6 +164,7 @@ SMG_CDR_DETAILS_BLOCK = BlockDefinition(
             description=(
                 "Пересчитать детализацию звонков SMG из сырых CDR для выбранного месяца и узла связи"
             ),
+            run_in_worker=True,
         ),
     ),
     action_handlers={
