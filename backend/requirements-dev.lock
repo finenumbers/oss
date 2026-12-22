@@ -2,7 +2,6 @@
 # Used by backend/Dockerfile dev stage and GitHub Actions CI (`pip install -c requirements-dev.lock ".[dev]"`).
 -c requirements.lock
 iniconfig==2.3.1
-packaging==26.4
 pluggy==1.7.0
 Pygments==2.21.1
 pytest==8.4.2

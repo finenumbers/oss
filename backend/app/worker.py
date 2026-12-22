@@ -135,6 +135,7 @@ class BlockWorker:
         self._cmd_wakeup = asyncio.Event()
         self._schedule_events: dict[str, asyncio.Event] = {}
         self._block_locks: dict[str, asyncio.Lock] = {}
+        self._error_backoffs: dict[str, float] = {}
         self._max_concurrent_commands = max(1, int(settings.oss_worker_max_concurrent_commands))
         self._cmd_semaphore = asyncio.Semaphore(self._max_concurrent_commands)
         self._active_cmd_tasks: set[asyncio.Task[None]] = set()
@@ -151,10 +152,19 @@ class BlockWorker:
         if group_id:
             for block in self.registry.get_group_blocks(group_id):
                 if block.collector is not None:
+                    self._error_backoffs.pop(block.id, None)
                     self._schedule_event_for(block.id).set()
         else:
+            self._error_backoffs.clear()
             for ev in self._schedule_events.values():
                 ev.set()
+
+    @staticmethod
+    def _max_error_backoff_seconds(interval_seconds: float) -> float:
+        """Keep retry backoff bounded relative to the block's schedule interval."""
+        if interval_seconds <= 300.0:
+            return min(max(interval_seconds * 2.0, 60.0), 300.0)
+        return min(max(interval_seconds, 60.0), 1800.0)
 
     def _lock_for(self, block_id: str) -> asyncio.Lock:
         lock = self._block_locks.get(block_id)
@@ -168,6 +178,7 @@ class BlockWorker:
         block: BlockDefinition,
         *,
         wait_if_running: bool = False,
+        wake_scheduler: bool = False,
     ) -> dict[str, Any]:
         if block.collector is None:
             return {"status": "skipped", "reason": "no_collector"}
@@ -192,6 +203,9 @@ class BlockWorker:
                     row_count_estimate=row_count,
                     last_error=None,
                 )
+                self._error_backoffs.pop(block.id, None)
+                if wake_scheduler and block.id in self._schedule_events:
+                    self._schedule_events[block.id].set()
                 logger.info("Collector %r finished (version=%d, rows=%s)", block.id, version, row_count)
                 return {"status": "ok", "version": version, "row_count": row_count}
             except asyncio.CancelledError:
@@ -258,7 +272,6 @@ class BlockWorker:
         except Exception:
             logger.exception("Initial run_on_start check failed for %r", block.id)
 
-        error_backoff = 60.0
         while not self._stop_event.is_set():
             sched_ev.clear()
             try:
@@ -278,9 +291,10 @@ class BlockWorker:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Scheduler state check failed for %r; backing off %.0fs", block.id, error_backoff)
-                await self._wait_for_schedule_or_stop(block.id, timeout=error_backoff)
-                error_backoff = min(error_backoff * 2.0, 1800.0)
+                backoff = self._error_backoffs.get(block.id, 60.0)
+                logger.exception("Scheduler state check failed for %r; backing off %.0fs", block.id, backoff)
+                self._error_backoffs[block.id] = min(backoff * 2.0, 300.0)
+                await self._wait_for_schedule_or_stop(block.id, timeout=backoff)
                 continue
 
             now = datetime.now(timezone.utc)
@@ -318,7 +332,7 @@ class BlockWorker:
                     continue
 
                 result = await self.run_collector_once(block)
-                error_backoff = 60.0
+                self._error_backoffs.pop(block.id, None)
                 if result.get("status") == "skipped":
                     reason = result.get("reason")
                     if reason == "no_collector":
@@ -328,9 +342,12 @@ class BlockWorker:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # Avoid tight retry loops if a source is temporarily unavailable
-                await self._wait_for_schedule_or_stop(block.id, timeout=error_backoff)
-                error_backoff = min(error_backoff * 2.0, 1800.0)
+                # Bounded backoff proportional to schedule interval; woken immediately by settings save or manual sync_now.
+                max_backoff = self._max_error_backoff_seconds(schedule.interval_seconds)
+                backoff = min(self._error_backoffs.get(block.id, 60.0), max_backoff)
+                self._error_backoffs[block.id] = min(backoff * 2.0, max_backoff)
+                logger.warning("Auto-sync for %r backing off %.0fs after failure", block.id, backoff)
+                await self._wait_for_schedule_or_stop(block.id, timeout=backoff)
 
     def _handle_worker_notify(self, _conn: Any, _pid: int, _channel: str, payload: str) -> None:
         try:
@@ -444,7 +461,11 @@ class BlockWorker:
                                 )
                             raise
                 elif action_id == "sync_now":
-                    result = await self.run_collector_once(block, wait_if_running=True)
+                    result = await self.run_collector_once(
+                        block,
+                        wait_if_running=True,
+                        wake_scheduler=True,
+                    )
                 else:
                     raise ValueError(f"Action {action_id!r} has no worker handler in block {block_id!r}")
 
@@ -598,32 +619,35 @@ class BlockWorker:
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         )
         await self.db.connect()
-        self.registry.discover("blocks")
-        blocks = self.registry.list_blocks()
-        await sync_registered_blocks_db(
-            self.db.require_pool(),
-            blocks,
-            run_startup_hooks=True,
-        )
-        await migrate_plaintext_secrets_in_db(self.db.require_pool())
-        await recover_stale_running_states(self.db.require_pool())
-
-        logger.info("OSS worker started with %d registered block(s)", len(blocks))
         self._write_heartbeat()
-
-        tasks: list[asyncio.Task[None]] = [
-            asyncio.create_task(self._listen_commands(), name="worker-cmd-listen"),
-            asyncio.create_task(self._command_loop(), name="worker-cmd-loop"),
-            asyncio.create_task(self._housekeeping_loop(), name="worker-housekeeping"),
-            asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat"),
-        ]
-        for block in blocks:
-            if block.collector is not None and not block.collector.is_on_demand_only:
-                tasks.append(
-                    asyncio.create_task(self._scheduler_loop(block), name=f"collector-{block.id}")
-                )
-
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")
+        tasks: list[asyncio.Task[None]] = [heartbeat_task]
         try:
+            self.registry.discover("blocks")
+            blocks = self.registry.list_blocks()
+            await sync_registered_blocks_db(
+                self.db.require_pool(),
+                blocks,
+                run_startup_hooks=True,
+            )
+            await migrate_plaintext_secrets_in_db(self.db.require_pool())
+            await recover_stale_running_states(self.db.require_pool())
+
+            logger.info("OSS worker started with %d registered block(s)", len(blocks))
+
+            tasks.extend(
+                [
+                    asyncio.create_task(self._listen_commands(), name="worker-cmd-listen"),
+                    asyncio.create_task(self._command_loop(), name="worker-cmd-loop"),
+                    asyncio.create_task(self._housekeeping_loop(), name="worker-housekeeping"),
+                ]
+            )
+            for block in blocks:
+                if block.collector is not None and not block.collector.is_on_demand_only:
+                    tasks.append(
+                        asyncio.create_task(self._scheduler_loop(block), name=f"collector-{block.id}")
+                    )
+
             await self._stop_event.wait()
         finally:
             all_tasks = list(tasks) + list(self._active_cmd_tasks)

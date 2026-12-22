@@ -68,6 +68,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Smoke-test production runtime dependencies (without dev extras)
+        working-directory: backend
+        run: |
+          python -m venv /tmp/oss-runtime-venv
+          /tmp/oss-runtime-venv/bin/pip install --upgrade pip
+          /tmp/oss-runtime-venv/bin/pip install -c requirements.lock .
+          /tmp/oss-runtime-venv/bin/python -c "
+          import app.main, app.worker
+          from app.core.registry import BlockRegistry
+          from zeep.transports import AsyncTransport, HTTPX_PROXY_KWARG_NAME
+          assert HTTPX_PROXY_KWARG_NAME is not None, 'zeep[async] runtime dependency missing'
+          AsyncTransport()
+          reg = BlockRegistry()
+          reg.discover('blocks')
+          assert len(reg.list_blocks()) > 0
+          print('Runtime smoke-test OK:', len(reg.list_blocks()), 'blocks')
+          "
+          rm -rf /tmp/oss-runtime-venv
+
       - name: Install backend dependencies
         working-directory: backend
         run: |

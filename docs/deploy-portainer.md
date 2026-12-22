@@ -4,15 +4,21 @@
 
 Стек полностью самодостаточен (без bind-монтирования файлов с хоста) и использует готовые `linux/amd64`-образы из GitHub Container Registry:
 
-| Сервис | Имя контейнера | Образ | Сети |
-|---|---|---|---|
-| `db` | `finenumbers-oss-postgres` | `postgres:16-alpine` | `oss_internal` |
-| `backend` | `finenumbers-oss-backend` | `ghcr.io/finenumbers/oss-backend:latest` | `oss_internal` |
-| `worker` | `finenumbers-oss-worker` | `ghcr.io/finenumbers/oss-backend:latest` | `oss_internal` |
-| `ftp` | `finenumbers-oss-ftp` | `ghcr.io/finenumbers/oss-backend:latest` | `oss_internal` (+ порты `2233`, `30000–30019`) |
-| `web` | `finenumbers-oss-web` | `ghcr.io/finenumbers/oss-web:latest` | `oss_internal`, `proxy` |
+| Сервис | Имя контейнера | Образ | Пользователь / особенности | Сети |
+|---|---|---|---|---|
+| `db` | `finenumbers-oss-postgres` | `postgres:16-alpine` | `postgres`, healthcheck `pg_isready`, `no-new-privileges` | `oss_internal` |
+| `spool-init` | `finenumbers-oss-spool-init` | `ghcr.io/finenumbers/oss-backend:latest` | one-shot (`user: 0:0`, `restart: "no"`), переводит том `oss_cdr_spool` на `10001:10001` | `oss_internal` |
+| `backend` | `finenumbers-oss-backend` | `ghcr.io/finenumbers/oss-backend:latest` | non-root `oss` (`10001:10001`), healthcheck `/api/health`, `no-new-privileges` | `oss_internal` |
+| `worker` | `finenumbers-oss-worker` | `ghcr.io/finenumbers/oss-backend:latest` | non-root `oss` (`10001:10001`), heartbeat `/tmp/oss_worker_heartbeat`, `no-new-privileges` | `oss_internal` |
+| `ftp` | `finenumbers-oss-ftp` | `ghcr.io/finenumbers/oss-backend:latest` | non-root `oss` (`10001:10001`), healthcheck FTP `220`, `no-new-privileges` | `oss_internal` (+ порты `2233`, `30000–30019`) |
+| `web` | `finenumbers-oss-web` | `ghcr.io/finenumbers/oss-web:latest` | non-root `nginx` (`101:101`), порт `80` через `sysctls: net.ipv4.ip_unprivileged_port_start=80`, `no-new-privileges` | `oss_internal`, `proxy` |
 
-PostgreSQL, API и worker изолированы во внутренней сети `oss_internal` и не публикуют портов на хост. К внешней сети `proxy` (Nginx Proxy Manager) подключён только `finenumbers-oss-web`. Для приёма CDR-файлов от РТУ 2.2 контейнер `finenumbers-oss-ftp` публикует напрямую на хост управляющий порт `2233/tcp` и пассивный диапазон `30000–30019/tcp` (обычный FTP, режим `PASV`); для корректного ответа `PASV` задайте переменную окружения `OSS_FTP_PUBLIC_HOST` (домен или внешний IPv4 сервера) и ограничьте доступ на файрволе хоста IP-адресом софтсвитча РТУ.
+Ключевые эксплуатационные детали:
+- PostgreSQL, API и worker изолированы во внутренней сети `oss_internal` и не публикуют портов на хост. К внешней сети `proxy` (Nginx Proxy Manager) подключён только `finenumbers-oss-web`.
+- Контейнер `web` работает под непривилегированным пользователем `nginx` (`UID 101`), но продолжает слушать порт `80` за счёт `sysctls: net.ipv4.ip_unprivileged_port_start=80` — поэтому `Forward Port: 80` в Nginx Proxy Manager менять не нужно.
+- При старте или обновлении стека одноразовый контейнер `spool-init` гарантирует права `10001:10001` на томе `oss_cdr_spool`, после чего запускаются `worker` и `ftp` (`condition: service_completed_successfully`).
+- Для всех 5 постоянно работающих сервисов настроены `healthcheck` и лимиты CPU/RAM (`deploy.resources.limits`), которые при необходимости можно переопределить через переменные окружения `OSS_*_CPUS` и `OSS_*_MEMORY` (см. [`portainer.env.example`](../portainer.env.example)).
+- Для приёма CDR-файлов от РТУ 2.2 контейнер `finenumbers-oss-ftp` публикует напрямую на хост управляющий порт `2233/tcp` и пассивный диапазон `30000–30019/tcp` (обычный FTP, режим `PASV`); для корректного ответа `PASV` задайте переменную окружения `OSS_FTP_PUBLIC_HOST` (домен или внешний IPv4 сервера) и ограничьте доступ на файрволе хоста IP-адресом софтсвитча РТУ.
 
 ---
 
@@ -35,29 +41,36 @@ PostgreSQL, API и worker изолированы во внутренней се�
    ```bash
    docker exec finenumbers-oss-backend python -m app.core.secrets_crypto generate-key
    ```
+   - **Опционально (производительность):** `OSS_STATS_CACHE_TTL_SECONDS=15.0` управляет коротким кэшем агрегатов/итогов по месяцам (инвалидируется автоматически при росте `data_version`), а `OSS_*_CPUS` / `OSS_*_MEMORY` позволяют скорректировать лимиты контейнеров под нагрузку.
 4. Нажмите **Deploy the stack**.
 
 ---
 
-## 2. Настройка Nginx Proxy Manager (NPM)
+## 2. Настройка Nginx Proxy Manager (NPM) и HTTP/2 SSE
 
 Создайте Proxy Host (например, `oss.example.com`):
 - **Scheme:** `http`
 - **Forward Hostname / IP:** `finenumbers-oss-web`
 - **Forward Port:** `80`
 - **Websockets Support:** включено (опционально)
-- **SSL:** Let's Encrypt, Force SSL, HTTP/2 Support
+- **SSL:** Let's Encrypt, Force SSL, **HTTP/2 Support**
 
-Для SSE-потоков (`/api/blocks/events`, `/api/blocks/*/events`) и потокового XLSX-экспорта (`/api/blocks/*/export/xlsx`) в **Advanced → Custom Nginx Configuration** в NPM добавьте (используя переменные NPM `$forward_scheme://$server:$port$request_uri`, чтобы `nginx -t` не падал при перезапуске контейнера `finenumbers-oss-web`):
+### Почему HTTP/2 SSE работает стабильно
+- Бэкенд (`/api/blocks/events`, `/api/blocks/*/events`) отправляет `Cache-Control: no-cache, no-transform` и `X-Accel-Buffering: no` и **не** отправляет запрещённый в HTTP/2 (RFC 9113) заголовок `Connection: keep-alive`.
+- Внутренний Nginx контейнера `finenumbers-oss-web` отключает `gzip` и `proxy_buffering`, пробрасывает `X-Accel-Buffering: no` вверх к NPM (`proxy_pass_header X-Accel-Buffering`) и перезаписывает `X-Forwarded-Host` доверенным заголовком `Host`.
+- В NPM рекомендуется добавить блок **Advanced → Custom Nginx Configuration** ниже (используются переменные NPM `$forward_scheme://$server:$port$request_uri`, чтобы `nginx -t` не падал при перезапуске контейнера `finenumbers-oss-web`), чтобы гарантировать длинные таймауты для SSE, потокового XLSX-экспорта и загрузки XLSX до 25 МБ:
+
 ```nginx
 location ~ ^/api/blocks(?:/[^/]+)?/events$ {
     proxy_pass $forward_scheme://$server:$port$request_uri;
     proxy_http_version 1.1;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Connection "";
+    gzip off;
     proxy_buffering off;
     proxy_cache off;
     chunked_transfer_encoding on;
@@ -68,19 +81,53 @@ location ~ ^/api/blocks(?:/[^/]+)?/events$ {
 location ~ ^/api/blocks/[^/]+/export/xlsx$ {
     proxy_pass $forward_scheme://$server:$port$request_uri;
     proxy_http_version 1.1;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection "";
     proxy_buffering off;
     proxy_read_timeout 300s;
     proxy_send_timeout 300s;
+}
+
+location ~ ^/api/blocks/[^/]+/import/xlsx$ {
+    proxy_pass $forward_scheme://$server:$port$request_uri;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection "";
+    client_max_body_size 30m;
+    proxy_read_timeout 180s;
+    proxy_send_timeout 180s;
 }
 ```
 
 ---
 
-## 3. Автоматический редеплой через Stack Webhook
+## 3. Сетевая безопасность: `OSS_TRUSTED_PROXIES`, `Secure`-cookie и CSRF
+
+Бэкенд доверяет заголовкам `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` и `X-Forwarded-Host` **только** если соединение пришло от адреса из `OSS_TRUSTED_PROXIES`:
+- Это защищает rate-limiter входа и смены пароля от подделки IP, корректно выставляет флаг `Secure` на сессионную cookie (`OSS_COOKIE_SECURE=auto`, либо зафиксируйте `OSS_COOKIE_SECURE=true`, если доступ всегда идёт только по HTTPS через NPM) и обеспечивает строгую same-origin проверку (`Origin` / `Referer` / `Sec-Fetch-Site`) для всех `POST`/`PUT`/`PATCH`/`DELETE`-запросов `/api/*`.
+- Значение по умолчанию (`127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7`) работает «из коробки» для любых стандартных Docker-сетей.
+- **Рекомендация для продакшена с корпоративной LAN/VPN (`10.0.0.0/8` или `192.168.0.0/16`):** сузьте `OSS_TRUSTED_PROXIES` до фактических подсетей Docker-сетей `oss_internal` и `proxy`, чтобы клиенты из корпоративной сети не считались доверенными прокси:
+  ```bash
+  docker network inspect oss_internal proxy \
+    --format '{{.Name}}: {{range .IPAM.Config}}{{.Subnet}} {{end}}'
+  ```
+  Например, если `oss_internal` имеет подсеть `172.18.0.0/16`, а `proxy` — `172.20.0.0/16`, задайте в Portainer:
+  ```env
+  OSS_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.18.0.0/16,172.20.0.0/16
+  OSS_COOKIE_SECURE=true
+  ```
+
+---
+
+## 4. Автоматический редеплой через Stack Webhook
 
 После создания стека в Portainer:
 1. В настройках стека `oss` в разделе **GitOps updates** включите **Webhook**, а также оба переключателя **Re-pull image** и **Force redeployment** (без `Force redeployment` вебхук пропускает редеплой, если `docker-compose.portainer.yml` не менялся между релизами).
@@ -91,13 +138,13 @@ location ~ ^/api/blocks/[^/]+/export/xlsx$ {
    - **Secret:** вставленный URL вебхука Portainer.
 
 Теперь при каждой публикации нового **GitHub Release** (или ручном запуске workflow `Release & Deploy` на `main`):
-1. GitHub Actions прогоняет проверки фронтенда (`typecheck`, `vitest`, `vite build`) и бэкенда (`pytest` на PostgreSQL 16).
+1. GitHub Actions прогоняет проверки фронтенда (`npm ci`, `typecheck`, `vitest`, `vite build`) и бэкенда (`pytest` на PostgreSQL 16).
 2. Собирает и пушит `linux/amd64`-образы `ghcr.io/finenumbers/oss-backend` и `ghcr.io/finenumbers/oss-web` с тегами `:latest`, `:vX.Y.Z`, `:X.Y.Z`, `:sha-...`.
 3. Вызывает `POST $PORTAINER_STACK_WEBHOOK_URL`, после чего Portainer сам скачивает свежие образы и перезапускает стек.
 
 ---
 
-## 4. Первичный вход и настройка
+## 5. Первичный вход и настройка
 
 1. Откройте настроенный домен в браузере — появится экран первичной настройки администратора (если `OSS_ALLOW_WEB_SETUP=true`).
 2. После входа откройте настройки групп (шестерёнка в левой панели):

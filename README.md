@@ -10,8 +10,10 @@
 
 Имена контейнеров в деплое:
 - `finenumbers-oss-postgres`
+- `finenumbers-oss-spool-init` (одноразовая инициализация прав `oss_cdr_spool`)
 - `finenumbers-oss-backend`
 - `finenumbers-oss-worker`
+- `finenumbers-oss-ftp`
 - `finenumbers-oss-web`
 
 Подробная инструкция по развёртыванию в Portainer, настройке Nginx Proxy Manager и автоматическому редеплою через **Stack Webhook** (`PORTAINER_STACK_WEBHOOK_URL`): **[docs/deploy-portainer.md](docs/deploy-portainer.md)**.
@@ -28,9 +30,11 @@ docker compose up -d --build
 ## Проверка и тесты
 
 ```bash
-make ps     # статус всех сервисов (db, backend, worker, web)
-make test   # интеграционные pytest-тесты бэкенда
-make logs   # логи сервисов
+make ps             # статус всех сервисов (db, backend, worker, ftp, web)
+make test           # non-root pytest-тесты бэкенда на изолированной БД finenumbers_oss_test
+make test-frontend  # typecheck, Vitest и сборка фронтенда в Docker
+make check          # проверка healthchecks, non-root UID, nginx -t и /api/health
+make logs           # логи сервисов
 ```
 
 Режим разработки с hot-reload для backend и локальным портом PostgreSQL:

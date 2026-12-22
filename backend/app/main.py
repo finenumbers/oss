@@ -12,7 +12,11 @@ from app.api.health import router as health_router
 from app.api.query import router as query_router
 from app.api.settings import router as settings_router
 from app.api.stream import router as stream_router
-from app.auth import LoginRateLimiter, SessionCookieRefreshMiddleware
+from app.auth import (
+    LoginRateLimiter,
+    SameOriginProtectionMiddleware,
+    SessionCookieRefreshMiddleware,
+)
 from app.config import settings
 from app.core.migrations import sync_registered_blocks_db
 from app.core.registry import BlockRegistry
@@ -72,6 +76,7 @@ def create_app(*, discover_blocks: bool = True, run_startup_hooks: bool = False)
         lifespan=lifespan,
     )
     app.add_middleware(SessionCookieRefreshMiddleware)
+    app.add_middleware(SameOriginProtectionMiddleware)
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(blocks_router)

@@ -565,11 +565,24 @@ export function useBlockTable(
         scheduleAutoRefreshRef.current();
       }
     };
+    const onSelectionChange = () => {
+      if (
+        pendingUpdateRef.current &&
+        autoUpdateRef.current &&
+        !interactionLockedRef.current &&
+        document.visibilityState === 'visible' &&
+        !hasTextSelectionInsideTable()
+      ) {
+        scheduleAutoRefreshRef.current();
+      }
+    };
     document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('selectionchange', onSelectionChange);
 
     return () => {
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('selectionchange', onSelectionChange);
       if (coalesceTimerRef.current !== null) {
         window.clearTimeout(coalesceTimerRef.current);
         coalesceTimerRef.current = null;

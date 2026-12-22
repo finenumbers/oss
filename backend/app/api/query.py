@@ -42,6 +42,7 @@ async def query_block_rows(
     request: Request,
     _actor: Actor = Depends(get_current_actor),
 ) -> dict[str, Any]:
+    verify_same_origin(request)
     reg = request.app.state.registry
     block = reg.get(block_id)
     if block is None:
@@ -64,6 +65,7 @@ async def export_block_xlsx(
     request: Request,
     _actor: Actor = Depends(get_current_actor),
 ) -> FileResponse:
+    verify_same_origin(request)
     reg = request.app.state.registry
     block = reg.get(block_id)
     if block is None:
@@ -176,6 +178,7 @@ async def query_column_facets(
     request: Request,
     _actor: Actor = Depends(get_current_actor),
 ) -> dict[str, Any]:
+    verify_same_origin(request)
     reg = request.app.state.registry
     block = reg.get(block_id)
     if block is None:

@@ -18,6 +18,7 @@ from weakref import WeakKeyDictionary
 
 import asyncpg
 from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import settings
@@ -35,6 +36,7 @@ MAX_IP_ADDRESS_LENGTH = 64
 MAX_FORWARDED_HOPS = 32
 DEFAULT_RATE_LIMIT_MAX_KEYS = 10_000
 DEFAULT_RATE_LIMIT_SWEEP_INTERVAL_SECONDS = 60.0
+UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # Dummy hash used on missing-user login attempts to equalize response timing.
 _DUMMY_SCRYPT_SALT = b"finenumbers_oss_dummy_salt_01"
@@ -192,6 +194,17 @@ def _normalize_ip_address(
     return ip
 
 
+def _get_forwarded_values(request: Request, header_name: str) -> list[str]:
+    """Read all RFC 9110 header instances and split comma-separated token lists."""
+    values: list[str] = []
+    for raw in request.headers.getlist(header_name):
+        for part in raw.split(","):
+            token = part.strip()
+            if token:
+                values.append(token)
+    return values
+
+
 def is_trusted_proxy(host: str | None) -> bool:
     ip = _normalize_ip_address(host)
     if ip is None:
@@ -212,9 +225,8 @@ def extract_client_ip(request: Request) -> str:
     if not is_trusted_proxy(peer_raw):
         return peer_str
 
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    hops = _get_forwarded_values(request, "X-Forwarded-For")
+    if hops:
         if len(hops) > MAX_FORWARDED_HOPS:
             hops = hops[-MAX_FORWARDED_HOPS:]
         last_valid_trusted: str | None = None
@@ -231,9 +243,10 @@ def extract_client_ip(request: Request) -> str:
         if last_valid_trusted is not None:
             return last_valid_trusted
 
-    real_ip = _normalize_ip_address(request.headers.get("X-Real-IP"))
-    if real_ip is not None:
-        return str(real_ip)
+    for raw_real_ip in reversed(_get_forwarded_values(request, "X-Real-IP")):
+        real_ip = _normalize_ip_address(raw_real_ip)
+        if real_ip is not None:
+            return str(real_ip)
 
     return peer_str
 
@@ -342,20 +355,27 @@ def session_ttl_seconds() -> int:
     return max(60, int(settings.oss_session_ttl_days) * 86400)
 
 
+def is_https_request(request: Request) -> bool:
+    """Detect effective client scheme, honoring X-Forwarded-Proto only from trusted proxies."""
+    peer_raw = request.client.host if (request.client and request.client.host) else None
+    if is_trusted_proxy(peer_raw):
+        forwarded_protos = _get_forwarded_values(request, "X-Forwarded-Proto")
+        if forwarded_protos:
+            proto = forwarded_protos[-1].lower()
+            if proto == "https":
+                return True
+            if proto == "http":
+                return False
+    return request.url.scheme.lower() == "https"
+
+
 def should_use_secure_cookie(request: Request) -> bool:
     mode = (settings.oss_cookie_secure or "auto").strip().lower()
     if mode in ("1", "true", "yes", "on"):
         return True
     if mode in ("0", "false", "no", "off"):
         return False
-    peer_raw = request.client.host if (request.client and request.client.host) else None
-    if is_trusted_proxy(peer_raw):
-        forwarded_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
-        if forwarded_proto == "https":
-            return True
-        if forwarded_proto == "http":
-            return False
-    return request.url.scheme == "https"
+    return is_https_request(request)
 
 
 def _clear_pending_refresh_cookie(request: Request) -> None:
@@ -403,10 +423,24 @@ def clear_session_cookie(response: Response, request: Request) -> None:
     )
 
 
-def _normalize_origin_tuple(url_value: str) -> tuple[str, str, int] | None:
-    parsed = urlsplit(url_value.strip())
+def _normalize_origin_tuple(
+    url_value: str,
+    *,
+    allow_path: bool = False,
+) -> tuple[str, str, int] | None:
+    cleaned = url_value.strip()
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if not allow_path and (parsed.path or parsed.query or parsed.fragment):
         return None
     host = parsed.hostname.lower()
     try:
@@ -418,56 +452,93 @@ def _normalize_origin_tuple(url_value: str) -> tuple[str, str, int] | None:
     return (scheme, host, port)
 
 
+def _is_safe_host_header(raw_host: str) -> bool:
+    if not raw_host or len(raw_host) > 255:
+        return False
+    return not any(
+        ch.isspace() or ord(ch) < 32 or ch in "@/?#\\"
+        for ch in raw_host
+    )
+
+
 def _expected_request_origin(request: Request) -> tuple[str, str, int] | None:
     peer_raw = request.client.host if (request.client and request.client.host) else None
     trusted = is_trusted_proxy(peer_raw)
-
-    scheme = request.url.scheme.lower()
-    if trusted:
-        xf_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
-        if xf_proto in ("http", "https"):
-            scheme = xf_proto
+    scheme = "https" if is_https_request(request) else "http"
 
     host_header = ""
     if trusted:
-        xf_host = (request.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip()
-        if xf_host:
-            host_header = xf_host
+        xf_hosts = _get_forwarded_values(request, "X-Forwarded-Host")
+        if xf_hosts:
+            host_header = xf_hosts[-1]
+
     if not host_header:
-        host_header = (request.headers.get("Host") or "").strip()
+        host_headers = [h.strip() for h in request.headers.getlist("Host") if h.strip()]
+        if len(host_headers) > 1:
+            return None
+        if host_headers:
+            host_header = host_headers[0]
+
     if not host_header:
         host_header = request.url.netloc
 
-    if not host_header:
+    if not _is_safe_host_header(host_header):
         return None
-    return _normalize_origin_tuple(f"{scheme}://{host_header}")
+    return _normalize_origin_tuple(f"{scheme}://{host_header}", allow_path=False)
 
 
 def verify_same_origin(request: Request) -> None:
-    """Validate Origin (with Referer / Sec-Fetch-Site fallback) on mutating auth routes."""
-    origin = request.headers.get("Origin")
-    referer = request.headers.get("Referer")
-    sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    """Validate Sec-Fetch-Site / Origin / Referer against the effective request origin."""
+    sec_fetch_sites = [v.lower() for v in _get_forwarded_values(request, "Sec-Fetch-Site")]
+    if any(site in ("cross-site", "same-site") for site in sec_fetch_sites):
+        raise HTTPException(status_code=403, detail="Межсайтовый запрос запрещён.")
 
-    if origin is not None:
-        origin_clean = origin.strip()
+    origins = request.headers.getlist("Origin")
+    if origins:
+        if len(origins) > 1:
+            raise HTTPException(status_code=403, detail="Недопустимый источник запроса (Origin).")
+        origin_clean = origins[0].strip()
         if not origin_clean or origin_clean.lower() == "null":
             raise HTTPException(status_code=403, detail="Недопустимый источник запроса (Origin).")
-        got = _normalize_origin_tuple(origin_clean)
+        got = _normalize_origin_tuple(origin_clean, allow_path=False)
         expected = _expected_request_origin(request)
         if got is None or expected is None or got != expected:
             raise HTTPException(status_code=403, detail="Недопустимый источник запроса (Origin).")
         return
 
-    if referer is not None and referer.strip():
-        got = _normalize_origin_tuple(referer)
+    referers = [r.strip() for r in request.headers.getlist("Referer") if r.strip()]
+    if referers:
+        if len(referers) > 1:
+            raise HTTPException(status_code=403, detail="Недопустимый источник запроса (Referer).")
+        got = _normalize_origin_tuple(referers[0], allow_path=True)
         expected = _expected_request_origin(request)
         if got is None or expected is None or got != expected:
             raise HTTPException(status_code=403, detail="Недопустимый источник запроса (Referer).")
         return
 
-    if sec_fetch_site in ("cross-site", "same-site"):
-        raise HTTPException(status_code=403, detail="Межсайтовый запрос запрещён.")
+
+class SameOriginProtectionMiddleware:
+    """Pure ASGI middleware enforcing verify_same_origin on all unsafe /api/* HTTP methods."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            method = (scope.get("method") or "").upper()
+            path = scope.get("path") or ""
+            if method in UNSAFE_HTTP_METHODS and (path == "/api" or path.startswith("/api/")):
+                request = Request(scope)
+                try:
+                    verify_same_origin(request)
+                except HTTPException as exc:
+                    response = JSONResponse(
+                        status_code=exc.status_code,
+                        content={"detail": exc.detail},
+                    )
+                    await response(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
 
 
 class SessionCookieRefreshMiddleware:
