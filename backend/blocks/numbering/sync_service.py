@@ -10,7 +10,7 @@ from typing import Any, Literal, Sequence
 
 import asyncpg
 
-from app.core.block_contract import CollectorContext
+from app.core.block_contract import ActionHandler, CollectorContext
 from app.core.settings_store import get_group_settings_raw
 from app.db import BLOCK_UPDATED_CHANNEL, WORKER_COMMAND_CHANNEL
 from blocks.numbering.config import (
@@ -31,13 +31,21 @@ from blocks.numbering.config import (
 from blocks.numbering.enrichment import reenrich_numbering_table, replace_provider_numbers_in_db
 from blocks.numbering.providers.base import NumberingProvider, ProgressCallback
 from blocks.numbering.providers.runexis import RunexisProvider
+from blocks.numbering.providers.uis import UisProvider
 
 logger = logging.getLogger("oss.numbering.sync")
 
 _HISTORY_MAX_ROWS = 500
 _PROGRESS_THROTTLE_SECONDS = 1.2
 
-REGISTERED_PROVIDERS: tuple[NumberingProvider, ...] = (RunexisProvider(),)
+REGISTERED_PROVIDERS: tuple[NumberingProvider, ...] = (
+    RunexisProvider(),
+    UisProvider(),
+)
+
+
+def make_provider_sync_action_id(provider_id: str) -> str:
+    return f"sync_provider_{provider_id}"
 
 
 async def notify_numbering_block(
@@ -375,9 +383,18 @@ async def run_numbering_sync(
     *,
     scope: Literal["all", "free", "purchased"] = "all",
     providers: Sequence[NumberingProvider] = REGISTERED_PROVIDERS,
+    provider_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Execute staged numbering synchronization for all registered providers."""
+    """Execute staged numbering synchronization for all (or selected) registered providers."""
     await ensure_sync_stages_seeded(pool, providers=providers)
+    if provider_ids is not None:
+        wanted = set(provider_ids)
+        target_providers: Sequence[NumberingProvider] = tuple(p for p in providers if p.id in wanted)
+        if not target_providers:
+            raise ValueError(f"Unknown numbering provider_ids: {sorted(wanted)}")
+    else:
+        target_providers = providers
+
     raw_settings = await get_group_settings_raw(pool, NUMBERING_GROUP_ID)
 
     run_id = uuid.uuid4().hex[:12]
@@ -390,7 +407,7 @@ async def run_numbering_sync(
     free_total: int | None = None
     purchased_total: int | None = None
 
-    for provider in providers:
+    for provider in target_providers:
         ready, skip_reason = provider.is_configured(raw_settings)
         if not ready:
             for skey in _stage_keys_for_scope(scope):
@@ -681,6 +698,47 @@ async def handle_sync_purchased_action(
     return result
 
 
+def make_sync_provider_action_handler(
+    provider_id: str,
+    *,
+    scope: Literal["all", "free", "purchased"] = "all",
+) -> ActionHandler:
+    """Create a worker action handler that syncs a single numbering provider."""
+
+    async def _handler(
+        _payload: dict[str, Any],
+        ctx: CollectorContext,
+    ) -> dict[str, Any]:
+        result = await run_numbering_sync(
+            ctx.pool,
+            scope=scope,
+            provider_ids=(provider_id,),
+        )
+        if result["errors"]:
+            raise RuntimeError("; ".join(result["errors"]))
+
+        # Ensure the invoked section's sync_status transitions out of 'running' even if the provider was skipped.
+        if scope == "free" and not result["free_updated"]:
+            await notify_numbering_block(
+                ctx.pool,
+                block_id=NUMBERING_FREE_BLOCK_ID,
+                sync_status="ok",
+                row_count_estimate=result["free_total"],
+                last_error=None,
+            )
+        elif scope == "purchased" and not result["purchased_updated"]:
+            await notify_numbering_block(
+                ctx.pool,
+                block_id=NUMBERING_PURCHASED_BLOCK_ID,
+                sync_status="ok",
+                row_count_estimate=result["purchased_total"],
+                last_error=None,
+            )
+        return result
+
+    return _handler
+
+
 async def reenrich_all_numbering_tables(
     pool: asyncpg.Pool,
     providers: Sequence[NumberingProvider] = REGISTERED_PROVIDERS,
@@ -694,23 +752,44 @@ async def reenrich_all_numbering_tables(
     purchased_stats = await reenrich_numbering_table(pool, table_name="purchased_numbers")
 
     if providers:
-        first_provider = providers[0]
-        await tracker.finish(
-            first_provider,
-            "free_enrich",
-            status=STAGE_STATUS_DONE,
-            progress="100%",
-            rows_loaded=free_stats["total"],
-            details=f"Пересчитано из локальных справочников: {free_stats['total']} строк",
-        )
-        await tracker.finish(
-            first_provider,
-            "purchased_enrich",
-            status=STAGE_STATUS_DONE,
-            progress="100%",
-            rows_loaded=purchased_stats["total"],
-            details=f"Пересчитано из локальных справочников: {purchased_stats['total']} строк",
-        )
+        async with pool.acquire() as conn:
+            free_by_src = {
+                str(r["source"]): int(r["cnt"])
+                for r in await conn.fetch(
+                    f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.free_numbers GROUP BY source"
+                )
+            }
+            purchased_by_src = {
+                str(r["source"]): int(r["cnt"])
+                for r in await conn.fetch(
+                    f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.purchased_numbers GROUP BY source"
+                )
+            }
+        for provider in providers:
+            p_free = free_by_src.get(provider.label, 0)
+            p_purch = purchased_by_src.get(provider.label, 0)
+            await tracker.finish(
+                provider,
+                "free_enrich",
+                status=STAGE_STATUS_DONE,
+                progress="100%",
+                rows_loaded=p_free,
+                details=(
+                    f"Пересчитано из локальных справочников: {p_free} строк "
+                    f"(всего в разделе: {free_stats['total']})"
+                ),
+            )
+            await tracker.finish(
+                provider,
+                "purchased_enrich",
+                status=STAGE_STATUS_DONE,
+                progress="100%",
+                rows_loaded=p_purch,
+                details=(
+                    f"Пересчитано из локальных справочников: {p_purch} строк "
+                    f"(всего в разделе: {purchased_stats['total']})"
+                ),
+            )
 
     await notify_numbering_block(
         pool,

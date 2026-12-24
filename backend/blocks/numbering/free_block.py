@@ -16,7 +16,12 @@ from blocks.numbering.config import (
     NUMBERING_MIGRATIONS_SCOPE,
     NUMBERING_SCHEMA,
 )
-from blocks.numbering.sync_service import collect_numbering_free
+from blocks.numbering.sync_service import (
+    REGISTERED_PROVIDERS,
+    collect_numbering_free,
+    make_provider_sync_action_id,
+    make_sync_provider_action_handler,
+)
 
 NUMBERING_NUMBERS_COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec(
@@ -151,7 +156,23 @@ NUMBERING_FREE_BLOCK = BlockDefinition(
             label="Обновить сейчас",
             description="Загрузить актуальный список свободных номеров со всех включённых источников",
         ),
+        *(
+            ActionSpec(
+                id=make_provider_sync_action_id(provider.id),
+                label=f"Загрузить {provider.label}",
+                description=f"Загрузить свободные номера только из источника {provider.label}",
+                run_in_worker=True,
+            )
+            for provider in REGISTERED_PROVIDERS
+        ),
     ),
+    action_handlers={
+        make_provider_sync_action_id(provider.id): make_sync_provider_action_handler(
+            provider.id,
+            scope="free",
+        )
+        for provider in REGISTERED_PROVIDERS
+    },
     collector=CollectorSpec(
         handler=collect_numbering_free,
         interval_seconds=21_600.0,

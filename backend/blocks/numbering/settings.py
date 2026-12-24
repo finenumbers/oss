@@ -10,8 +10,14 @@ from blocks.numbering.providers.runexis import (
     RUNEXIS_DEFAULT_URL,
     check_runexis_connection,
 )
+from blocks.numbering.providers.uis import (
+    UIS_DEFAULT_URL,
+    UIS_DOCS_URL,
+    check_uis_connection,
+)
 
 _RUNEXIS_SECTION = "Авторизация в Runexis (DID API)"
+_UIS_SECTION = "Авторизация в UIS (Data API)"
 
 NUMBERING_SETTINGS = GroupSettingsSpec(
     group_id=NUMBERING_GROUP_ID,
@@ -86,6 +92,54 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             section=_RUNEXIS_SECTION,
             layout="checkbox_inline",
         ),
+        SettingFieldSpec(
+            key="uis_enabled",
+            label="Включить загрузку нумерации из UIS",
+            type="boolean",
+            default=True,
+            description="Отключите, если нужно временно пропустить UIS при общей синхронизации.",
+            section=_UIS_SECTION,
+            section_url=UIS_DOCS_URL,
+            section_description=(
+                "Подключение к UIS Data API v2.0 (JSON-RPC 2.0) строго в режиме чтения "
+                "(get.account, get.available_virtual_numbers, get.virtual_numbers). "
+                "Внешний IP сервера должен быть добавлен в белый список API в личном кабинете UIS."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="uis_api_url",
+            label="URL API UIS",
+            type="url",
+            default=UIS_DEFAULT_URL,
+            placeholder=UIS_DEFAULT_URL,
+            description=(
+                "Адрес эндпоинта UIS Data API (по умолчанию https://dataapi.uiscom.ru/v2.0). "
+                "При отсутствии версии в пути автоматически добавляется /v2.0."
+            ),
+            section=_UIS_SECTION,
+        ),
+        SettingFieldSpec(
+            key="uis_access_token",
+            label="API-ключ (access_token)",
+            type="password",
+            secret=True,
+            placeholder="Введите API-ключ UIS",
+            description=(
+                "Постоянный API-ключ клиентского аккаунта UIS (хранится в зашифрованном виде). "
+                "Достаточно права «Управление номерами: просмотр» (number_management: select)."
+            ),
+            section=_UIS_SECTION,
+        ),
+        SettingFieldSpec(
+            key="uis_verify_ssl",
+            label="Проверять SSL-сертификат (TLS)",
+            type="boolean",
+            default=True,
+            description="Рекомендуется держать включённым для работы с https://dataapi.uiscom.ru/v2.0.",
+            section=_UIS_SECTION,
+            layout="checkbox_inline",
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -96,6 +150,16 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             description=(
                 "Проверяет авторизацию в Runexis DID API, список проектов/тарифов и доступность "
                 "методов загрузки свободных и купленных номеров."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="uis_data_api",
+            section=_UIS_SECTION,
+            handler=check_uis_connection,
+            label="Проверить связь",
+            description=(
+                "Проверяет API-ключ и IP-доступ в UIS Data API (get.account), количество доступных "
+                "свободных и подключённых номеров, а также остаток лимитов запросов."
             ),
         ),
     ),

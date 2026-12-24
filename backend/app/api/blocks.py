@@ -136,12 +136,16 @@ async def execute_block_action(
         return {"status": "ok", "mode": "direct", "result": result}
 
     # Enqueue asynchronous command for isolated worker process
-    deduplicate = action_id in (
-        "sync_now",
-        "recalculate",
-        "sync_all",
-        "sync_free",
-        "sync_purchased",
+    deduplicate = (
+        action_id
+        in (
+            "sync_now",
+            "recalculate",
+            "sync_all",
+            "sync_free",
+            "sync_purchased",
+        )
+        or action_id.startswith("sync_provider_")
     )
     cmd_id, deduplicated = await db.enqueue_worker_command_ex(
         block.id,

@@ -24,10 +24,13 @@ from blocks.numbering.config import (
     VIEW_SYNC_STAGES,
 )
 from blocks.numbering.sync_service import (
+    REGISTERED_PROVIDERS,
     handle_recalculate_enrichment_action,
     handle_sync_all_action,
     handle_sync_free_action,
     handle_sync_purchased_action,
+    make_provider_sync_action_id,
+    make_sync_provider_action_handler,
     startup_seed_numbering_sync_stages,
 )
 
@@ -188,6 +191,15 @@ NUMBERING_SYNC_BLOCK = BlockDefinition(
             description="Выполнить загрузку и разбор купленных номеров по всем включённым источникам",
             run_in_worker=True,
         ),
+        *(
+            ActionSpec(
+                id=make_provider_sync_action_id(provider.id),
+                label=f"Загрузить {provider.label}",
+                description=f"Загрузить свободные и купленные номера только из источника {provider.label}",
+                run_in_worker=True,
+            )
+            for provider in REGISTERED_PROVIDERS
+        ),
         ActionSpec(
             id="recalculate",
             label="Пересчитать разбор",
@@ -199,6 +211,13 @@ NUMBERING_SYNC_BLOCK = BlockDefinition(
         "sync_all": handle_sync_all_action,
         "sync_free": handle_sync_free_action,
         "sync_purchased": handle_sync_purchased_action,
+        **{
+            make_provider_sync_action_id(provider.id): make_sync_provider_action_handler(
+                provider.id,
+                scope="all",
+            )
+            for provider in REGISTERED_PROVIDERS
+        },
         "recalculate": handle_recalculate_enrichment_action,
     },
     startup_hook=startup_seed_numbering_sync_stages,

@@ -16,7 +16,12 @@ from blocks.numbering.config import (
     NUMBERING_SCHEMA,
 )
 from blocks.numbering.free_block import NUMBERING_NUMBERS_COLUMNS
-from blocks.numbering.sync_service import collect_numbering_purchased
+from blocks.numbering.sync_service import (
+    REGISTERED_PROVIDERS,
+    collect_numbering_purchased,
+    make_provider_sync_action_id,
+    make_sync_provider_action_handler,
+)
 
 NUMBERING_PURCHASED_BLOCK = BlockDefinition(
     id=NUMBERING_PURCHASED_BLOCK_ID,
@@ -43,7 +48,23 @@ NUMBERING_PURCHASED_BLOCK = BlockDefinition(
             label="Обновить сейчас",
             description="Загрузить актуальный список купленных номеров со всех включённых источников",
         ),
+        *(
+            ActionSpec(
+                id=make_provider_sync_action_id(provider.id),
+                label=f"Загрузить {provider.label}",
+                description=f"Загрузить купленные номера только из источника {provider.label}",
+                run_in_worker=True,
+            )
+            for provider in REGISTERED_PROVIDERS
+        ),
     ),
+    action_handlers={
+        make_provider_sync_action_id(provider.id): make_sync_provider_action_handler(
+            provider.id,
+            scope="purchased",
+        )
+        for provider in REGISTERED_PROVIDERS
+    },
     collector=CollectorSpec(
         handler=collect_numbering_purchased,
         interval_seconds=3_600.0,
