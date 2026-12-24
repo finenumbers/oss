@@ -24,6 +24,7 @@ from blocks.numbering.config import (
     NUMBERING_SYNC_BLOCK_ID,
     STAGE_STATUS_DONE,
     STAGE_STATUS_ERROR,
+    STAGE_STATUS_IDLE,
     STAGE_STATUS_RUNNING,
     STAGE_STATUS_SKIPPED,
     VIEW_SYNC_HISTORY,
@@ -4430,5 +4431,118 @@ async def test_wave3_single_final_sse_live_reenrich_and_stable_stage_order(
     for i in range(0, 25, 5):
         group_stages = [r["stage"] for r in rows[i : i + 5]]
         assert [s.split(".", 1)[0] for s in group_stages] == ["1", "2", "3", "4", "5"]
+
+
+@pytest.mark.asyncio
+async def test_sync_resets_target_monitoring_stages_to_idle_on_start(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    _client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    snapshots: dict[str, dict[str, dict[str, Any]]] = {}
+
+    class _InspectingProvider:
+        def __init__(self, pid: str, label: str, num: str, *, snapshot_key: str | None = None) -> None:
+            self.id = pid
+            self.label = label
+            self._num = num
+            self._snapshot_key = snapshot_key
+
+        def is_configured(self, _raw: Any) -> tuple[bool, str]:
+            return True, "OK"
+
+        async def open_session(self, _raw: Any, _cb: Any) -> tuple[dict[str, Any], str]:
+            if self._snapshot_key is not None:
+                async with pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        "SELECT stage_id, status, progress, rows_loaded, started_at, finished_at, duration_sec, details "
+                        "FROM block_numbering.sync_stages WHERE stage_id LIKE 'rst_%'"
+                    )
+                snapshots[self._snapshot_key] = {str(r["stage_id"]): dict(r) for r in rows}
+            return {}, "ok"
+
+        async def fetch_free_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            return ProviderFetchResult(items=[RawNumberItem(full_number=self._num)], details="ok")
+
+        async def fetch_purchased_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            return ProviderFetchResult(items=[RawNumberItem(full_number=self._num)], details="ok")
+
+        async def close_session(self, _s: Any) -> None:
+            return None
+
+    # 1. Initial full run populates all 10 stages (both providers) as Выполнено
+    p1 = _InspectingProvider("rst_a", "ResetA", "74956000001")
+    p2 = _InspectingProvider("rst_b", "ResetB", "74956000002")
+    res1 = await run_numbering_sync(pool, scope="all", providers=(p1, p2))
+    assert res1["errors"] == []
+
+    # 2. Second full run ("sync_all"): while rst_a is in auth, rst_b's all 5 stages and rst_a's remaining stages are reset to Ожидание
+    p1_snap = _InspectingProvider("rst_a", "ResetA", "74956000001", snapshot_key="full_run")
+    res2 = await run_numbering_sync(pool, scope="all", providers=(p1_snap, p2))
+    assert res2["errors"] == []
+
+    snap_full = snapshots["full_run"]
+    assert snap_full["rst_a:01_auth"]["status"] == STAGE_STATUS_RUNNING
+    for sid in (
+        "rst_a:02_free_fetch",
+        "rst_a:03_free_enrich",
+        "rst_a:04_purchased_fetch",
+        "rst_a:05_purchased_enrich",
+        "rst_b:01_auth",
+        "rst_b:02_free_fetch",
+        "rst_b:03_free_enrich",
+        "rst_b:04_purchased_fetch",
+        "rst_b:05_purchased_enrich",
+    ):
+        row = snap_full[sid]
+        assert row["status"] == STAGE_STATUS_IDLE
+        assert row["progress"] is None
+        assert row["rows_loaded"] is None
+        assert row["started_at"] is None
+        assert row["finished_at"] is None
+        assert row["duration_sec"] is None
+
+    # 3. Single-provider run (provider_ids=("rst_a",)): resets ONLY rst_a; rst_b stays Выполнено with rows_loaded=1
+    p1_single = _InspectingProvider("rst_a", "ResetA", "74956000001", snapshot_key="single_provider")
+    res3 = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=(p1_single, p2),
+        provider_ids=("rst_a",),
+    )
+    assert res3["errors"] == []
+
+    snap_single = snapshots["single_provider"]
+    assert snap_single["rst_a:01_auth"]["status"] == STAGE_STATUS_RUNNING
+    assert snap_single["rst_a:02_free_fetch"]["status"] == STAGE_STATUS_IDLE
+    assert snap_single["rst_a:05_purchased_enrich"]["status"] == STAGE_STATUS_IDLE
+    for sid in (
+        "rst_b:01_auth",
+        "rst_b:02_free_fetch",
+        "rst_b:03_free_enrich",
+        "rst_b:04_purchased_fetch",
+        "rst_b:05_purchased_enrich",
+    ):
+        assert snap_single[sid]["status"] == STAGE_STATUS_DONE
+    assert snap_single["rst_b:03_free_enrich"]["rows_loaded"] == 1
+
+    # 4. Scope-limited run (scope="free", provider_ids=("rst_a",)): resets only stages 1-3, leaves 4-5 Выполнено
+    p1_free = _InspectingProvider("rst_a", "ResetA", "74956000001", snapshot_key="free_only")
+    res4 = await run_numbering_sync(
+        pool,
+        scope="free",
+        providers=(p1_free, p2),
+        provider_ids=("rst_a",),
+    )
+    assert res4["errors"] == []
+
+    snap_free = snapshots["free_only"]
+    assert snap_free["rst_a:01_auth"]["status"] == STAGE_STATUS_RUNNING
+    assert snap_free["rst_a:02_free_fetch"]["status"] == STAGE_STATUS_IDLE
+    assert snap_free["rst_a:03_free_enrich"]["status"] == STAGE_STATUS_IDLE
+    assert snap_free["rst_a:04_purchased_fetch"]["status"] == STAGE_STATUS_DONE
+    assert snap_free["rst_a:05_purchased_enrich"]["status"] == STAGE_STATUS_DONE
+
 
 

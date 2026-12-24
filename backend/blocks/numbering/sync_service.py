@@ -540,6 +540,44 @@ class _StageTracker:
         if emit_notify:
             await self._emit_sync_board_notify(sync_status="running")
 
+    async def reset_stages(
+        self,
+        providers: Sequence[NumberingProvider],
+        stage_keys: Sequence[str],
+        *,
+        details: str = "В очереди на синхронизацию",
+        emit_notify: bool = True,
+    ) -> int:
+        """Reset monitoring rows in `sync_stages` for the selected providers/stages to `Ожидание`."""
+        stage_ids = [
+            make_stage_id(provider.id, skey)
+            for provider in providers
+            for skey in stage_keys
+        ]
+        if not stage_ids:
+            return 0
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                UPDATE {NUMBERING_SCHEMA}.sync_stages
+                SET status = $2,
+                    progress = NULL,
+                    rows_loaded = NULL,
+                    started_at = NULL,
+                    finished_at = NULL,
+                    duration_sec = NULL,
+                    details = $3
+                WHERE stage_id = ANY($1::text[])
+                RETURNING stage_id
+                """,
+                stage_ids,
+                STAGE_STATUS_IDLE,
+                details,
+            )
+        if emit_notify:
+            await self._emit_sync_board_notify(sync_status="running")
+        return len(rows)
+
     async def _emit_sync_board_notify(self, *, sync_status: str = "ok") -> None:
         async with self.pool.acquire() as conn:
             stage_count = int(
@@ -584,6 +622,7 @@ async def run_numbering_sync(
 
         run_id = uuid.uuid4().hex[:12]
         tracker = _StageTracker(pool, run_id)
+        await tracker.reset_stages(target_providers, _stage_keys_for_scope(scope))
 
         errors: list[str] = []
         free_errors: list[str] = []
@@ -1005,6 +1044,12 @@ async def reenrich_all_numbering_tables(
 
         try:
             if providers:
+                await tracker.reset_stages(
+                    providers,
+                    ("purchased_enrich",),
+                    details="В очереди на пересчёт",
+                    emit_notify=False,
+                )
                 active_batch_stage = "free_enrich"
                 for provider in providers:
                     await tracker.start(
