@@ -23,8 +23,12 @@ from blocks.numbering.config import (
     VIEW_SYNC_HISTORY,
     VIEW_SYNC_STAGES,
 )
-from blocks.numbering.enrichment import match_mintsifry_ranges_sweep
-from blocks.numbering.providers.base import normalize_ru_phone, to_decimal_price
+from blocks.numbering.enrichment import (
+    match_mintsifry_ranges_sweep,
+    reenrich_numbering_table,
+    replace_provider_numbers_in_db,
+)
+from blocks.numbering.providers.base import RawNumberItem, normalize_ru_phone, to_decimal_price
 from blocks.numbering.providers.exolve import (
     EXOLVE_DEFAULT_URL,
     EXOLVE_PROVIDER_ID,
@@ -597,6 +601,9 @@ async def numbering_app() -> tuple[AsyncClient, Any]:
                         (code, range_from, range_to, full_from, full_to, capacity, operator, gar_territory, inn, source_file)
                     VALUES
                         ('495', '0000000', '9999999', 4950000000, 4959999999, 10000000, 'ООО Тест Телеком', 'г. Москва', '7700000001', 'ABC-4xx'),
+                        ('800', '0000000', '9999999', 8000000000, 8009999999, 10000000, 'ООО Тест 800', 'Российская Федерация', '7700000003', 'ABC-8xx'),
+                        ('804', '0000000', '9999999', 8040000000, 8049999999, 10000000, 'ООО Тест 804', 'Российская Федерация', '7700000004', 'ABC-8xx'),
+                        ('812', '0000000', '9999999', 8120000000, 8129999999, 10000000, 'ООО Тест СПб', 'г. Санкт-Петербург', '7800000005', 'ABC-8xx'),
                         ('901', '0000000', '9999999', 9010000000, 9019999999, 10000000, 'ООО Тест Мобайл', 'г. Москва и область', '7700000002', 'DEF-9xx')
                     """
                 )
@@ -2911,3 +2918,112 @@ async def test_numbering_multi_provider_sipout_isolation_and_per_source_actions(
         body2 = r2.json()
         assert body2["command_id"] == body1["command_id"]
         assert body2["deduplicated"] is True
+
+
+@pytest.mark.asyncio
+async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile_region_from_geography(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    """Verify exact Mintsifry operator filtering on free_numbers and mobile region = geography."""
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO block_variables.tariffs
+                (direction, region, abc, digits, numbering, tariff_type, price)
+            VALUES
+                ('Мобильные РФ', 'Российская Федерация', '79', '11', 7, 'Мобильный', 1.80)
+            """
+        )
+        # Narrow exact range in code 920: [9201000000, 9201000002]
+        await conn.execute(
+            """
+            INSERT INTO block_directories.numbering_resource
+                (code, range_from, range_to, full_from, full_to, capacity, operator, gar_territory, inn, source_file)
+            VALUES
+                ('920', '1000000', '1000002', 9201000000, 9201000002, 3, 'ООО Точный Мобайл', 'Краснодарский край', '2300000001', 'DEF-9xx')
+            """
+        )
+
+    # 1. Free numbers load: exact boundaries kept; off-by-one and unlisted code 7470 dropped
+    free_items = [
+        RawNumberItem("74951112233", Decimal("100.00"), Decimal("200.00")),  # Moscow ABC (valid)
+        RawNumberItem("79201000000", Decimal("0.00"), Decimal("222.00")),  # exact full_from (valid, Мобильные РФ)
+        RawNumberItem("79201000002", Decimal("0.00"), Decimal("222.00")),  # exact full_to (valid, Мобильные РФ)
+        RawNumberItem("79200999999", Decimal("0.00"), Decimal("222.00")),  # full_from - 1 -> DROP
+        RawNumberItem("79201000003", Decimal("0.00"), Decimal("222.00")),  # full_to + 1 -> DROP
+        RawNumberItem("74701112233", Decimal("600.00"), Decimal("155.00")),  # unlisted code -> DROP
+    ]
+    free_stats = await replace_provider_numbers_in_db(
+        pool,
+        table_name="free_numbers",
+        source_label="SipOut",
+        items=free_items,
+    )
+    assert free_stats["saved"] == 3
+    assert free_stats["total"] == 3
+    assert free_stats["dropped_no_operator"] == 3
+
+    free_q = await client.post(f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows", json={})
+    assert free_q.status_code == 200
+    free_by_full = {r["sort_key"].rsplit("|", 1)[-1]: r for r in free_q.json()["rows"]}
+    assert set(free_by_full.keys()) == {"74951112233", "79201000000", "79201000002"}
+    assert free_by_full["74951112233"]["city"] == "Москва"
+    assert free_by_full["74951112233"]["region"] == "Москва"
+    assert free_by_full["79201000000"]["city"] == "Мобильные РФ"
+    assert free_by_full["79201000000"]["geography"] == "Краснодарский край"
+    assert free_by_full["79201000000"]["region"] == "Краснодарский край"
+
+    # 2. Purchased numbers: unlisted operator is NOT deleted; Мобильные РФ still gets region = geography
+    purch_items = [
+        RawNumberItem("79201000001", None, None),  # in Mintsifry -> Мобильные РФ, region=Краснодарский край
+        RawNumberItem("74709998877", None, None),  # unlisted -> preserved in purchased_numbers
+    ]
+    purch_stats = await replace_provider_numbers_in_db(
+        pool,
+        table_name="purchased_numbers",
+        source_label="SipOut",
+        items=purch_items,
+    )
+    assert purch_stats["saved"] == 2
+    assert purch_stats["dropped_no_operator"] == 0
+
+    purch_q = await client.post(f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows", json={})
+    assert purch_q.status_code == 200
+    purch_by_full = {r["sort_key"].rsplit("|", 1)[-1]: r for r in purch_q.json()["rows"]}
+    assert set(purch_by_full.keys()) == {"79201000001", "74709998877"}
+    assert purch_by_full["79201000001"]["city"] == "Мобильные РФ"
+    assert purch_by_full["79201000001"]["region"] == "Краснодарский край"
+
+    # 3. Re-enrich removes rows from free_numbers if Mintsifry range shrinks/disappears
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE block_directories.numbering_resource
+            SET full_to = 9201000001, range_to = '1000001'
+            WHERE code = '920'
+            """
+        )
+    reenrich_free = await reenrich_numbering_table(pool, table_name="free_numbers")
+    assert reenrich_free["total"] == 2
+    assert reenrich_free["dropped_no_operator"] == 1
+    assert reenrich_free["dropped_by_source"] == {"SipOut": 1}
+
+    free_after_q = await client.post(f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows", json={})
+    assert {
+        r["sort_key"].rsplit("|", 1)[-1] for r in free_after_q.json()["rows"]
+    } == {"74951112233", "79201000000"}
+
+    # 4. Empty Mintsifry registry MUST NOT wipe free_numbers
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_directories.numbering_resource")
+    empty_nr_stats = await replace_provider_numbers_in_db(
+        pool,
+        table_name="free_numbers",
+        source_label="SipOut",
+        items=[RawNumberItem("74701112233", Decimal("600.00"), Decimal("155.00"))],
+    )
+    assert empty_nr_stats["saved"] == 1
+    assert empty_nr_stats["dropped_no_operator"] == 0

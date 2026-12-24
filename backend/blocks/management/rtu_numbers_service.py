@@ -18,6 +18,7 @@ _RTU_NUMBERS_LOCK_KEY = "block_management.rtu_numbers"
 _RU_11_RE = re.compile(r"^7\d{10}$")
 _DIGITS_ONLY_RE = re.compile(r"^\d+$")
 _NON_DIGITS_RE = re.compile(r"\D+")
+_MOBILE_RF_CITY_KEY = "мобильные рф"
 
 _COPY_COLUMNS: tuple[str, ...] = (
     "sort_key",
@@ -112,6 +113,19 @@ def resolve_tariff_city_region(
     if clean_dir is not None:
         return None, clean_dir
     return None, None
+
+
+def resolve_effective_region(
+    city: str | None,
+    region: str | None,
+    geography: str | None,
+) -> str | None:
+    """For numbers with Город = 'Мобильные РФ', populate Регион from Mintsifry География."""
+    if (city or "").strip().casefold() == _MOBILE_RF_CITY_KEY:
+        clean_geo = (geography or "").strip()
+        if clean_geo:
+            return clean_geo
+    return region
 
 
 def format_abc_and_local(
@@ -375,6 +389,7 @@ async def rebuild_rtu_numbers(pool: asyncpg.Pool) -> dict[str, int]:
                 if _RU_11_RE.match(full_number):
                     operator, geography = nr_by_n10.get(full_number[1:], (None, None))
 
+                region = resolve_effective_region(city, region, geography)
                 status = "Активно" if bool(eq["enabled"]) else "Неактивно"
                 sort_key = f"{abc_formatted or ''}|{local_digits or full_number}|{eq_id:010d}"
 

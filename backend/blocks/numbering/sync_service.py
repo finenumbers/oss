@@ -507,13 +507,22 @@ async def run_numbering_sync(
                     )
                     free_total = stats["total"]
                     free_updated = True
+                    dropped_no_op = int(stats.get("dropped_no_operator") or 0)
+                    dropped_note = (
+                        f"удалено без оператора Минцифры: {dropped_no_op}; "
+                        if dropped_no_op > 0
+                        else ""
+                    )
                     await tracker.finish(
                         provider,
                         "free_enrich",
                         status=STAGE_STATUS_DONE,
                         progress="100%",
                         rows_loaded=stats["saved"],
-                        details=f"Сохранено: {stats['saved']} (всего в разделе: {stats['total']})",
+                        details=(
+                            f"Сохранено: {stats['saved']} "
+                            f"({dropped_note}всего в разделе: {stats['total']})"
+                        ),
                     )
                     await notify_numbering_block(
                         pool,
@@ -771,9 +780,16 @@ async def reenrich_all_numbering_tables(
                     f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.purchased_numbers GROUP BY source"
                 )
             }
+        dropped_by_source = free_stats.get("dropped_by_source") or {}
         for provider in providers:
             p_free = free_by_src.get(provider.label, 0)
             p_purch = purchased_by_src.get(provider.label, 0)
+            p_dropped = int(dropped_by_source.get(provider.label, 0))
+            dropped_note = (
+                f"удалено без оператора Минцифры: {p_dropped}; "
+                if p_dropped > 0
+                else ""
+            )
             await tracker.finish(
                 provider,
                 "free_enrich",
@@ -782,7 +798,7 @@ async def reenrich_all_numbering_tables(
                 rows_loaded=p_free,
                 details=(
                     f"Пересчитано из локальных справочников: {p_free} строк "
-                    f"(всего в разделе: {free_stats['total']})"
+                    f"({dropped_note}всего в разделе: {free_stats['total']})"
                 ),
             )
             await tracker.finish(

@@ -16,6 +16,7 @@ from blocks.management.rtu_numbers_service import (
     format_abc_and_local,
     format_local_number_dashes,
     map_tariff_type_to_mask_category,
+    resolve_effective_region,
     resolve_tariff_city_region,
 )
 from blocks.rtu.equipment_collector import load_rtu_equipment_into_db
@@ -104,6 +105,22 @@ def test_management_rtu_numbers_pure_helpers() -> None:
     assert resolve_tariff_city_region("Новосибирская область", None) == (
         None,
         "Новосибирская область",
+    )
+    assert (
+        resolve_effective_region("Мобильные РФ", "Российская Федерация", "Новосибирская область")
+        == "Новосибирская область"
+    )
+    assert (
+        resolve_effective_region("  мобильные рф ", "Российская Федерация", "  г. Москва  ")
+        == "г. Москва"
+    )
+    assert (
+        resolve_effective_region("Мобильные РФ", "Российская Федерация", None)
+        == "Российская Федерация"
+    )
+    assert (
+        resolve_effective_region("г. Новосибирск", "Новосибирская область", "Другая география")
+        == "Новосибирская область"
     )
 
     assert MANAGEMENT_RTU_NUMBERS_BLOCK.group_id == "management"
@@ -382,9 +399,10 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert rows[4]["premium_price"] == 5000
     assert rows[4]["operator"] == "ООО ТестОператор-4"
 
-    # 7-digit Мобильный
+    # 7-digit Мобильный (Город = Мобильные РФ -> Регион заполняется из Географии)
     assert rows[5]["city"] == "Мобильные РФ"
-    assert rows[5]["region"] == "Российская Федерация"
+    assert rows[5]["geography"] == "Новосибирская область"
+    assert rows[5]["region"] == "Новосибирская область"
     assert rows[5]["operator"] == "ООО ТестОператор-5"
 
     # 7. Verify XLSX export works

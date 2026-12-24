@@ -16,6 +16,7 @@ from blocks.management.rtu_numbers_service import (
     lookup_mask_pricing,
     map_tariff_type_to_mask_category,
     match_tariff_prefix,
+    resolve_effective_region,
     resolve_tariff_city_region,
 )
 from blocks.numbering.config import NUMBERING_SCHEMA
@@ -47,6 +48,8 @@ _COPY_COLUMNS: tuple[str, ...] = (
     "geography",
 )
 
+_OPERATOR_COL_IDX = _COPY_COLUMNS.index("operator")
+_SOURCE_COL_IDX = _COPY_COLUMNS.index("source")
 _COPY_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _COPY_COLUMNS)
 
 
@@ -99,6 +102,7 @@ async def _load_reference_indexes(
     list[tuple[int, dict[str, Mapping[str, Any]]]],
     dict[tuple[int, str, str, str], tuple[str | None, str | None, int | None]],
     dict[str, tuple[str | None, str | None]],
+    bool,
 ]:
     """Load Tariffs, Masks, and O(N + M) Mintsifry Numbering lookups for a set of full numbers."""
     has_tariffs = await conn.fetchval("SELECT to_regclass('block_variables.tariffs') IS NOT NULL")
@@ -128,10 +132,24 @@ async def _load_reference_indexes(
     )
 
     nr_by_n10: dict[str, tuple[str | None, str | None]] = {}
+    mintsifry_has_rows = False
     has_nr = await conn.fetchval(
         "SELECT to_regclass('block_directories.numbering_resource') IS NOT NULL"
     )
-    if has_nr and full_numbers:
+    if has_nr:
+        mintsifry_has_rows = bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM block_directories.numbering_resource
+                    WHERE NULLIF(BTRIM(operator), '') IS NOT NULL
+                    LIMIT 1
+                )
+                """
+            )
+        )
+    if mintsifry_has_rows and full_numbers:
         unique_n10_ints = sorted({int(num[1:]) for num in full_numbers if _RU_11_RE.match(num)})
         if unique_n10_ints:
             codes = sorted({f"{n:010d}"[:3] for n in unique_n10_ints})
@@ -152,6 +170,7 @@ async def _load_reference_indexes(
                 WHERE code = ANY($1::text[])
                   AND full_from <= $2
                   AND full_to >= $3
+                  AND NULLIF(BTRIM(operator), '') IS NOT NULL
                 ORDER BY full_from ASC, (full_to - full_from) ASC, id ASC
                 """,
                 codes,
@@ -180,7 +199,7 @@ async def _load_reference_indexes(
                     f"Справочник Минцифры: сопоставлено {len(nr_by_n10)} из {len(unique_n10_ints)}",
                 )
 
-    return build_tariff_prefix_index(tariff_rows), build_masks_index(mask_rows), nr_by_n10
+    return build_tariff_prefix_index(tariff_rows), build_masks_index(mask_rows), nr_by_n10, mintsifry_has_rows
 
 
 def enrich_single_number(
@@ -229,6 +248,7 @@ def enrich_single_number(
     if _RU_11_RE.match(full_number):
         operator, geography = nr_by_n10.get(full_number[1:], (None, None))
 
+    region = resolve_effective_region(city, region, geography)
     sort_key = f"{abc_formatted or ''}|{local_digits or full_number}|{source}|{full_number}"
     return (
         sort_key,
@@ -278,23 +298,32 @@ async def replace_provider_numbers_in_db(
             f"SELECT to_regclass('{NUMBERING_SCHEMA}.{table_name}') IS NOT NULL"
         )
         if not has_table:
-            return {"saved": 0, "total": 0}
+            return {"saved": 0, "total": 0, "dropped_no_operator": 0}
 
         if on_progress is not None:
             await on_progress("10%", len(unique_items), "Загрузка справочников Тарификации, Масок и Минцифры…")
 
-        tariffs_index, masks_index, nr_by_n10 = await _load_reference_indexes(
+        tariffs_index, masks_index, nr_by_n10, mintsifry_has_rows = await _load_reference_indexes(
             conn,
             [it.full_number for it in unique_items],
             on_progress=on_progress,
         )
 
+        drop_missing_operator = table_name == "free_numbers" and mintsifry_has_rows
+        if table_name == "free_numbers" and not mintsifry_has_rows and unique_items:
+            logger.warning(
+                "block_directories.numbering_resource is empty; skipping missing-operator filter for %s (source=%r)",
+                table_name,
+                source_label,
+            )
+
         records: list[tuple[Any, ...]] = []
+        dropped_no_operator = 0
         total_items = len(unique_items)
         for start in range(0, total_items, _ENRICH_YIELD_BATCH):
             chunk = unique_items[start : start + _ENRICH_YIELD_BATCH]
-            records.extend(
-                enrich_single_number(
+            for it in chunk:
+                rec = enrich_single_number(
                     source=source_label,
                     full_number=it.full_number,
                     purchase_price=it.purchase_price,
@@ -303,8 +332,10 @@ async def replace_provider_numbers_in_db(
                     masks_index=masks_index,
                     nr_by_n10=nr_by_n10,
                 )
-                for it in chunk
-            )
+                if drop_missing_operator and not rec[_OPERATOR_COL_IDX]:
+                    dropped_no_operator += 1
+                    continue
+                records.append(rec)
             done = min(start + len(chunk), total_items)
             if on_progress is not None:
                 pct = 30 + int(round((done / max(1, total_items)) * 55))
@@ -369,14 +400,19 @@ async def replace_provider_numbers_in_db(
         await conn.execute(f"ANALYZE {NUMBERING_SCHEMA}.{table_name}")
 
     logger.info(
-        "Replaced %s rows in %s.%s for source=%r (table total=%d)",
+        "Replaced %s rows in %s.%s for source=%r (dropped_no_operator=%d, table total=%d)",
         len(records),
         NUMBERING_SCHEMA,
         table_name,
         source_label,
+        dropped_no_operator,
         total,
     )
-    return {"saved": len(records), "total": total}
+    return {
+        "saved": len(records),
+        "total": total,
+        "dropped_no_operator": dropped_no_operator,
+    }
 
 
 async def reenrich_numbering_table(
@@ -384,7 +420,7 @@ async def reenrich_numbering_table(
     *,
     table_name: str,
     on_progress: ProgressCallback | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Re-run enrichment on all existing rows in `block_numbering.{table_name}` without calling external APIs."""
     if table_name not in _ALLOWED_TABLES:
         raise ValueError(f"Unsupported numbering table: {table_name!r}")
@@ -394,7 +430,7 @@ async def reenrich_numbering_table(
             f"SELECT to_regclass('{NUMBERING_SCHEMA}.{table_name}') IS NOT NULL"
         )
         if not has_table:
-            return {"total": 0}
+            return {"total": 0, "dropped_no_operator": 0, "dropped_by_source": {}}
 
         existing = await conn.fetch(
             f"""
@@ -404,16 +440,25 @@ async def reenrich_numbering_table(
             """
         )
         if not existing:
-            return {"total": 0}
+            return {"total": 0, "dropped_no_operator": 0, "dropped_by_source": {}}
 
-        tariffs_index, masks_index, nr_by_n10 = await _load_reference_indexes(
+        tariffs_index, masks_index, nr_by_n10, mintsifry_has_rows = await _load_reference_indexes(
             conn,
             [str(r["full_number"]) for r in existing],
             on_progress=on_progress,
         )
 
+        drop_missing_operator = table_name == "free_numbers" and mintsifry_has_rows
+        if table_name == "free_numbers" and not mintsifry_has_rows:
+            logger.warning(
+                "block_directories.numbering_resource is empty; skipping missing-operator filter during reenrich of %s",
+                table_name,
+            )
+
         # Deduplicate by sort_key in case tariff numbering changed
         records_by_key: dict[str, tuple[Any, ...]] = {}
+        dropped_no_operator = 0
+        dropped_by_source: dict[str, int] = {}
         total_existing = len(existing)
         for start in range(0, total_existing, _ENRICH_YIELD_BATCH):
             for row in existing[start : start + _ENRICH_YIELD_BATCH]:
@@ -426,6 +471,11 @@ async def reenrich_numbering_table(
                     masks_index=masks_index,
                     nr_by_n10=nr_by_n10,
                 )
+                if drop_missing_operator and not rec[_OPERATOR_COL_IDX]:
+                    dropped_no_operator += 1
+                    src_key = str(rec[_SOURCE_COL_IDX])
+                    dropped_by_source[src_key] = dropped_by_source.get(src_key, 0) + 1
+                    continue
                 records_by_key[str(rec[0])] = rec
             await asyncio.sleep(0)
         records = list(records_by_key.values())
@@ -447,5 +497,15 @@ async def reenrich_numbering_table(
                     )
         await conn.execute(f"ANALYZE {NUMBERING_SCHEMA}.{table_name}")
 
-    logger.info("Re-enriched %s.%s: total=%d", NUMBERING_SCHEMA, table_name, len(records))
-    return {"total": len(records)}
+    logger.info(
+        "Re-enriched %s.%s: total=%d, dropped_no_operator=%d",
+        NUMBERING_SCHEMA,
+        table_name,
+        len(records),
+        dropped_no_operator,
+    )
+    return {
+        "total": len(records),
+        "dropped_no_operator": dropped_no_operator,
+        "dropped_by_source": dropped_by_source,
+    }
