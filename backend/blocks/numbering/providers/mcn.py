@@ -53,6 +53,7 @@ _ALLOWED_VPBX_GET_PATHS: frozenset[str] = frozenset(
 _SHOP_ADAPTIVE_LIMITS: tuple[int, ...] = (2_000, 1_000, 500, 200, 100, 50, 25)
 _SHOP_PAGINATION_CONCURRENCY = 2
 _VPBX_ADAPTIVE_LIMITS: tuple[int, ...] = (200, 100, 50)
+_CANDIDATE_SILENT_CAPS: frozenset[int] = frozenset({25, 50, 100, 200, 250, 500})
 _MAX_PAGES_SAFETY = 5_000
 _MAX_TAIL_DRIFT_PAGES = 5
 
@@ -280,15 +281,15 @@ class McnApiClient:
                     f"Ошибка HTTP MCN Telecom ({service} {clean_path}): {safe_exc}"
                 ) from None
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                if resp.status_code == 429:
+            if resp.status_code == 429:
+                if attempt < 2 and self._rate_limit_wait_cap > 0:
                     retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
                     wait_sec = float(retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
-                    wait_sec = min(max(0.5, wait_sec), max(0.0, self._rate_limit_wait_cap))
-                else:
-                    wait_sec = 1.0 * (attempt + 1)
-                if wait_sec > 0:
+                    wait_sec = min(max(0.5, wait_sec), self._rate_limit_wait_cap)
                     await asyncio.sleep(wait_sec)
+                    continue
+            elif resp.status_code in (502, 503, 504) and attempt < 2:
+                await asyncio.sleep(1.0 * (attempt + 1))
                 continue
 
             if 300 <= resp.status_code < 400:
@@ -693,11 +694,12 @@ class McnProvider:
                             "pageNumber": page_num,
                         },
                     )
-                if isinstance(payload, Mapping):
-                    raw_data = payload.get("numbers")
-                    rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
-                else:
-                    rows = []
+                if not isinstance(payload, Mapping):
+                    raise McnApiError(
+                        f"Неожиданный формат ответа /api/protected/showcase/numbers (стр. {page_num})."
+                    )
+                raw_data = payload.get("numbers")
+                rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
                 parsed, page_skipped, page_pos_setup = _parse_rows(rows)
                 pages_parsed[page_num] = (parsed, page_skipped, page_pos_setup, len(rows))
                 loaded_raw += len(rows)
@@ -741,7 +743,9 @@ class McnProvider:
                         },
                     )
                     if not isinstance(payload, Mapping):
-                        break
+                        raise McnApiError(
+                            f"Неожиданный формат ответа /api/protected/showcase/numbers (стр. {extra_page})."
+                        )
                     raw_data = payload.get("numbers")
                     rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
                     if not rows:
@@ -760,8 +764,12 @@ class McnProvider:
                         break
                     extra_page += 1
 
-        # Step 2B: Unknown totalNumbers -> sequential GET pagination with stale-page guard
-        elif first_rows and total_numbers <= 0 and len(first_rows) >= eff_limit:
+        # Step 2B: Unknown totalNumbers -> sequential GET pagination with silent-cap & stale-page guard
+        elif first_rows and total_numbers <= 0 and (
+            len(first_rows) >= eff_limit
+            or (0 < len(first_rows) < eff_limit and len(first_rows) in _CANDIDATE_SILENT_CAPS)
+        ):
+            probe_silent_cap = 0 < len(first_rows) < eff_limit and len(first_rows) in _CANDIDATE_SILENT_CAPS
             page_num = 2
             stale_pages = 0
             while page_num <= _MAX_PAGES_SAFETY:
@@ -774,11 +782,16 @@ class McnProvider:
                     },
                 )
                 if not isinstance(payload, Mapping):
-                    break
+                    raise McnApiError(
+                        f"Неожиданный формат ответа /api/protected/showcase/numbers (стр. {page_num})."
+                    )
                 raw_data = payload.get("numbers")
                 rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
                 if not rows:
                     break
+                if probe_silent_cap:
+                    eff_limit = len(first_rows)
+                    probe_silent_cap = False
 
                 parsed, page_skipped, page_pos_setup = _parse_rows(rows)
                 added = _merge_parsed(parsed, page_skipped, page_pos_setup)
@@ -835,7 +848,8 @@ class McnProvider:
         status_counts: Counter[str] = Counter()
         skipped_counts: Counter[str] = Counter()
 
-        def _collect(rows: list[Mapping[str, Any]]) -> None:
+        def _collect(rows: list[Mapping[str, Any]]) -> int:
+            before = len(items_by_number)
             for r in rows:
                 keep, status_label = _is_active_composite_did(r)
                 if not keep:
@@ -847,6 +861,7 @@ class McnProvider:
                     continue
                 status_counts[status_label] += 1
                 items_by_number[item.full_number] = item
+            return len(items_by_number) - before
 
         base_params: dict[str, Any] = {
             "type": "common",
@@ -907,14 +922,20 @@ class McnProvider:
                     f"Купленные MCN Telecom: получено {offset}",
                 )
 
-        # Step 2: Offset pagination
+        # Step 2: Offset pagination with silent-cap & stale-page guard
         page_num = 2
+        stale_pages = 0
+        probe_silent_cap = (
+            total_count <= 0
+            and 0 < len(first_rows) < eff_limit
+            and len(first_rows) in _CANDIDATE_SILENT_CAPS
+        )
         while (
             first_rows
             and page_num <= _MAX_PAGES_SAFETY
             and (
                 (total_count > 0 and offset < total_count)
-                or (total_count <= 0 and len(first_rows) >= eff_limit)
+                or (total_count <= 0 and (len(first_rows) >= eff_limit or probe_silent_cap))
             )
         ):
             payload = await session.client.vpbx_get(
@@ -922,14 +943,31 @@ class McnProvider:
                 {**base_params, "limit": eff_limit, "offset": offset},
             )
             if not isinstance(payload, Mapping):
-                break
+                raise McnApiError(
+                    f"Неожиданный формат ответа /api/protected/phone/composite-dids (стр. {page_num})."
+                )
             raw_data = payload.get("data")
             rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
             if not rows:
                 break
+            if probe_silent_cap:
+                eff_limit = len(first_rows)
+                probe_silent_cap = False
 
-            _collect(rows)
+            added = _collect(rows)
             offset += len(rows)
+
+            if total_count <= 0:
+                if added == 0:
+                    stale_pages += 1
+                    if stale_pages >= 2:
+                        logger.warning(
+                            "MCN phone/composite-dids returned 2 consecutive pages with 0 new numbers (page=%d); stopping.",
+                            page_num,
+                        )
+                        break
+                else:
+                    stale_pages = 0
 
             if on_progress is not None:
                 if total_count > 0:
@@ -1004,6 +1042,7 @@ async def check_mcn_connection(
                     raise
 
             purchased_total: int | str = "недоступно"
+            purchased_ok = False
             try:
                 dids_payload = await client.vpbx_get(
                     "/api/protected/phone/composite-dids",
@@ -1018,6 +1057,7 @@ async def check_mcn_connection(
                 if account_id is None and dids_account_id is not None:
                     account_id = dids_account_id
                 purchased_total = dids_total if dids_total is not None else 0
+                purchased_ok = True
             except McnApiError as exc:
                 if not vpbx_settings_ok:
                     raise
@@ -1025,6 +1065,7 @@ async def check_mcn_connection(
 
             ru_code: int | None = None
             free_total: int | str = "недоступно"
+            free_ok = False
             try:
                 countries_payload = await client.shop_get("/api/protected/showcase/countries")
                 ru_code, _ = _resolve_ru_country_code(countries_payload)
@@ -1041,6 +1082,7 @@ async def check_mcn_connection(
                         numbers_payload.get("totalNumbers"),
                         len(numbers_payload.get("numbers") or []),
                     )
+                    free_ok = True
             except McnApiError as exc:
                 free_total = f"ошибка (HTTP {exc.status_code or '?'})"
 
@@ -1050,6 +1092,22 @@ async def check_mcn_connection(
             if vpbx_total is not None:
                 acct_parts.append(f"ВАТС: {vpbx_total}")
             acct_text = f" {'; '.join(acct_parts)}." if acct_parts else ""
+
+            if not free_ok and not purchased_ok:
+                return ConnectionTestResult(
+                    ok=False,
+                    message=(
+                        f"Авторизация в MCN Telecom выполнена, но оба метода нумерации недоступны.{acct_text} "
+                        f"Свободных номеров (РФ): {free_total}; подключённых: {purchased_total}."
+                    ),
+                    details={
+                        "account_id": account_id,
+                        "vpbx_total": vpbx_total,
+                        "ru_country_code": ru_code,
+                        "free_total": free_total,
+                        "purchased_total": purchased_total,
+                    },
+                )
 
             return ConnectionTestResult(
                 ok=True,

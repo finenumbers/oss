@@ -31,6 +31,7 @@ from blocks.numbering.config import (
 )
 from blocks.numbering.enrichment import (
     MISSING_RTU_CLIENT_LABEL,
+    delete_provider_numbers_in_db,
     match_mintsifry_ranges_sweep,
     reenrich_numbering_table,
     refresh_purchased_clients_from_rtu,
@@ -111,7 +112,9 @@ from blocks.numbering.providers.uis import (
     check_uis_connection,
     normalize_uis_api_url,
 )
+from blocks.numbering.settings import NUMBERING_SETTINGS
 from blocks.numbering.sync_service import (
+    clear_disabled_providers,
     enqueue_numbering_reenrich_if_nonempty,
     recover_stale_numbering_sync_stages,
     reenrich_all_numbering_tables,
@@ -765,6 +768,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "sync_provider_exolve",
         "sync_provider_sipout",
         "recalculate",
+        "clear_disabled_providers",
     ]
 
     settings_resp = await client.get(f"/api/block-groups/{NUMBERING_GROUP_ID}/settings")
@@ -3901,4 +3905,530 @@ async def test_numbering_sync_lock_stale_recovery_and_cancellation(
         timeout=10.0,
     )
     assert after_cancel["free_total"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_clear_disabled_providers_action_and_db_cleanup(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    # Seed two providers (Runexis + UIS) into free_numbers and purchased_numbers
+    await replace_provider_numbers_in_db(
+        pool,
+        table_name="free_numbers",
+        source_label=RUNEXIS_PROVIDER_LABEL,
+        items=[RawNumberItem(full_number="74951112233", purchase_price=Decimal("500.00"))],
+    )
+    await replace_provider_numbers_in_db(
+        pool,
+        table_name="free_numbers",
+        source_label=UIS_PROVIDER_LABEL,
+        items=[RawNumberItem(full_number="74952223344", purchase_price=Decimal("600.00"))],
+    )
+    await replace_provider_numbers_in_db(
+        pool,
+        table_name="purchased_numbers",
+        source_label=RUNEXIS_PROVIDER_LABEL,
+        items=[RawNumberItem(full_number="74953334455")],
+    )
+    await replace_provider_numbers_in_db(
+        pool,
+        table_name="purchased_numbers",
+        source_label=UIS_PROVIDER_LABEL,
+        items=[RawNumberItem(full_number="74954445566")],
+    )
+
+    # Disable ONLY UIS in settings; Runexis stays enabled
+    await save_group_settings(
+        pool,
+        NUMBERING_SETTINGS,
+        {"runexis_enabled": True, "uis_enabled": False},
+    )
+
+    res = await clear_disabled_providers(pool)
+    assert res["disabled_providers"] == [UIS_PROVIDER_ID]
+    assert res["free_deleted"] == 1
+    assert res["purchased_deleted"] == 1
+    assert res["free_total"] == 1
+    assert res["purchased_total"] == 1
+
+    async with pool.acquire() as conn:
+        free_sources = [r["source"] for r in await conn.fetch("SELECT source FROM block_numbering.free_numbers")]
+        purch_sources = [r["source"] for r in await conn.fetch("SELECT source FROM block_numbering.purchased_numbers")]
+        uis_free_stage = await conn.fetchrow(
+            "SELECT status, rows_loaded FROM block_numbering.sync_stages WHERE stage_id = 'uis:03_free_enrich'"
+        )
+    assert free_sources == [RUNEXIS_PROVIDER_LABEL]
+    assert purch_sources == [RUNEXIS_PROVIDER_LABEL]
+    assert uis_free_stage["status"] == STAGE_STATUS_SKIPPED
+    assert uis_free_stage["rows_loaded"] == 0
+
+    # Calling again deletes 0 rows cleanly
+    res2 = await clear_disabled_providers(pool)
+    assert res2["free_deleted"] == 0
+    assert res2["purchased_deleted"] == 0
+
+    # Direct helper rejects invalid table name
+    with pytest.raises(ValueError, match="Unsupported numbering table"):
+        await delete_provider_numbers_in_db(pool, table_name="invalid_tbl", source_labels=["UIS"])
+
+    # API action queues deduplicated worker command
+    r1 = await client.post(
+        f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/actions/clear_disabled_providers",
+        json={},
+    )
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["mode"] == "worker"
+    assert body1["deduplicated"] is False
+
+    r2 = await client.post(
+        f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/actions/clear_disabled_providers",
+        json={},
+    )
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert body2["mode"] == "worker"
+    assert body2["deduplicated"] is True
+
+
+@pytest.mark.asyncio
+async def test_providers_rate_limit_wait_cap_zero_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def _record_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+
+    # 1. Exolve HTTP 429 fails fast on 1st call when rate_limit_wait_cap=0.0
+    ex_calls = 0
+
+    def _ex_429(_req: httpx.Request) -> httpx.Response:
+        nonlocal ex_calls
+        ex_calls += 1
+        return httpx.Response(429, headers={"Retry-After": "10"}, json={"message": "Too many requests"})
+
+    async with ExolveApiClient(
+        ExolveConfig(api_url="https://api.exolve.example", api_token="tok"),
+        transport=httpx.MockTransport(_ex_429),
+        rate_limit_wait_cap=0.0,
+    ) as client:
+        with pytest.raises(ExolveApiError) as exc_info:
+            await client.post_readonly("/number/reference/v1/GetList", {})
+        assert exc_info.value.status_code == 429
+    assert ex_calls == 1
+
+    # 2. UIS HTTP 429 and JSON-RPC -32029 fail fast on 1st call when rate_limit_wait_cap=0.0
+    uis_http_calls = 0
+
+    def _uis_429(_req: httpx.Request) -> httpx.Response:
+        nonlocal uis_http_calls
+        uis_http_calls += 1
+        return httpx.Response(429, headers={"Retry-After": "10"}, text="rate limited")
+
+    async with UisApiClient(
+        UisConfig(api_url="https://dataapi.example.com/v2.0", access_token="tok"),
+        transport=httpx.MockTransport(_uis_429),
+        rate_limit_wait_cap=0.0,
+    ) as client:
+        with pytest.raises(UisApiError) as exc_info:
+            await client.get_account()
+        assert exc_info.value.status_code == 429
+    assert uis_http_calls == 1
+
+    uis_rpc_calls = 0
+
+    def _uis_32029(_req: httpx.Request) -> httpx.Response:
+        nonlocal uis_rpc_calls
+        uis_rpc_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": "1",
+                "error": {
+                    "code": -32029,
+                    "message": "Too many requests",
+                    "data": {"mnemonic": "limit_exceeded", "metadata": {"limits": {"minute_reset": 5}}},
+                },
+            },
+        )
+
+    async with UisApiClient(
+        UisConfig(api_url="https://dataapi.example.com/v2.0", access_token="tok"),
+        transport=httpx.MockTransport(_uis_32029),
+        rate_limit_wait_cap=0.0,
+    ) as client:
+        with pytest.raises(UisApiError) as exc_info:
+            await client.get_account()
+        assert exc_info.value.code == -32029
+    assert uis_rpc_calls == 1
+
+    # 3. Runexis HTTP 429 fails fast on 1st call when rate_limit_wait_cap=0.0
+    rx_calls = 0
+
+    def _rx_429(req: httpx.Request) -> httpx.Response:
+        nonlocal rx_calls
+        if req.url.path.endswith("/login"):
+            return httpx.Response(200, json={"data": {"token": "jwt-1"}})
+        rx_calls += 1
+        return httpx.Response(429, headers={"Retry-After": "10"}, json={"message": "Too many requests"})
+
+    async with RunexisApiClient(
+        RunexisConfig(base_url="https://didapi.example.com", email="a@example.com", password="pw"),
+        transport=httpx.MockTransport(_rx_429),
+        rate_limit_wait_cap=0.0,
+    ) as client:
+        with pytest.raises(RunexisApiError) as exc_info:
+            await client.get_me()
+        assert exc_info.value.status_code == 429
+    assert rx_calls == 1
+
+    # 4. MCN HTTP 429 fails fast on 1st call when rate_limit_wait_cap=0.0
+    mcn_calls = 0
+
+    def _mcn_429(_req: httpx.Request) -> httpx.Response:
+        nonlocal mcn_calls
+        mcn_calls += 1
+        return httpx.Response(429, headers={"Retry-After": "10"}, json={"message": "Too many requests"})
+
+    async with McnApiClient(
+        McnConfig(
+            shop_api_url="https://shop.example.com",
+            vpbx_api_url="https://vpbx.example.com",
+            api_token="tok",
+        ),
+        transport=httpx.MockTransport(_mcn_429),
+        rate_limit_wait_cap=0.0,
+    ) as client:
+        with pytest.raises(McnApiError) as exc_info:
+            await client.shop_get("/api/protected/showcase/countries")
+        assert exc_info.value.status_code == 429
+    assert mcn_calls == 1
+
+    # 5. SipOut HTTP 429 fails fast on 1st call when rate_limit_wait_cap=0.0
+    sip_calls = 0
+
+    def _sip_429(_req: httpx.Request) -> httpx.Response:
+        nonlocal sip_calls
+        sip_calls += 1
+        return httpx.Response(429, headers={"Retry-After": "10"}, text="rate limited")
+
+    async with SipoutApiClient(
+        SipoutConfig(api_url="https://lk.sipout.example/userapi/", api_key="key"),
+        transport=httpx.MockTransport(_sip_429),
+        rate_limit_wait_cap=0.0,
+    ) as client:
+        with pytest.raises(SipoutApiError) as exc_info:
+            await client.get_readonly("did", "get_cities")
+        assert exc_info.value.status_code == 429
+    assert sip_calls == 1
+
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_wave3_pagination_silent_caps_and_connection_check_failures() -> None:
+    # 1. Exolve concurrent slices returning silent cap (50 while chosen_limit=1000) ALL paginate completely
+    slice_nums = {
+        10230: [f"7901{1000000 + i:07d}" for i in range(120)],
+        10231: [f"7902{1000000 + i:07d}" for i in range(120)],
+        10232: [f"7903{1000000 + i:07d}" for i in range(5)],
+    }
+
+    def _exolve_silent_cap_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8") or "{}")
+        if path == "/number/reference/v1/GetList":
+            return httpx.Response(
+                200,
+                json={
+                    "types": [{"type_id": 1104, "type_name": "DEF"}],
+                    "categories": [{"category_id": 10000, "type_id": 1104, "category_name": "REGULAR"}],
+                    "regions": [
+                        {"region_id": 10084, "parent_region_id": 0, "region_code": "RU", "region_name": "Russia", "description": "Россия"},
+                        {"region_id": 10232, "parent_region_id": 10084, "region_code": "R0", "region_name": "Small", "description": "Малый"},
+                        {"region_id": 10230, "parent_region_id": 10084, "region_code": "R1", "region_name": "Big1", "description": "Большой 1"},
+                        {"region_id": 10231, "parent_region_id": 10084, "region_code": "R2", "region_name": "Big2", "description": "Большой 2"},
+                    ],
+                },
+            )
+        if path == "/number/v1/GetFree":
+            rid = int(body.get("region_id", 0))
+            offset = int(body.get("offset", 0))
+            # Server silently caps every response to 50 even when limit=1000 is requested
+            eff = min(int(body.get("limit", 50)), 50)
+            pool_nums = slice_nums.get(rid, [])
+            page = pool_nums[offset : offset + eff]
+            return httpx.Response(
+                200,
+                json={"numbers": [{"number_code": n, "install_fee": "100", "subscription_fee": "50"} for n in page]},
+            )
+        return httpx.Response(404)
+
+    ex_provider = ExolveProvider(
+        transport=httpx.MockTransport(_exolve_silent_cap_handler),
+        rate_limit_wait_cap=0.01,
+        free_concurrency=4,
+    )
+
+    async def _noop_cb(_p: str, _r: int | None, _d: str | None) -> None:
+        return None
+
+    ex_session, _ = await ex_provider.open_session(
+        {"exolve_api_url": "https://api.exolve.example", "exolve_api_token": "tok"},
+        _noop_cb,
+    )
+    try:
+        ex_free = await ex_provider.fetch_free_numbers(ex_session, _noop_cb)
+    finally:
+        await ex_provider.close_session(ex_session)
+    assert len(ex_free.items) == 245  # 5 + 120 + 120 (neither concurrent slice dropped rows!)
+
+    # 2. UIS silent page cap (requested limit=10000, server returns 25/page, total_items=60)
+    uis_all_nums = [f"7495{3000000 + i:07d}" for i in range(60)]
+
+    def _uis_silent_cap_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        params = body["params"]
+        if method == "get.account":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"data": [{"name": "SilentCap"}]}})
+        if method == "get.available_virtual_numbers":
+            offset = int(params.get("offset", 0))
+            page = uis_all_nums[offset : offset + 25]
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "data": [{"phone_number": n, "onetime_payment": 100, "monthly_charge": 50} for n in page],
+                        "metadata": {"total_items": len(uis_all_nums)},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    uis_provider = UisProvider(transport=httpx.MockTransport(_uis_silent_cap_handler), rate_limit_wait_cap=0.01)
+    uis_session, _ = await uis_provider.open_session(
+        {"uis_api_url": "https://dataapi.example.com/v2.0", "uis_access_token": "tok"},
+        _noop_cb,
+    )
+    try:
+        uis_free = await uis_provider.fetch_free_numbers(uis_session, _noop_cb)
+    finally:
+        await uis_provider.close_session(uis_session)
+    assert len(uis_free.items) == 60
+
+    # 3. Runexis check_runexis_connection forwards runexis_project_id to BOTH showcase & management,
+    #    and returns ok=False when BOTH endpoints fail
+    rx_seen_params: dict[str, dict[str, str]] = {}
+
+    def _rx_proj_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/login":
+            return httpx.Response(200, json={"data": {"token": "jwt-1"}})
+        if path == "/me":
+            return httpx.Response(200, json={"data": {"email": "p@example.com"}})
+        if path == "/tariffs":
+            return httpx.Response(200, json={"data": [], "meta": {"total": 0}})
+        rx_seen_params[path] = dict(request.url.params)
+        if path in ("/numbers/showcase", "/numbers/management"):
+            return httpx.Response(200, json={"data": [], "meta": {"total": 7}})
+        return httpx.Response(404)
+
+    rx_ok = await check_runexis_connection(
+        {
+            "runexis_api_url": "https://didapi.example.com",
+            "runexis_email": "p@example.com",
+            "runexis_password": "pw",
+            "runexis_project_id": "proj-uuid-42",
+        },
+        transport=httpx.MockTransport(_rx_proj_handler),
+    )
+    assert rx_ok.ok is True
+    assert rx_seen_params["/numbers/showcase"].get("project_id") == "proj-uuid-42"
+    assert rx_seen_params["/numbers/management"].get("project_id") == "proj-uuid-42"
+    assert rx_ok.details["project_id"] == "proj-uuid-42"
+
+    def _rx_both_fail(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/login":
+            return httpx.Response(200, json={"data": {"token": "jwt-1"}})
+        if path == "/me":
+            return httpx.Response(200, json={"data": {"email": "p@example.com"}})
+        if path == "/tariffs":
+            return httpx.Response(200, json={"data": [], "meta": {"total": 0}})
+        return httpx.Response(403, json={"message": "forbidden"})
+
+    rx_fail = await check_runexis_connection(
+        {
+            "runexis_api_url": "https://didapi.example.com",
+            "runexis_email": "p@example.com",
+            "runexis_password": "pw",
+        },
+        transport=httpx.MockTransport(_rx_both_fail),
+    )
+    assert rx_fail.ok is False
+
+    # 4. MCN invalid non-Mapping JSON on page 2 raises McnApiError (no silent truncation)
+    def _mcn_bad_page2(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/protected/vpbx/settings":
+            return httpx.Response(200, json={"totalCount": 1, "data": [{"accountId": 101}]})
+        if request.url.path == "/api/protected/showcase/countries":
+            return httpx.Response(200, json={"countries": [{"country_alpha_3": "RUS", "country_code": 643, "country_rus": "Россия"}]})
+        if request.url.path == "/api/protected/showcase/numbers":
+            page = int(request.url.params.get("pageNumber", "1"))
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "totalNumbers": 50,
+                        "numbers": [{"number": f"7495{4000000 + i:07d}", "price": 100} for i in range(25)],
+                    },
+                )
+            return httpx.Response(200, json=["invalid-not-a-dict"])
+        return httpx.Response(404)
+
+    mcn_provider = McnProvider(transport=httpx.MockTransport(_mcn_bad_page2), rate_limit_wait_cap=0.01)
+    mcn_session, _ = await mcn_provider.open_session(
+        {
+            "mcn_shop_api_url": "https://shop.example.com",
+            "mcn_vpbx_api_url": "https://vpbx.example.com",
+            "mcn_api_token": "tok",
+        },
+        _noop_cb,
+    )
+    try:
+        with pytest.raises(McnApiError, match="Неожиданный формат ответа"):
+            await mcn_provider.fetch_free_numbers(mcn_session, _noop_cb)
+    finally:
+        await mcn_provider.close_session(mcn_session)
+
+    # 5. SipOut check_sipout_connection returns ok=False when BOTH free_list and connected_list fail
+    def _sip_both_fail(request: httpx.Request) -> httpx.Response:
+        action = request.url.params.get("action")
+        if action == "get_cities":
+            return httpx.Response(200, json={"result": "ok", "data": {"cities": [], "regions": []}})
+        return httpx.Response(200, json={"result": "bad", "err": "forbidden", "err_text": "denied"})
+
+    sip_fail = await check_sipout_connection(
+        {"sipout_api_url": "https://lk.sipout.example/userapi/", "sipout_api_key": "secret-k"},
+        transport=httpx.MockTransport(_sip_both_fail),
+    )
+    assert sip_fail.ok is False
+
+
+@pytest.mark.asyncio
+async def test_wave3_single_final_sse_live_reenrich_and_stable_stage_order(
+    numbering_app: tuple[AsyncClient, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    # 1. Track notify_numbering_block calls during 2-provider sync -> NO premature mid-loop ok for free_numbers
+    import blocks.numbering.sync_service as sync_mod
+
+    orig_notify = sync_mod.notify_numbering_block
+    notify_log: list[tuple[str, str]] = []
+
+    async def _recording_notify(
+        p: Any,
+        *,
+        block_id: str,
+        sync_status: str = "ok",
+        row_count_estimate: int | None = None,
+        last_error: str | None = None,
+    ) -> int:
+        notify_log.append((block_id, sync_status))
+        return await orig_notify(
+            p,
+            block_id=block_id,
+            sync_status=sync_status,
+            row_count_estimate=row_count_estimate,
+            last_error=last_error,
+        )
+
+    monkeypatch.setattr(sync_mod, "notify_numbering_block", _recording_notify)
+
+    class _StubProvider:
+        def __init__(self, pid: str, label: str, num: str) -> None:
+            self.id = pid
+            self.label = label
+            self._num = num
+
+        def is_configured(self, _raw: Any) -> tuple[bool, str]:
+            return True, "OK"
+
+        async def open_session(self, _raw: Any, _cb: Any) -> tuple[dict[str, Any], str]:
+            return {}, "ok"
+
+        async def fetch_free_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            # Verify provider #1 did NOT prematurely emit sync_status="ok" for numbering_free before provider #2 runs
+            if self.id == "p_two":
+                assert (NUMBERING_FREE_BLOCK_ID, "ok") not in notify_log
+            return ProviderFetchResult(items=[RawNumberItem(full_number=self._num)], details="ok")
+
+        async def fetch_purchased_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            return ProviderFetchResult(items=[], details="ok")
+
+        async def close_session(self, _s: Any) -> None:
+            return None
+
+    p1 = _StubProvider("p_one", "ProvOne", "74955000001")
+    p2 = _StubProvider("p_two", "ProvTwo", "74955000002")
+    sync_res = await run_numbering_sync(pool, scope="free", providers=(p1, p2))
+    assert sync_res["errors"] == []
+    free_notifies = [st for bid, st in notify_log if bid == NUMBERING_FREE_BLOCK_ID]
+    assert free_notifies == ["ok"], f"Expected exactly 1 final ok notify for numbering_free, got {free_notifies}"
+
+    # 2. Live progress in reenrich_all_numbering_tables calls tracker.start & populates sync_history with started_at/finished_at
+    notify_log.clear()
+    reenrich_res = await reenrich_all_numbering_tables(pool, providers=(p1, p2))
+    assert reenrich_res["free_total"] >= 2
+    async with pool.acquire() as conn:
+        hist_row = await conn.fetchrow(
+            """
+            SELECT status, progress, started_at, finished_at, duration_sec
+            FROM block_numbering.sync_history
+            WHERE source = 'ProvOne' AND stage_order = 3
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        )
+    assert hist_row is not None
+    assert hist_row["status"] == STAGE_STATUS_DONE
+    assert hist_row["progress"] == "100%"
+    assert hist_row["started_at"] is not None
+    assert hist_row["finished_at"] is not None
+    assert hist_row["duration_sec"] is not None
+
+    # 3. Stable provider ordering in numbering_sync (Этапы синхронизации): alphabetical by source, stages 1..5 per source
+    async with pool.acquire() as conn:
+        await conn.execute("TRUNCATE block_numbering.sync_stages")
+    await startup_seed_numbering_sync_stages(pool)
+    stages_resp = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
+    assert stages_resp.status_code == 200
+    rows = stages_resp.json()["rows"]
+    assert len(rows) == 25
+    sources_seq = [r["source"] for r in rows]
+    expected_sources = (
+        ["MCN Telecom"] * 5
+        + ["MTS Exolve"] * 5
+        + ["Runexis"] * 5
+        + ["SipOut"] * 5
+        + ["UIS"] * 5
+    )
+    assert sources_seq == expected_sources
+    for i in range(0, 25, 5):
+        group_stages = [r["stage"] for r in rows[i : i + 5]]
+        assert [s.split(".", 1)[0] for s in group_stages] == ["1", "2", "3", "4", "5"]
+
 

@@ -36,8 +36,10 @@ RUNEXIS_DEFAULT_URL = "https://didapi.runexis.ru"
 RUNEXIS_API_PREFIX = "/api/v1"
 
 _ADAPTIVE_PAGE_LIMITS: tuple[int, ...] = (10_000, 5_000, 1_000, 500, 100, 30)
+_CANDIDATE_SILENT_CAPS: frozenset[int] = frozenset({25, 30, 50, 100, 200, 250, 500})
 _PAGINATION_CONCURRENCY = 3
 _MAX_PAGES_SAFETY = 5_000
+_MAX_TAIL_DRIFT_PAGES = 5
 _TOKEN_REFRESH_MARGIN_SECONDS = 60.0
 
 _EXCLUDED_PURCHASED_STATUSES: frozenset[str] = frozenset(
@@ -93,6 +95,13 @@ def _parse_bool(raw: str | None, *, default: bool = True) -> bool:
     if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def normalize_runexis_base_url(raw_url: str | None) -> str:
@@ -275,10 +284,12 @@ class RunexisApiClient:
         *,
         timeout: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        rate_limit_wait_cap: float = 65.0,
     ) -> None:
         self.config = config
         self._timeout = timeout
         self._transport = transport
+        self._rate_limit_wait_cap = rate_limit_wait_cap
         self._client: httpx.AsyncClient | None = None
         self._access_token: str | None = None
         self._refresh_token: str | None = None
@@ -361,7 +372,14 @@ class RunexisApiClient:
                     f"Сетевая ошибка при подключении к Runexis API: {safe_exc}"
                 ) from None
 
-            if resp.status_code in (502, 503, 504) and attempt < 2:
+            if resp.status_code == 429:
+                if attempt < 2 and self._rate_limit_wait_cap > 0:
+                    retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
+                    wait_sec = float(retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
+                    wait_sec = min(max(0.5, wait_sec), self._rate_limit_wait_cap)
+                    await asyncio.sleep(wait_sec)
+                    continue
+            elif resp.status_code in (502, 503, 504) and attempt < 2:
                 await asyncio.sleep(1.0 * (attempt + 1))
                 continue
 
@@ -520,10 +538,17 @@ class RunexisApiClient:
                 await self._reauthenticate_after_401(token)
                 continue
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+            if resp.status_code == 429:
+                if attempt < 2 and self._rate_limit_wait_cap > 0:
+                    attempt += 1
+                    retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
+                    wait_sec = float(retry_after) if retry_after > 0 else 2.0 * attempt
+                    wait_sec = min(max(0.5, wait_sec), self._rate_limit_wait_cap)
+                    await asyncio.sleep(wait_sec)
+                    continue
+            elif resp.status_code in (502, 503, 504) and attempt < 2:
                 attempt += 1
-                delay = 2.0 * attempt if resp.status_code == 429 else 1.0 * attempt
-                await asyncio.sleep(delay)
+                await asyncio.sleep(1.0 * attempt)
                 continue
 
             if 300 <= resp.status_code < 400:
@@ -575,7 +600,9 @@ class RunexisApiClient:
                 break
             all_tariffs.extend(dict(r) for r in rows if isinstance(r, Mapping))
             meta = body.get("meta") if isinstance(body.get("meta"), Mapping) else {}
-            total = int(meta.get("total") or 0)
+            total = _safe_int(meta.get("total"), 0)
+            if page == 1 and 0 < len(rows) < limit and total > len(rows):
+                limit = len(rows)
             if len(rows) < limit or (total > 0 and len(all_tariffs) >= total):
                 break
             page += 1
@@ -649,18 +676,25 @@ class RunexisApiClient:
             total_reported = 0
 
         eff_limit = chosen_limit
-        try:
-            meta_limit = int(meta.get("limit") or 0)
-            if meta_limit > 0:
-                eff_limit = meta_limit
-        except (TypeError, ValueError):
-            pass
+        meta_limit = _safe_int(meta.get("limit"), 0)
+        if meta_limit > 0:
+            eff_limit = meta_limit
+        if 0 < len(first_raw) < eff_limit and total_reported > len(first_raw):
+            eff_limit = len(first_raw)
 
         first_items = _convert_rows(first_raw)
         loaded_raw_count = len(first_raw)
 
         if total_reported > 0:
-            total_pages = min(_MAX_PAGES_SAFETY, max(1, math.ceil(total_reported / max(1, eff_limit))))
+            raw_total_pages = max(1, math.ceil(total_reported / max(1, eff_limit)))
+            if raw_total_pages > _MAX_PAGES_SAFETY:
+                logger.warning(
+                    "Runexis %s total_pages=%d exceeds safety limit %d; truncating",
+                    path,
+                    raw_total_pages,
+                    _MAX_PAGES_SAFETY,
+                )
+            total_pages = min(_MAX_PAGES_SAFETY, raw_total_pages)
         else:
             total_pages = 0
 
@@ -674,14 +708,33 @@ class RunexisApiClient:
                 detail = f"{stage_label}: получено {loaded_raw_count}"
             await on_page(progress, loaded_raw_count, detail)
 
+        probe_silent_cap = (
+            total_reported <= 0
+            and 0 < len(first_raw) < eff_limit
+            and len(first_raw) in _CANDIDATE_SILENT_CAPS
+        )
         if total_reported > 0 and loaded_raw_count >= total_reported:
             return first_items, total_reported
-        if total_reported <= 0 and len(first_raw) < eff_limit:
+        if total_reported <= 0 and len(first_raw) < eff_limit and not probe_silent_cap:
             return first_items, loaded_raw_count
+
+        def _row_fingerprints(raw_rows: list[Any]) -> list[str]:
+            fps: list[str] = []
+            for r in raw_rows:
+                if not isinstance(r, Mapping):
+                    continue
+                rid = r.get("id")
+                if rid is not None and str(rid).strip():
+                    fps.append(f"id:{rid}")
+                else:
+                    fps.append(f"n:{r.get('code') or ''}:{r.get('number') or r.get('phone_number') or ''}")
+            return fps
 
         # 2. Known total_pages -> polite concurrent GET pagination preserving deterministic page order
         if total_pages > 1:
             pages_items: dict[int, list[Any]] = {1: first_items}
+            pages_raw_lens: dict[int, int] = {1: len(first_raw)}
+            seen_fps: set[str] = set(_row_fingerprints(first_raw))
             completed_pages = 1
             sem = asyncio.Semaphore(max(1, concurrency))
 
@@ -695,9 +748,12 @@ class RunexisApiClient:
                 rows = body.get("data")
                 if isinstance(rows, list) and rows:
                     pages_items[page_num] = _convert_rows(rows)
+                    pages_raw_lens[page_num] = len(rows)
+                    seen_fps.update(_row_fingerprints(rows))
                     loaded_raw_count += len(rows)
                 else:
                     pages_items[page_num] = []
+                    pages_raw_lens[page_num] = 0
                 completed_pages += 1
                 if on_page is not None:
                     pct = min(99, int(round((loaded_raw_count / max(1, total_reported)) * 100)))
@@ -720,11 +776,43 @@ class RunexisApiClient:
             collected: list[Any] = []
             for p in range(1, total_pages + 1):
                 collected.extend(pages_items.get(p, ()))
-            return collected, total_reported
 
-        # 3. Unknown total -> sequential GET pagination until a short/empty page
+            # Handle small upward drift in total during sync if the final page was full
+            if pages_raw_lens.get(total_pages, 0) >= eff_limit and total_reported < loaded_raw_count + eff_limit:
+                extra_page = total_pages + 1
+                extra_fetched = 0
+                stale_pages = 0
+                while extra_page <= _MAX_PAGES_SAFETY and extra_fetched < _MAX_TAIL_DRIFT_PAGES:
+                    params = dict(base_params or {})
+                    params["page"] = extra_page
+                    params["limit"] = eff_limit
+                    body = await self.request_json("GET", path, params=params)
+                    rows = body.get("data")
+                    if not isinstance(rows, list) or not rows:
+                        break
+                    fps = _row_fingerprints(rows)
+                    new_fps = [fp for fp in fps if fp not in seen_fps]
+                    seen_fps.update(new_fps)
+                    collected.extend(_convert_rows(rows))
+                    loaded_raw_count += len(rows)
+                    extra_fetched += 1
+                    if not new_fps:
+                        stale_pages += 1
+                        if stale_pages >= 2:
+                            break
+                    else:
+                        stale_pages = 0
+                    if len(rows) < eff_limit:
+                        break
+                    extra_page += 1
+
+            return collected, max(total_reported, loaded_raw_count)
+
+        # 3. Unknown total -> sequential GET pagination until a short/empty/stale page
         collected_seq: list[Any] = list(first_items)
+        seen_seq_fps: set[str] = set(_row_fingerprints(first_raw))
         page = 2
+        stale_pages = 0
         while page <= _MAX_PAGES_SAFETY:
             params = dict(base_params or {})
             params["page"] = page
@@ -733,8 +821,25 @@ class RunexisApiClient:
             rows = body.get("data")
             if not isinstance(rows, list) or not rows:
                 break
+            if probe_silent_cap:
+                eff_limit = len(first_raw)
+                probe_silent_cap = False
+            fps = _row_fingerprints(rows)
+            new_fps = [fp for fp in fps if fp not in seen_seq_fps]
+            seen_seq_fps.update(new_fps)
             collected_seq.extend(_convert_rows(rows))
             loaded_raw_count += len(rows)
+            if not new_fps:
+                stale_pages += 1
+                if stale_pages >= 2:
+                    logger.warning(
+                        "Runexis %s returned 2 consecutive pages with 0 new rows (page=%d); stopping.",
+                        path,
+                        page,
+                    )
+                    break
+            else:
+                stale_pages = 0
             if on_page is not None:
                 await on_page(
                     f"стр. {page}",
@@ -909,8 +1014,14 @@ class RunexisProvider:
     id = RUNEXIS_PROVIDER_ID
     label = RUNEXIS_PROVIDER_LABEL
 
-    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        rate_limit_wait_cap: float = 65.0,
+    ) -> None:
         self._transport = transport
+        self._rate_limit_wait_cap = rate_limit_wait_cap
 
     def is_configured(self, raw_settings: Mapping[str, str]) -> tuple[bool, str]:
         enabled = _parse_bool(raw_settings.get("runexis_enabled"), default=True)
@@ -928,7 +1039,11 @@ class RunexisProvider:
         on_progress: ProgressCallback,
     ) -> tuple[RunexisSession, str]:
         config = build_runexis_config(raw_settings)
-        client = RunexisApiClient(config, transport=self._transport)
+        client = RunexisApiClient(
+            config,
+            transport=self._transport,
+            rate_limit_wait_cap=self._rate_limit_wait_cap,
+        )
         await client.start()
         try:
             await on_progress("20%", None, "Авторизация (POST /api/v1/login)…")
@@ -1137,7 +1252,12 @@ async def check_runexis_connection(
         return ConnectionTestResult(ok=False, message=str(exc))
 
     try:
-        async with RunexisApiClient(config, timeout=20.0, transport=transport) as client:
+        async with RunexisApiClient(
+            config,
+            timeout=20.0,
+            transport=transport,
+            rate_limit_wait_cap=0.0,
+        ) as client:
             await client.login()
             me = await client.get_me()
             user_email = str(me.get("email") or config.email).strip()
@@ -1162,32 +1282,41 @@ async def check_runexis_connection(
                 showcase_params["project_id"] = next(iter(projects.keys()))
 
             showcase_total: int | str = "недоступно"
+            showcase_ok = False
             try:
                 sc_body = await client.request_json("GET", "/numbers/showcase", params=showcase_params)
                 sc_meta = sc_body.get("meta") if isinstance(sc_body.get("meta"), Mapping) else {}
                 showcase_total = int(sc_meta.get("total") or 0)
+                showcase_ok = True
             except RunexisApiError as exc:
                 showcase_total = f"HTTP {exc.status_code or '?'}"
 
+            purchased_params: dict[str, Any] = {"page": 1, "limit": 1}
+            if config.project_id:
+                purchased_params["project_id"] = config.project_id
+
             purchased_info = "недоступно"
+            purchased_ok = False
             try:
                 mg_body = await client.request_json(
                     "GET",
                     "/numbers/management",
-                    params={"page": 1, "limit": 1},
+                    params=purchased_params,
                 )
                 mg_meta = mg_body.get("meta") if isinstance(mg_body.get("meta"), Mapping) else {}
                 purchased_info = f"{int(mg_meta.get('total') or 0)} (/numbers/management)"
+                purchased_ok = True
             except RunexisApiError as exc:
                 if exc.status_code in (403, 404, 405):
                     try:
                         nm_body = await client.request_json(
                             "GET",
                             "/numbers",
-                            params={"page": 1, "limit": 1},
+                            params=purchased_params,
                         )
                         nm_meta = nm_body.get("meta") if isinstance(nm_body.get("meta"), Mapping) else {}
                         purchased_info = f"{int(nm_meta.get('total') or 0)} (/numbers, management: HTTP {exc.status_code})"
+                        purchased_ok = True
                     except RunexisApiError as exc2:
                         purchased_info = f"HTTP {exc2.status_code or '?'}"
                 else:
@@ -1195,11 +1324,30 @@ async def check_runexis_connection(
 
             who = f"{user_name} ({user_email})" if user_name and user_name != user_email else user_email
             proj_text = ""
-            if projects:
+            if config.project_id:
+                proj_label = projects.get(config.project_id, config.project_id)
+                proj_text = f" Выбранный проект: {proj_label} [{config.project_id}]."
+            elif projects:
                 proj_list = ", ".join(f"{name} [{pid}]" for pid, name in list(projects.items())[:3])
                 if len(projects) > 3:
                     proj_list += f" и ещё {len(projects) - 3}"
                 proj_text = f" Проекты: {proj_list}."
+
+            if not showcase_ok and not purchased_ok:
+                return ConnectionTestResult(
+                    ok=False,
+                    message=(
+                        f"Авторизация в Runexis DID API выполнена ({who}), но оба метода нумерации недоступны. "
+                        f"Витрина: {showcase_total}; купленных/партнёрских: {purchased_info}.{proj_text}"
+                    ),
+                    details={
+                        "user": user_email,
+                        "project_id": config.project_id,
+                        "projects": projects,
+                        "showcase_total": showcase_total,
+                        "purchased_info": purchased_info,
+                    },
+                )
 
             return ConnectionTestResult(
                 ok=True,
@@ -1210,6 +1358,7 @@ async def check_runexis_connection(
                 ),
                 details={
                     "user": user_email,
+                    "project_id": config.project_id,
                     "projects": projects,
                     "showcase_total": showcase_total,
                     "purchased_info": purchased_info,

@@ -54,8 +54,6 @@ _PURCHASED_COPY_COLUMNS: tuple[str, ...] = _COPY_COLUMNS + ("client",)
 
 _OPERATOR_COL_IDX = _COPY_COLUMNS.index("operator")
 _SOURCE_COL_IDX = _COPY_COLUMNS.index("source")
-_COPY_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _COPY_COLUMNS)
-_PURCHASED_COPY_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _PURCHASED_COPY_COLUMNS)
 
 
 def match_mintsifry_ranges_sweep(
@@ -392,7 +390,6 @@ async def replace_provider_numbers_in_db(
                 [it.full_number for it in unique_items],
             )
         copy_columns = _PURCHASED_COPY_COLUMNS if is_purchased else _COPY_COLUMNS
-        copy_columns_sql = _PURCHASED_COPY_COLUMNS_SQL if is_purchased else _COPY_COLUMNS_SQL
 
         drop_missing_operator = table_name == "free_numbers" and mintsifry_has_rows
         if table_name == "free_numbers" and not mintsifry_has_rows and unique_items:
@@ -402,7 +399,7 @@ async def replace_provider_numbers_in_db(
                 source_label,
             )
 
-        records: list[tuple[Any, ...]] = []
+        records_by_key: dict[str, tuple[Any, ...]] = {}
         dropped_no_operator = 0
         total_items = len(unique_items)
         for start in range(0, total_items, _ENRICH_YIELD_BATCH):
@@ -422,7 +419,7 @@ async def replace_provider_numbers_in_db(
                     continue
                 if is_purchased:
                     rec = rec + (resolve_purchased_client(it.full_number, rtu_clients, rtu_has_rows),)
-                records.append(rec)
+                records_by_key[str(rec[0])] = rec
             done = min(start + len(chunk), total_items)
             if on_progress is not None:
                 pct = 30 + int(round((done / max(1, total_items)) * 55))
@@ -433,6 +430,7 @@ async def replace_provider_numbers_in_db(
                 )
             await asyncio.sleep(0)
 
+        records = list(records_by_key.values())
         if on_progress is not None:
             await on_progress("90%", len(records), f"Запись {len(records)} строк в базу данных…")
 
@@ -446,42 +444,14 @@ async def replace_provider_numbers_in_db(
                 source_label,
             )
             if records:
-                await conn.execute(
-                    f"""
-                    CREATE TEMP TABLE _numbering_stage ON COMMIT DROP AS
-                    SELECT {copy_columns_sql}
-                    FROM {NUMBERING_SCHEMA}.{table_name}
-                    WHERE FALSE
-                    """
-                )
                 for start in range(0, len(records), _COPY_BATCH_SIZE):
                     batch = records[start : start + _COPY_BATCH_SIZE]
                     await conn.copy_records_to_table(
-                        "_numbering_stage",
+                        table_name,
+                        schema_name=NUMBERING_SCHEMA,
                         records=batch,
                         columns=copy_columns,
                     )
-                client_update_sql = ",\n                        client = EXCLUDED.client" if is_purchased else ""
-                await conn.execute(
-                    f"""
-                    INSERT INTO {NUMBERING_SCHEMA}.{table_name} ({copy_columns_sql})
-                    SELECT {copy_columns_sql}
-                    FROM _numbering_stage
-                    ON CONFLICT (sort_key) DO UPDATE SET
-                        city = EXCLUDED.city,
-                        region = EXCLUDED.region,
-                        abc = EXCLUDED.abc,
-                        local_number = EXCLUDED.local_number,
-                        purchase_price = EXCLUDED.purchase_price,
-                        monthly_fee = EXCLUDED.monthly_fee,
-                        mask = EXCLUDED.mask,
-                        mask_type = EXCLUDED.mask_type,
-                        sale_price = EXCLUDED.sale_price,
-                        premium_price = EXCLUDED.premium_price,
-                        operator = EXCLUDED.operator,
-                        geography = EXCLUDED.geography{client_update_sql}
-                    """
-                )
             total = int(
                 await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.{table_name}") or 0
             )
@@ -500,6 +470,79 @@ async def replace_provider_numbers_in_db(
         "saved": len(records),
         "total": total,
         "dropped_no_operator": dropped_no_operator,
+    }
+
+
+def _parse_delete_count(command_tag: str) -> int:
+    try:
+        return int(command_tag.split()[-1])
+    except (ValueError, IndexError):
+        return 0
+
+
+async def delete_provider_numbers_in_db(
+    pool: asyncpg.Pool,
+    *,
+    table_name: str,
+    source_labels: Sequence[str],
+) -> dict[str, Any]:
+    """Atomically delete all rows for `source_labels` from `block_numbering.{table_name}`."""
+    if table_name not in _ALLOWED_TABLES:
+        raise ValueError(f"Unsupported numbering table: {table_name!r}")
+
+    labels = sorted({s.strip() for s in source_labels if s and s.strip()})
+    async with pool.acquire() as conn:
+        has_table = await conn.fetchval(
+            f"SELECT to_regclass('{NUMBERING_SCHEMA}.{table_name}') IS NOT NULL"
+        )
+        if not has_table:
+            return {"deleted": 0, "total": 0, "deleted_by_source": {}}
+
+        if not labels:
+            total = int(
+                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.{table_name}") or 0
+            )
+            return {"deleted": 0, "total": total, "deleted_by_source": {}}
+
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                f"{NUMBERING_SCHEMA}.{table_name}",
+            )
+            count_rows = await conn.fetch(
+                f"""
+                SELECT source, COUNT(*) AS cnt
+                FROM {NUMBERING_SCHEMA}.{table_name}
+                WHERE source = ANY($1::text[])
+                GROUP BY source
+                """,
+                labels,
+            )
+            deleted_by_source = {str(r["source"]): int(r["cnt"]) for r in count_rows}
+            tag = await conn.execute(
+                f"DELETE FROM {NUMBERING_SCHEMA}.{table_name} WHERE source = ANY($1::text[])",
+                labels,
+            )
+            deleted = _parse_delete_count(tag)
+            total = int(
+                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.{table_name}") or 0
+            )
+        if deleted > 0:
+            await conn.execute(f"ANALYZE {NUMBERING_SCHEMA}.{table_name}")
+
+    if deleted > 0:
+        logger.info(
+            "Deleted %d rows in %s.%s for disabled sources=%r (table total=%d)",
+            deleted,
+            NUMBERING_SCHEMA,
+            table_name,
+            labels,
+            total,
+        )
+    return {
+        "deleted": deleted,
+        "total": total,
+        "deleted_by_source": deleted_by_source,
     }
 
 
@@ -530,6 +573,13 @@ async def reenrich_numbering_table(
         if not existing:
             return {"total": 0, "dropped_no_operator": 0, "dropped_by_source": {}}
 
+        if on_progress is not None:
+            await on_progress(
+                "10%",
+                len(existing),
+                "Загрузка справочников Тарификации, Масок и Минцифры…",
+            )
+
         tariffs_index, masks_index, nr_by_n10, mintsifry_has_rows = await _load_reference_indexes(
             conn,
             [str(r["full_number"]) for r in existing],
@@ -559,7 +609,8 @@ async def reenrich_numbering_table(
         dropped_by_source: dict[str, int] = {}
         total_existing = len(existing)
         for start in range(0, total_existing, _ENRICH_YIELD_BATCH):
-            for row in existing[start : start + _ENRICH_YIELD_BATCH]:
+            chunk = existing[start : start + _ENRICH_YIELD_BATCH]
+            for row in chunk:
                 full_number = str(row["full_number"])
                 rec = enrich_single_number(
                     source=str(row["source"]),
@@ -578,8 +629,18 @@ async def reenrich_numbering_table(
                 if is_purchased:
                     rec = rec + (resolve_purchased_client(full_number, rtu_clients, rtu_has_rows),)
                 records_by_key[str(rec[0])] = rec
+            done = min(start + len(chunk), total_existing)
+            if on_progress is not None:
+                pct = 30 + int(round((done / max(1, total_existing)) * 55))
+                await on_progress(
+                    f"{pct}%",
+                    done,
+                    f"Пересчёт разбора: {done} из {total_existing}",
+                )
             await asyncio.sleep(0)
         records = list(records_by_key.values())
+        if on_progress is not None:
+            await on_progress("90%", len(records), f"Запись {len(records)} строк в базу данных…")
 
         async with conn.transaction():
             await conn.execute(

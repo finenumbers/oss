@@ -273,15 +273,15 @@ class ExolveApiClient:
                     f"Ошибка HTTP MTS Exolve ({clean_path}): {safe_exc}"
                 ) from None
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 3:
-                if resp.status_code == 429:
+            if resp.status_code == 429:
+                if attempt < 3 and self._rate_limit_wait_cap > 0:
                     retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
                     wait_sec = float(retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
-                    wait_sec = min(max(0.5, wait_sec), max(0.0, self._rate_limit_wait_cap))
-                else:
-                    wait_sec = 1.0 * (attempt + 1)
-                if wait_sec > 0:
+                    wait_sec = min(max(0.5, wait_sec), self._rate_limit_wait_cap)
                     await asyncio.sleep(wait_sec)
+                    continue
+            elif resp.status_code in (502, 503, 504) and attempt < 3:
+                await asyncio.sleep(1.0 * (attempt + 1))
                 continue
 
             if 300 <= resp.status_code < 400:
@@ -627,8 +627,8 @@ class ExolveProvider:
         sem = asyncio.Semaphore(self._free_concurrency)
         chosen_limit: int = _FREE_ADAPTIVE_LIMITS[-1]
         observed_server_cap: int | None = None
-        checked_silent_cap_sizes: set[int] = set()
         offset_hard_capped = False
+        truncated_shards = 0
         completed_base_slices = 0
         total_base_slices = len(slices)
 
@@ -724,7 +724,7 @@ class ExolveProvider:
             child_suffixes = [f"{d}{suffix}" for d in "0123456789"]
 
             async def _fetch_child(child_suf: str) -> None:
-                nonlocal mask_shards_total
+                nonlocal mask_shards_total, truncated_shards
                 mask_shards_total += 1
                 mask_val = f"*{child_suf}"
                 body = _slice_body(num_type, region_id, category_id, mask=mask_val)
@@ -742,14 +742,28 @@ class ExolveProvider:
                 matched_suffix = 0
                 for r in rows:
                     raw_code = str(r.get("number_code") or r.get("number_name") or "").strip()
-                    if raw_code.endswith(child_suf):
+                    digits_only = "".join(ch for ch in raw_code if ch.isdigit())
+                    if digits_only.endswith(child_suf):
                         matched_suffix += 1
                 _collect(rows, num_type.type_name)
                 if matched_suffix != len(rows):
                     return
 
-                if len(rows) >= eff_lim and (depth + 1) < _MAX_MASK_DEPTH:
-                    await _subdivide_by_suffix(num_type, region_id, category_id, child_suf, depth + 1)
+                if len(rows) >= eff_lim:
+                    if (depth + 1) < _MAX_MASK_DEPTH:
+                        await _subdivide_by_suffix(num_type, region_id, category_id, child_suf, depth + 1)
+                    else:
+                        truncated_shards += 1
+                        logger.warning(
+                            "MTS Exolve GetFree shard reached max mask depth=%d and remained full (%d rows) "
+                            "for type=%s region=%d category=%s mask=%s",
+                            _MAX_MASK_DEPTH,
+                            len(rows),
+                            num_type.type_name,
+                            region_id,
+                            category_id,
+                            mask_val,
+                        )
 
             tasks = [asyncio.create_task(_fetch_child(cs)) for cs in child_suffixes]
             try:
@@ -798,17 +812,18 @@ class ExolveProvider:
             _collect(first_rows, num_type.type_name)
             offset = len(first_rows)
 
-            # Case 1: Short page 1 matching a common page cap -> probe page 2 once per candidate size
-            # to detect silent server-side page caps without wasting requests on normal short slices.
+            # Refresh effective limit in case a concurrent slice just discovered a server cap.
+            if observed_server_cap is not None and observed_server_cap < eff_limit:
+                eff_limit = observed_server_cap
+
+            # Case 1: Short page 1 matching a common page cap -> probe page 2 to detect silent
+            # server-side page caps without losing numbers across concurrent slices.
             probe_silent_cap = (
                 observed_server_cap is None
                 and not offset_hard_capped
                 and 0 < len(first_rows) < eff_limit
                 and len(first_rows) in _CANDIDATE_SILENT_CAPS
-                and len(first_rows) not in checked_silent_cap_sizes
             )
-            if probe_silent_cap:
-                checked_silent_cap_sizes.add(len(first_rows))
             need_more = len(first_rows) >= eff_limit or probe_silent_cap
 
             if need_more:
@@ -903,6 +918,8 @@ class ExolveProvider:
         ]
         if mask_shards_total > 0:
             parts.append(f"шардов по маске: {mask_shards_total}")
+        if truncated_shards > 0:
+            parts.append(f"усечено шардов: {truncated_shards}")
         if type_counts:
             breakdown = ", ".join(f"{k}={v}" for k, v in type_counts.most_common())
             parts.append(f"по типам: {breakdown}")
@@ -995,12 +1012,17 @@ class ExolveProvider:
 
         page_num = 2
         stale_pages = 0
+        probe_silent_cap = (
+            total_count <= 0
+            and 0 < len(first_rows) < eff_limit
+            and len(first_rows) in _CANDIDATE_SILENT_CAPS
+        )
         while (
             first_rows
             and page_num <= _MAX_PAGES_PER_SLICE
             and (
                 (total_count > 0 and offset < total_count)
-                or (total_count <= 0 and len(first_rows) >= eff_limit)
+                or (total_count <= 0 and (len(first_rows) >= eff_limit or probe_silent_cap))
             )
         ):
             payload = await session.client.post_readonly(
@@ -1015,6 +1037,10 @@ class ExolveProvider:
             rows = [r for r in raw_rows if isinstance(r, Mapping)] if isinstance(raw_rows, list) else []
             if not rows:
                 break
+
+            if probe_silent_cap:
+                eff_limit = len(first_rows)
+                probe_silent_cap = False
 
             added = _collect(rows)
             offset += len(rows)
@@ -1110,12 +1136,14 @@ async def check_exolve_connection(
 
             free_status: str
             free_sample_count: int | None = None
+            free_ok = False
             try:
                 free_payload = await client.post_readonly("/number/v1/GetFree", free_probe_body)
                 if isinstance(free_payload, Mapping):
                     raw_free = free_payload.get("numbers")
                     free_sample_count = len(raw_free) if isinstance(raw_free, list) else 0
                     free_status = f"доступна (проба {probe_type.type_name}: {free_sample_count} шт.)"
+                    free_ok = True
                 else:
                     free_status = "неожиданный формат ответа"
             except ExolveApiError as exc:
@@ -1127,18 +1155,38 @@ async def check_exolve_connection(
                 purch_body["application_uuid"] = config.application_uuid
 
             purchased_total: int | str = "недоступно"
+            purchased_ok = False
             try:
                 purch_payload = await client.post_readonly("/number/customer/v1/GetList", purch_body)
                 if isinstance(purch_payload, Mapping):
                     raw_purch = purch_payload.get("numbers")
                     fallback_cnt = len(raw_purch) if isinstance(raw_purch, list) else 0
                     purchased_total = _safe_int(purch_payload.get("total"), fallback_cnt)
+                    purchased_ok = True
             except ExolveApiError as exc:
                 purchased_total = f"ошибка (HTTP {exc.status_code or '?'})"
 
             cat_count = sum(len(v) for v in categories_by_type.values())
             type_names = ", ".join(t.type_name for t in types)
             app_note = f" (приложение: {config.application_uuid})" if config.application_uuid else ""
+
+            if not free_ok and not purchased_ok:
+                return ConnectionTestResult(
+                    ok=False,
+                    message=(
+                        f"Справочник MTS Exolve доступен, но оба метода нумерации вернули ошибку. "
+                        f"Витрина свободных: {free_status}; купленных номеров: {purchased_total}."
+                    ),
+                    details={
+                        "types_count": len(types),
+                        "categories_count": cat_count,
+                        "regions_count": len(regions),
+                        "free_probe_type": probe_type.type_name,
+                        "free_sample_count": free_sample_count,
+                        "purchased_total": purchased_total,
+                        "application_uuid": config.application_uuid,
+                    },
+                )
 
             return ConnectionTestResult(
                 ok=True,

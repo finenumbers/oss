@@ -43,7 +43,7 @@ _ALLOWED_GET_ACTIONS: frozenset[tuple[str, str]] = frozenset(
 
 _DEFAULT_PURCHASE_PRICE = Decimal("0.00")
 _FREE_FALLBACK_CONCURRENCY = 6
-_MAX_MASK_DEPTH = 2
+_MAX_MASK_DEPTH = 3
 
 
 class SipoutConfigError(RuntimeError):
@@ -290,15 +290,15 @@ class SipoutApiClient:
                     f"Ошибка HTTP SipOut ({clean_method}->{clean_action}): {safe_exc}"
                 ) from None
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 3:
-                if resp.status_code == 429:
+            if resp.status_code == 429:
+                if attempt < 3 and self._rate_limit_wait_cap > 0:
                     retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
                     wait_sec = float(retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
-                    wait_sec = min(max(0.5, wait_sec), max(0.0, self._rate_limit_wait_cap))
-                else:
-                    wait_sec = 1.0 * (attempt + 1)
-                if wait_sec > 0:
+                    wait_sec = min(max(0.5, wait_sec), self._rate_limit_wait_cap)
                     await asyncio.sleep(wait_sec)
+                    continue
+            elif resp.status_code in (502, 503, 504) and attempt < 3:
+                await asyncio.sleep(1.0 * (attempt + 1))
                 continue
 
             if 300 <= resp.status_code < 400:
@@ -574,6 +574,7 @@ class SipoutProvider:
         skipped_non_ru = 0
         used_city_fallback = False
         mask_shards_total = 0
+        truncated_shards = 0
 
         def _collect(rows: list[Mapping[str, Any]]) -> int:
             nonlocal skipped_non_ru
@@ -624,19 +625,32 @@ class SipoutProvider:
                 child_suffixes = [f"{d}{suffix}" for d in "0123456789"]
 
                 async def _fetch_child(child_suf: str) -> None:
-                    nonlocal mask_shards_total
+                    nonlocal mask_shards_total, truncated_shards
                     mask_shards_total += 1
                     c_rows, c_cnt = await _get_city_free(city_id, mask=f"*{child_suf}")
                     if not c_rows:
                         return
                     matched_suffix = sum(
-                        1 for r in c_rows if str(r.get("did") or "").strip().endswith(child_suf)
+                        1
+                        for r in c_rows
+                        if "".join(ch for ch in str(r.get("did") or "") if ch.isdigit()).endswith(child_suf)
                     )
                     _collect(c_rows)
                     if matched_suffix != len(c_rows):
                         return
-                    if c_cnt > len(c_rows) and (depth + 1) < _MAX_MASK_DEPTH:
-                        await _subdivide_city_by_suffix(city_id, child_suf, depth + 1)
+                    if c_cnt > len(c_rows):
+                        if (depth + 1) < _MAX_MASK_DEPTH:
+                            await _subdivide_city_by_suffix(city_id, child_suf, depth + 1)
+                        else:
+                            truncated_shards += 1
+                            logger.warning(
+                                "SipOut free_list city_id=%s mask=*%s remained truncated (%d/%d) at max depth=%d",
+                                city_id,
+                                child_suf,
+                                len(c_rows),
+                                c_cnt,
+                                _MAX_MASK_DEPTH,
+                            )
 
                 child_tasks = [asyncio.create_task(_fetch_child(cs)) for cs in child_suffixes]
                 try:
@@ -695,6 +709,8 @@ class SipoutProvider:
             parts.append(f"добор по городам: {len(ru_cities)}")
         if mask_shards_total > 0:
             parts.append(f"шардов по маске: {mask_shards_total}")
+        if truncated_shards > 0:
+            parts.append(f"усечено шардов: {truncated_shards}")
         if skipped_non_ru > 0:
             parts.append(f"пропущено (не РФ): {skipped_non_ru}")
 
@@ -734,6 +750,13 @@ class SipoutProvider:
         if status_counts:
             statuses_note = ", ".join(f"{k}={v}" for k, v in status_counts.most_common())
             parts.append(f"статусы: {statuses_note}")
+        if reported_cnt > len(rows):
+            logger.warning(
+                "SipOut did->connected_list returned fewer rows (%d) than reported cnt (%d)",
+                len(rows),
+                reported_cnt,
+            )
+            parts.append(f"неполная выдача API ({len(rows)} из {reported_cnt})")
         if skipped_invalid > 0:
             parts.append(f"пропущено: {skipped_invalid}")
 
@@ -775,16 +798,19 @@ async def check_sipout_connection(
 
             free_status: str
             free_sample_count: int | None = None
+            free_ok = False
             try:
                 free_data = await client.get_readonly("did", "free_list", free_probe_params)
                 free_rows, free_cnt = _extract_list_and_cnt(free_data, action_label="did->free_list")
                 free_sample_count = free_cnt if free_cnt >= len(free_rows) else len(free_rows)
                 city_label = probe_city.name if (probe_city and probe_city.name) else "РФ"
                 free_status = f"доступна (проба {city_label}, маска *00: {free_sample_count} шт.)"
+                free_ok = True
             except SipoutApiError as exc:
                 free_status = f"ошибка ({exc.err_code or f'HTTP {exc.status_code}' if exc.status_code else 'API'})"
 
             connected_total: int | str = "недоступно"
+            connected_ok = False
             try:
                 conn_data = await client.get_readonly("did", "connected_list")
                 conn_rows, conn_cnt = _extract_list_and_cnt(
@@ -792,8 +818,26 @@ async def check_sipout_connection(
                     action_label="did->connected_list",
                 )
                 connected_total = conn_cnt if conn_cnt > 0 else len(conn_rows)
+                connected_ok = True
             except SipoutApiError as exc:
                 connected_total = f"ошибка ({exc.err_code or f'HTTP {exc.status_code}' if exc.status_code else 'API'})"
+
+            if not free_ok and not connected_ok:
+                return ConnectionTestResult(
+                    ok=False,
+                    message=(
+                        f"Справочник SipOut доступен, но оба метода нумерации вернули ошибку. "
+                        f"Витрина свободных: {free_status}; подключённых номеров: {connected_total}."
+                    ),
+                    details={
+                        "cities_count": len(cities),
+                        "ru_cities_count": ru_cities_count,
+                        "regions_count": len(regions),
+                        "free_probe_city": probe_city.city_id if probe_city else None,
+                        "free_sample_count": free_sample_count,
+                        "connected_total": connected_total,
+                    },
+                )
 
             return ConnectionTestResult(
                 ok=True,

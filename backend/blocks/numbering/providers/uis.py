@@ -329,9 +329,15 @@ class UisApiClient:
                     f"Ошибка HTTP UIS Data API ({method_clean}): {safe_exc}"
                 ) from None
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                delay = 2.0 * (attempt + 1) if resp.status_code == 429 else 1.0 * (attempt + 1)
-                await asyncio.sleep(delay)
+            if resp.status_code == 429:
+                if attempt < 2 and self._rate_limit_wait_cap > 0:
+                    retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
+                    wait_sec = float(retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
+                    wait_sec = min(max(0.5, wait_sec), self._rate_limit_wait_cap)
+                    await asyncio.sleep(wait_sec)
+                    continue
+            elif resp.status_code in (502, 503, 504) and attempt < 2:
+                await asyncio.sleep(1.0 * (attempt + 1))
                 continue
 
             if 300 <= resp.status_code < 400:
@@ -378,7 +384,11 @@ class UisApiClient:
                 err_limits = err_meta.get("limits") if isinstance(err_meta.get("limits"), Mapping) else None
                 self._update_limits(err_limits)
 
-                if (err_code == -32029 or (mnemonic or "").lower() == "limit_exceeded") and attempt < 2:
+                if (
+                    (err_code == -32029 or (mnemonic or "").lower() == "limit_exceeded")
+                    and attempt < 2
+                    and self._rate_limit_wait_cap > 0
+                ):
                     day_rem = err_limits.get("day_remaining") if err_limits else None
                     if day_rem is not None and _safe_int(day_rem, 1) <= 0:
                         raise UisApiError(
@@ -390,8 +400,7 @@ class UisApiClient:
                     reset_sec = _safe_int(err_limits.get("minute_reset") if err_limits else None, 5)
                     wait_sec = min(max(1.0, float(reset_sec) + 1.0), self._rate_limit_wait_cap)
                     logger.warning("UIS rate limit hit (-32029) on %s; waiting %.1fs", method_clean, wait_sec)
-                    if wait_sec > 0:
-                        await asyncio.sleep(wait_sec)
+                    await asyncio.sleep(wait_sec)
                     self._mark_minute_window_waited()
                     continue
 
@@ -519,7 +528,10 @@ async def _fetch_first_page_adaptive(
     rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
     meta = result.get("metadata") if isinstance(result.get("metadata"), Mapping) else {}
     total_items = _safe_int(meta.get("total_items"), 0)
-    return rows, total_items, chosen_limit
+    eff_limit = chosen_limit
+    if 0 < len(rows) < chosen_limit and total_items > len(rows):
+        eff_limit = len(rows)
+    return rows, total_items, eff_limit
 
 
 async def _fetch_offset_pages(
@@ -572,9 +584,11 @@ async def _fetch_offset_pages(
                     f"{stage_label}: получено {loaded}",
                 )
 
-        if len(rows) < eff_limit or (total_items > 0 and loaded >= total_items):
+        if total_items > 0 and loaded >= total_items:
             break
-        offset += eff_limit
+        if total_items <= 0 and len(rows) < eff_limit:
+            break
+        offset += len(rows)
         page_num += 1
 
     return loaded, hit_cap
@@ -709,6 +723,7 @@ class UisProvider:
         )
 
         # Step 2: Offset pagination (up to _MAX_OFFSET), or category sharding when showcase exceeds limit.
+        capped_categories: list[str] = []
         if need_more:
             base_params = {"sort": sort_spec} if sort_supported else None
             use_category_shards = total_items > _MAX_OFFSET + eff_limit
@@ -717,7 +732,7 @@ class UisProvider:
                     session.client,
                     "get.available_virtual_numbers",
                     eff_limit=eff_limit,
-                    start_offset=eff_limit,
+                    start_offset=len(first_rows),
                     total_items=total_items,
                     base_params=base_params,
                     on_rows=_collect,
@@ -753,16 +768,19 @@ class UisProvider:
                         else {}
                     )
                     shard_total = _safe_int(shard_meta.get("total_items"), 0)
+                    shard_eff_limit = eff_limit
+                    if 0 < len(shard_first) < eff_limit and shard_total > len(shard_first):
+                        shard_eff_limit = len(shard_first)
                     _collect(shard_first)
                     if shard_first and (
                         (shard_total > 0 and len(shard_first) < shard_total)
-                        or (shard_total <= 0 and len(shard_first) >= eff_limit)
+                        or (shard_total <= 0 and len(shard_first) >= shard_eff_limit)
                     ):
-                        await _fetch_offset_pages(
+                        _, shard_hit_cap = await _fetch_offset_pages(
                             session.client,
                             "get.available_virtual_numbers",
-                            eff_limit=eff_limit,
-                            start_offset=eff_limit,
+                            eff_limit=shard_eff_limit,
+                            start_offset=len(shard_first),
                             total_items=shard_total,
                             base_params=shard_params,
                             on_rows=_collect,
@@ -770,14 +788,23 @@ class UisProvider:
                             stage_label=f"Свободные UIS ({cat})",
                             initial_loaded=len(shard_first),
                         )
+                        if shard_hit_cap:
+                            capped_categories.append(cat)
+                            logger.warning(
+                                "UIS get.available_virtual_numbers category=%s hit offset cap (%d)",
+                                cat,
+                                _MAX_OFFSET,
+                            )
 
         items = list(items_by_number.values())
         with_purchase = sum(1 for i in items if i.purchase_price is not None)
         with_rent = sum(1 for i in items if i.monthly_fee is not None)
         total_note = f"{len(items)}/{total_items}" if total_items > 0 else f"{len(items)}"
+        cap_note = f"; лимит offset для категорий: {', '.join(capped_categories)}" if capped_categories else ""
         details = (
             f"Метод: get.available_virtual_numbers ({strategy}, {total_note}); "
             f"всего уникальных: {len(items)}, с ценой покупки: {with_purchase}, с абонплатой: {with_rent}"
+            f"{cap_note}"
         )
         return ProviderFetchResult(items=items, details=details)
 
@@ -828,15 +855,16 @@ class UisProvider:
                     f"Купленные UIS: получено {loaded_raw}",
                 )
 
+        purchased_hit_cap = False
         if first_rows and (
             (total_items > 0 and loaded_raw < total_items)
             or (total_items <= 0 and len(first_rows) >= eff_limit)
         ):
-            await _fetch_offset_pages(
+            _, purchased_hit_cap = await _fetch_offset_pages(
                 session.client,
                 "get.virtual_numbers",
                 eff_limit=eff_limit,
-                start_offset=eff_limit,
+                start_offset=len(first_rows),
                 total_items=total_items,
                 base_params=None,
                 on_rows=_collect,
@@ -844,6 +872,8 @@ class UisProvider:
                 stage_label="Купленные UIS",
                 initial_loaded=loaded_raw,
             )
+            if purchased_hit_cap:
+                logger.warning("UIS get.virtual_numbers hit offset cap (%d)", _MAX_OFFSET)
 
         items = list(items_by_number.values())
         status_parts = [f"{k}={v}" for k, v in status_counts.most_common(6)]
@@ -851,10 +881,11 @@ class UisProvider:
             skipped_str = ", ".join(f"{k}={v}" for k, v in skipped_counts.most_common(4))
             status_parts.append(f"пропущено: {skipped_str}")
         status_summary = ", ".join(status_parts) if status_parts else "нет записей"
+        cap_note = f"; достигнут лимит offset={_MAX_OFFSET}" if purchased_hit_cap else ""
 
         details = (
             f"Метод: get.virtual_numbers; статусы: {status_summary}; "
-            f"всего: {len(items)} (API UIS не отдаёт цены для купленных номеров)"
+            f"всего: {len(items)} (API UIS не отдаёт цены для купленных номеров){cap_note}"
         )
         return ProviderFetchResult(items=items, details=details)
 
@@ -881,6 +912,7 @@ async def check_uis_connection(
             balance = account.get("balance")
 
             free_total: int | str = "недоступно"
+            free_ok = False
             try:
                 free_res = await client.rpc_call(
                     "get.available_virtual_numbers",
@@ -888,10 +920,12 @@ async def check_uis_connection(
                 )
                 free_meta = free_res.get("metadata") if isinstance(free_res.get("metadata"), Mapping) else {}
                 free_total = _safe_int(free_meta.get("total_items"), len(free_res.get("data") or []))
+                free_ok = True
             except UisApiError as exc:
                 free_total = f"ошибка ({exc.mnemonic or exc.code or '?'})"
 
             purchased_total: int | str = "недоступно"
+            purchased_ok = False
             try:
                 purch_res = await client.rpc_call(
                     "get.virtual_numbers",
@@ -899,6 +933,7 @@ async def check_uis_connection(
                 )
                 purch_meta = purch_res.get("metadata") if isinstance(purch_res.get("metadata"), Mapping) else {}
                 purchased_total = _safe_int(purch_meta.get("total_items"), len(purch_res.get("data") or []))
+                purchased_ok = True
             except UisApiError as exc:
                 purchased_total = f"ошибка ({exc.mnemonic or exc.code or '?'})"
 
@@ -906,6 +941,23 @@ async def check_uis_connection(
             bal_text = f" Баланс: {balance}." if balance is not None else ""
             limits_str = _format_limits_brief(client.last_limits)
             limits_text = f" Лимиты: {limits_str}." if limits_str else ""
+
+            if not free_ok and not purchased_ok:
+                return ConnectionTestResult(
+                    ok=False,
+                    message=(
+                        f"Авторизация в UIS Data API выполнена ({who}), но оба метода нумерации недоступны. "
+                        f"Свободных номеров: {free_total}; подключённых: {purchased_total}.{limits_text}"
+                    ),
+                    details={
+                        "account_name": account_name,
+                        "app_id": app_id,
+                        "balance": balance,
+                        "free_total": free_total,
+                        "purchased_total": purchased_total,
+                        "limits": client.last_limits,
+                    },
+                )
 
             return ConnectionTestResult(
                 ok=True,

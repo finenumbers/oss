@@ -144,6 +144,7 @@ async def execute_block_action(
             "sync_all",
             "sync_free",
             "sync_purchased",
+            "clear_disabled_providers",
         )
         or action_id.startswith("sync_provider_")
     )

@@ -25,6 +25,7 @@ from blocks.numbering.config import (
 )
 from blocks.numbering.sync_service import (
     REGISTERED_PROVIDERS,
+    handle_clear_disabled_providers_action,
     handle_recalculate_enrichment_action,
     handle_sync_all_action,
     handle_sync_free_action,
@@ -138,7 +139,7 @@ NUMBERING_SYNC_BLOCK = BlockDefinition(
     schema_name=NUMBERING_SCHEMA,
     table_name="sync_stages",
     pk_column="stage_id",
-    default_sort_column=None,
+    default_sort_column="source",
     default_sort_dir="asc",
     page_size=100,
     columns=NUMBERING_SYNC_COLUMNS,
@@ -150,7 +151,7 @@ NUMBERING_SYNC_BLOCK = BlockDefinition(
             table_name="sync_stages",
             columns=NUMBERING_SYNC_COLUMNS,
             pk_column="stage_id",
-            default_sort_column=None,
+            default_sort_column="source",
             default_sort_dir="asc",
             default=True,
             description="Актуальное состояние каждого этапа синхронизации по источникам нумерации.",
@@ -206,6 +207,13 @@ NUMBERING_SYNC_BLOCK = BlockDefinition(
             description="Пересчитать Город, Регион, ABC, Маску, Тип, Продажу, Премиум, Оператора и Географию из локальных справочников",
             run_in_worker=True,
         ),
+        ActionSpec(
+            id="clear_disabled_providers",
+            label="Очистить отключённых",
+            description="Удалить из разделов «Свободные» и «Купленные» номера источников, отключённых в настройках блока «Нумерация»",
+            confirm="Удалить все загруженные номера (свободные и купленные) отключённых источников нумерации?",
+            run_in_worker=True,
+        ),
     ),
     action_handlers={
         "sync_all": handle_sync_all_action,
@@ -219,6 +227,7 @@ NUMBERING_SYNC_BLOCK = BlockDefinition(
             for provider in REGISTERED_PROVIDERS
         },
         "recalculate": handle_recalculate_enrichment_action,
+        "clear_disabled_providers": handle_clear_disabled_providers_action,
     },
     startup_hook=startup_seed_numbering_sync_stages,
     migrations_dir=Path(__file__).resolve().parent / "migrations",
