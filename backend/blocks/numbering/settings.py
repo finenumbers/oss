@@ -21,6 +21,11 @@ from blocks.numbering.providers.runexis import (
     RUNEXIS_DEFAULT_URL,
     check_runexis_connection,
 )
+from blocks.numbering.providers.sipout import (
+    SIPOUT_DEFAULT_URL,
+    SIPOUT_DOCS_URL,
+    check_sipout_connection,
+)
 from blocks.numbering.providers.uis import (
     UIS_DEFAULT_URL,
     UIS_DOCS_URL,
@@ -31,6 +36,7 @@ _RUNEXIS_SECTION = "Авторизация в Runexis (DID API)"
 _UIS_SECTION = "Авторизация в UIS (Data API)"
 _MCN_SECTION = "Авторизация в MCN Telecom"
 _EXOLVE_SECTION = "Авторизация в MTS Exolve"
+_SIPOUT_SECTION = "Авторизация в SipOut"
 
 NUMBERING_SETTINGS = GroupSettingsSpec(
     group_id=NUMBERING_GROUP_ID,
@@ -265,6 +271,54 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             section=_EXOLVE_SECTION,
             layout="checkbox_inline",
         ),
+        SettingFieldSpec(
+            key="sipout_enabled",
+            label="Включить загрузку нумерации из SipOut",
+            type="boolean",
+            default=True,
+            description="Отключите, если нужно временно пропустить SipOut при общей синхронизации.",
+            section=_SIPOUT_SECTION,
+            section_url=SIPOUT_DOCS_URL,
+            section_description=(
+                "Подключение к SipOut User API строго в режиме чтения "
+                "(GET did->get_cities, did->free_list, did->connected_list). "
+                "API-ключ берётся в личном кабинете SipOut в разделе «Документация API»."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="sipout_api_url",
+            label="URL API SipOut",
+            type="url",
+            default=SIPOUT_DEFAULT_URL,
+            placeholder=SIPOUT_DEFAULT_URL,
+            description=(
+                "Адрес эндпоинта SipOut API (по умолчанию https://lk.sipout.net/userapi/). "
+                "Параметры key/method/action подставляются автоматически."
+            ),
+            section=_SIPOUT_SECTION,
+        ),
+        SettingFieldSpec(
+            key="sipout_api_key",
+            label="API-ключ (key)",
+            type="password",
+            secret=True,
+            placeholder="Введите API-ключ SipOut",
+            description=(
+                "Постоянный API-ключ из раздела «Документация API» личного кабинета SipOut "
+                "(хранится в зашифрованном виде)."
+            ),
+            section=_SIPOUT_SECTION,
+        ),
+        SettingFieldSpec(
+            key="sipout_verify_ssl",
+            label="Проверять SSL-сертификат (TLS)",
+            type="boolean",
+            default=True,
+            description="Рекомендуется держать включённым для работы с https://lk.sipout.net/userapi/.",
+            section=_SIPOUT_SECTION,
+            layout="checkbox_inline",
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -305,6 +359,16 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             description=(
                 "Проверяет Bearer-ключ в MTS Exolve Numbering API (справочник типов и регионов), "
                 "доступность витрины свободных номеров и количество купленных номеров."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="sipout_api",
+            section=_SIPOUT_SECTION,
+            handler=check_sipout_connection,
+            label="Проверить связь",
+            description=(
+                "Проверяет API-ключ SipOut (did->get_cities), доступность витрины свободных номеров "
+                "(did->free_list) и количество подключённых номеров (did->connected_list)."
             ),
         ),
     ),

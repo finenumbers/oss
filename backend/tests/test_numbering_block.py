@@ -64,6 +64,19 @@ from blocks.numbering.providers.runexis import (
     check_runexis_connection,
     normalize_runexis_base_url,
 )
+from blocks.numbering.providers.sipout import (
+    SIPOUT_DEFAULT_URL,
+    SIPOUT_PROVIDER_ID,
+    SIPOUT_PROVIDER_LABEL,
+    SipoutApiClient,
+    SipoutApiError,
+    SipoutConfig,
+    SipoutConfigError,
+    SipoutProvider,
+    build_sipout_config,
+    check_sipout_connection,
+    normalize_sipout_api_url,
+)
 from blocks.numbering.providers.uis import (
     UIS_DEFAULT_URL,
     UIS_PROVIDER_ID,
@@ -676,6 +689,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
             "sync_provider_uis",
             "sync_provider_mcn",
             "sync_provider_exolve",
+            "sync_provider_sipout",
         ]
 
     sync_meta_resp = await client.get(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/meta")
@@ -690,6 +704,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "sync_provider_uis",
         "sync_provider_mcn",
         "sync_provider_exolve",
+        "sync_provider_sipout",
         "recalculate",
     ]
 
@@ -697,7 +712,13 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
     assert settings_resp.status_code == 200
     settings_body = settings_resp.json()
     test_ids = [ct["id"] for ct in settings_body["connection_tests"]]
-    assert test_ids == ["runexis_did_api", "uis_data_api", "mcn_telecom_api", "exolve_numbering_api"]
+    assert test_ids == [
+        "runexis_did_api",
+        "uis_data_api",
+        "mcn_telecom_api",
+        "exolve_numbering_api",
+        "sipout_api",
+    ]
 
 
 @pytest.mark.asyncio
@@ -713,7 +734,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     assert skip_res["configured_providers"] == 0
     stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_q.status_code == 200
-    assert len(stages_q.json()["rows"]) == 20
+    assert len(stages_q.json()["rows"]) == 25
     assert all(r["status"] == STAGE_STATUS_SKIPPED for r in stages_q.json()["rows"])
 
     # 2. Seed another source row to ensure Runexis sync only touches source='Runexis'
@@ -796,7 +817,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     stages_after = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_after.status_code == 200
     stage_rows = stages_after.json()["rows"]
-    assert len(stage_rows) == 20
+    assert len(stage_rows) == 25
     runexis_stages = [r for r in stage_rows if r["source"] == RUNEXIS_PROVIDER_LABEL]
     assert len(runexis_stages) == 5
     assert all(r["status"] == STAGE_STATUS_DONE for r in runexis_stages)
@@ -2445,6 +2466,447 @@ async def test_numbering_multi_provider_exolve_isolation_and_per_source_actions(
         assert body1["deduplicated"] is False
 
         r2 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_exolve", json={})
+        assert r2.status_code == 200
+        body2 = r2.json()
+        assert body2["command_id"] == body1["command_id"]
+        assert body2["deduplicated"] is True
+
+
+# ---------------------------------------------------------------------------
+# SipOut User API tests
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_sipout_transport(
+    *,
+    expected_key: str = "test-sipout-secret-key-0123456789",
+    forbid_http_403: bool = False,
+    cap_unfiltered_free: int | None = None,
+    cap_city_free: int | None = None,
+    extra_moscow_count: int = 0,
+    rate_limit_once: bool = False,
+    fail_transport_with_url: bool = False,
+) -> tuple[httpx.MockTransport, list[tuple[str, dict[str, str]]]]:
+    """Synthetic SipOut User API mock transport using RFC 2606 / example.com test data."""
+    seen: list[tuple[str, dict[str, str]]] = []
+    state = {"rate_limited": False}
+
+    cities_list = [
+        {"id": "41", "name": "Москва", "eng_name": "Moscow", "region_id": "77"},
+        {"id": "1073", "name": "DEF Мобильные +СМС", "eng_name": "DEF_SMS", "region_id": "77"},
+        {"id": "1074", "name": "Foreign Test City", "eng_name": "Foreign_Test", "region_id": "0"},
+    ]
+    regions_list = [
+        {"id": "77", "name": "Москва", "capital_city": "41", "eng_name": "Moscow", "gmt": "3"},
+    ]
+
+    free_rows: list[dict[str, Any]] = [
+        {"did": "74951112233", "price": "222", "city_id": "41"},
+        {"did": "79017770000", "price": "333.50", "city_id": "1073"},
+        {"did": "12125550199", "price": "500", "city_id": "1074"},  # non-RU skipped
+    ]
+    for i in range(extra_moscow_count):
+        free_rows.append(
+            {
+                "did": f"7495300{i:04d}",
+                "price": "299",
+                "city_id": "41",
+            }
+        )
+
+    connected_rows: list[dict[str, Any]] = [
+        {
+            "did": "74955556677",
+            "user_comment": "Test Line 1",
+            "order_id": "101",
+            "doc_status": "ok",
+            "order_doc_required": "1",
+            "doc_required": "1",
+            "status": "default",
+            "city_id": "41",
+            "has_sms": "0",
+            "sign": True,
+        },
+        {
+            "did": "9018889900",  # 10-digit RU normalized to 79018889900
+            "user_comment": "Test Line 2",
+            "order_id": "102",
+            "doc_status": "ok",
+            "order_doc_required": "1",
+            "doc_required": "1",
+            "status": "ok",
+            "city_id": "1073",
+            "has_sms": "1",
+            "sign": True,
+        },
+        {
+            "did": "442079460000",  # non-RU skipped
+            "status": "default",
+            "city_id": "1074",
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        seen.append((request.method, params))
+
+        if fail_transport_with_url:
+            raise httpx.ConnectError(f"Connection failed to {request.url}")
+
+        if forbid_http_403:
+            return httpx.Response(403, json={"result": "bad", "err": "forbidden"})
+
+        if params.get("key") != expected_key:
+            return httpx.Response(
+                200,
+                json={"result": "bad", "err": "wrong_key", "err_text": "Неверный API-ключ"},
+            )
+
+        if rate_limit_once and not state["rate_limited"]:
+            state["rate_limited"] = True
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"result": "bad"})
+
+        method = params.get("method")
+        action = params.get("action")
+        if method == "did" and action == "get_cities":
+            return httpx.Response(
+                200,
+                json={"result": "ok", "data": {"cities": cities_list, "regions": regions_list}},
+            )
+
+        if method == "did" and action == "free_list":
+            rows = list(free_rows)
+            city_id = params.get("city_id")
+            if city_id:
+                rows = [r for r in rows if str(r.get("city_id")) == city_id]
+            mask = params.get("mask")
+            if mask:
+                if mask.startswith("*"):
+                    suffix = mask[1:]
+                    rows = [r for r in rows if str(r.get("did", "")).endswith(suffix)]
+                else:
+                    rows = [r for r in rows if mask in str(r.get("did", ""))]
+
+            total_cnt = len(rows)
+            if not city_id and not mask and cap_unfiltered_free is not None:
+                rows = rows[:cap_unfiltered_free]
+            elif city_id and cap_city_free is not None:
+                rows = rows[:cap_city_free]
+
+            return httpx.Response(
+                200,
+                json={"result": "ok", "data": {"cnt": total_cnt, "list": rows}},
+            )
+
+        if method == "did" and action == "connected_list":
+            return httpx.Response(
+                200,
+                json={"result": "ok", "data": {"cnt": len(connected_rows), "list": connected_rows}},
+            )
+
+        return httpx.Response(404, json={"result": "bad", "err": "unknown_action"})
+
+    return httpx.MockTransport(handler), seen
+
+
+def test_normalize_sipout_api_url_and_ssrf_guards() -> None:
+    assert normalize_sipout_api_url(None) == SIPOUT_DEFAULT_URL
+    assert (
+        normalize_sipout_api_url("https://lk.sipout.example")
+        == "https://lk.sipout.example/userapi/"
+    )
+    assert (
+        normalize_sipout_api_url("https://lk.sipout.example/userapi")
+        == "https://lk.sipout.example/userapi/"
+    )
+    assert (
+        normalize_sipout_api_url("https://lk.sipout.example/userapi_doc/")
+        == "https://lk.sipout.example/userapi/"
+    )
+
+    cfg = build_sipout_config(
+        {
+            "sipout_api_url": "https://lk.sipout.example/userapi/",
+            "sipout_api_key": "  my-sipout-key-123  ",
+        }
+    )
+    assert cfg.api_key == "my-sipout-key-123"
+    assert cfg.verify_ssl is True
+
+    with pytest.raises(SipoutConfigError):
+        build_sipout_config({"sipout_api_url": "https://lk.sipout.example/userapi/"})
+
+    for bad_url in (
+        "http://127.0.0.1:8080/userapi/",
+        "http://169.254.169.254/latest",
+        "http://localhost/userapi/",
+        "https://user:pass@lk.sipout.example/userapi/",
+        "https://lk.sipout.example/userapi/?key=secret123",
+    ):
+        with pytest.raises(SipoutConfigError):
+            normalize_sipout_api_url(bad_url)
+
+
+@pytest.mark.asyncio
+async def test_sipout_client_enforces_strict_read_only_allowlist_and_redacts_key() -> None:
+    secret_key = "ultra-secret-sipout-key-999999"
+    transport, seen = _make_mock_sipout_transport(expected_key=secret_key)
+    cfg = SipoutConfig(api_url="https://lk.sipout.example/userapi/", api_key=secret_key)
+
+    async with SipoutApiClient(cfg, transport=transport) as client:
+        for method_name in ("get", "post", "put", "patch", "delete"):
+            assert not hasattr(client, method_name)
+
+        for forbidden_method, forbidden_action in (
+            ("did", "connect"),
+            ("did", "switch_off"),
+            ("peer", "new"),
+            ("peer", "edit"),
+            ("peer", "remove"),
+            ("ai", "add"),
+            ("balance", "get"),
+        ):
+            with pytest.raises(SipoutApiError, match="строго в режиме чтения"):
+                await client.get_readonly(forbidden_method, forbidden_action)
+    assert seen == []
+
+    # Network error containing full request URL MUST NOT leak the API key
+    fail_transport, _ = _make_mock_sipout_transport(
+        expected_key=secret_key,
+        fail_transport_with_url=True,
+    )
+    async with SipoutApiClient(cfg, transport=fail_transport, rate_limit_wait_cap=0.0) as client:
+        with pytest.raises(SipoutApiError) as exc_info:
+            await client.get_readonly("did", "get_cities")
+        assert secret_key not in str(exc_info.value)
+        assert "key=***" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_sipout_connection_check_success_and_errors() -> None:
+    base_settings = {
+        "sipout_api_url": "https://lk.sipout.example/userapi/",
+        "sipout_api_key": "test-sipout-secret-key-0123456789",
+    }
+
+    transport, seen = _make_mock_sipout_transport(extra_moscow_count=120)
+    res = await check_sipout_connection(base_settings, transport=transport)
+    assert res.ok is True
+    assert "городов/категорий 3 (РФ: 2)" in res.message
+    assert "проба Москва, маска *00: 2 шт." in res.message
+    assert "подключённых номеров: 3" in res.message
+    assert res.details["free_probe_city"] == "41"
+    assert res.details["free_sample_count"] == 2
+    assert res.details["connected_total"] == 3
+    assert all(m == "GET" for m, _p in seen)
+    assert {(p["method"], p["action"]) for _m, p in seen} == {
+        ("did", "get_cities"),
+        ("did", "free_list"),
+        ("did", "connected_list"),
+    }
+    free_probe = next(p for _m, p in seen if p["action"] == "free_list")
+    assert free_probe["city_id"] == "41"
+    assert free_probe["mask"] == "*00"
+
+    # Wrong API key -> result=bad
+    res_bad = await check_sipout_connection(
+        {**base_settings, "sipout_api_key": "wrong-key-value"},
+        transport=transport,
+    )
+    assert res_bad.ok is False
+    assert "Ошибка авторизации SipOut" in res_bad.message
+    assert "wrong-key-value" not in res_bad.message
+
+    # HTTP 403
+    transport_403, _ = _make_mock_sipout_transport(forbid_http_403=True)
+    res_403 = await check_sipout_connection(base_settings, transport=transport_403)
+    assert res_403.ok is False
+    assert "HTTP 403" in res_403.message
+
+
+@pytest.mark.asyncio
+async def test_sipout_provider_fast_path_and_prices() -> None:
+    transport, seen = _make_mock_sipout_transport(rate_limit_once=True)
+    provider = SipoutProvider(transport=transport, rate_limit_wait_cap=0.01)
+
+    async def _noop_progress(_p: str, _r: int | None, _d: str | None) -> None:
+        return None
+
+    session, details = await provider.open_session(
+        {
+            "sipout_api_url": "https://lk.sipout.example/userapi/",
+            "sipout_api_key": "test-sipout-secret-key-0123456789",
+        },
+        _noop_progress,
+    )
+    try:
+        assert "городов/категорий: 3" in details
+        assert "РФ: 2" in details
+        assert "DEF: 1" in details
+
+        free_res = await provider.fetch_free_numbers(session, _noop_progress)
+        by_num = {it.full_number: it for it in free_res.items}
+        assert set(by_num.keys()) == {"74951112233", "79017770000"}
+        assert by_num["74951112233"].purchase_price == Decimal("0.00")
+        assert by_num["74951112233"].monthly_fee == Decimal("222.00")
+        assert by_num["79017770000"].purchase_price == Decimal("0.00")
+        assert by_num["79017770000"].monthly_fee == Decimal("333.50")
+        assert "пропущено (не РФ): 1" in free_res.details
+        assert "добор по городам" not in free_res.details
+
+        # Fast path issued exactly 1 unfiltered free_list GET call
+        free_calls = [p for _m, p in seen if p.get("action") == "free_list"]
+        assert len(free_calls) == 1
+        assert "city_id" not in free_calls[0]
+
+        purch_res = await provider.fetch_purchased_numbers(session, _noop_progress)
+        p_by_num = {it.full_number: it for it in purch_res.items}
+        assert set(p_by_num.keys()) == {"74955556677", "79018889900"}
+        assert p_by_num["74955556677"].purchase_price is None
+        assert p_by_num["74955556677"].monthly_fee is None
+        assert "пропущено: 1" in purch_res.details
+        assert "статусы:" in purch_res.details
+
+        assert all(
+            m == "GET" and (p["method"], p["action"]) in {
+                ("did", "get_cities"),
+                ("did", "free_list"),
+                ("did", "connected_list"),
+            }
+            for m, p in seen
+        )
+    finally:
+        await provider.close_session(session)
+
+
+@pytest.mark.asyncio
+async def test_sipout_provider_capped_fallback_to_cities_and_mask_sharding() -> None:
+    transport, seen = _make_mock_sipout_transport(
+        cap_unfiltered_free=5,  # Simulates server truncating unfiltered free_list
+        cap_city_free=20,  # Simulates Moscow city exceeding single-call cap -> triggers *0..*9 sharding
+        extra_moscow_count=45,
+    )
+    provider = SipoutProvider(transport=transport, rate_limit_wait_cap=0.01, free_concurrency=4)
+
+    async def _noop_progress(_p: str, _r: int | None, _d: str | None) -> None:
+        return None
+
+    session, _ = await provider.open_session(
+        {
+            "sipout_api_url": "https://lk.sipout.example/userapi/",
+            "sipout_api_key": "test-sipout-secret-key-0123456789",
+        },
+        _noop_progress,
+    )
+    try:
+        free_res = await provider.fetch_free_numbers(session, _noop_progress)
+        by_num = {it.full_number: it for it in free_res.items}
+        # 1 base Moscow + 45 extra Moscow + 1 DEF = 47 RU numbers recovered across city + mask fallback
+        assert len(by_num) == 47
+        assert "добор по городам: 2" in free_res.details
+        assert "шардов по маске: 10" in free_res.details
+
+        free_calls = [p for _m, p in seen if p.get("action") == "free_list"]
+        # Foreign city (region_id="0", id="1074") is never queried
+        assert all(c.get("city_id") != "1074" for c in free_calls)
+        # Suffix shards *0..*9 were issued for Moscow (city_id=41)
+        moscow_masks = {c["mask"] for c in free_calls if c.get("city_id") == "41" and c.get("mask")}
+        assert moscow_masks == {f"*{d}" for d in "0123456789"}
+    finally:
+        await provider.close_session(session)
+
+
+@pytest.mark.asyncio
+async def test_numbering_multi_provider_sipout_isolation_and_per_source_actions(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    await save_group_settings(
+        pool,
+        app.state.registry.get_group_settings(NUMBERING_GROUP_ID),
+        {
+            "exolve_enabled": True,
+            "exolve_api_url": "https://api.exolve.example",
+            "exolve_api_token": "test-exolve-api-key",
+            "sipout_enabled": True,
+            "sipout_api_url": "https://lk.sipout.example/userapi/",
+            "sipout_api_key": "test-sipout-secret-key-0123456789",
+        },
+    )
+
+    exolve_transport, _ = _make_mock_exolve_transport()
+    sipout_transport, _ = _make_mock_sipout_transport()
+    providers = (
+        ExolveProvider(transport=exolve_transport, rate_limit_wait_cap=0.01),
+        SipoutProvider(transport=sipout_transport, rate_limit_wait_cap=0.01),
+    )
+
+    # 1. Sync ONLY SipOut
+    sipout_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=providers,
+        provider_ids=(SIPOUT_PROVIDER_ID,),
+    )
+    assert sipout_res["errors"] == []
+    assert sipout_res["free_total"] == 2
+    assert sipout_res["purchased_total"] == 2
+
+    sipout_free_q = await client.post(
+        f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows",
+        json={"filters": {"source": {"values": [SIPOUT_PROVIDER_LABEL]}}},
+    )
+    assert sipout_free_q.status_code == 200
+    sipout_free_rows = {r["local_number"]: r for r in sipout_free_q.json()["rows"]}
+    assert set(sipout_free_rows.keys()) == {"111-22-33", "777-00-00"}
+    assert sipout_free_rows["111-22-33"]["city"] == "Москва"
+    assert sipout_free_rows["111-22-33"]["mask_type"] == "Золотой"
+    assert sipout_free_rows["111-22-33"]["operator"] == "ООО Тест Телеком"
+    assert float(sipout_free_rows["111-22-33"]["purchase_price"]) == 0.0
+    assert float(sipout_free_rows["111-22-33"]["monthly_fee"]) == 222.0
+    assert float(sipout_free_rows["777-00-00"]["purchase_price"]) == 0.0
+    assert float(sipout_free_rows["777-00-00"]["monthly_fee"]) == 333.5
+
+    sipout_purch_q = await client.post(
+        f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows",
+        json={"filters": {"source": {"values": [SIPOUT_PROVIDER_LABEL]}}},
+    )
+    assert sipout_purch_q.status_code == 200
+    sipout_purch_rows = {r["local_number"]: r for r in sipout_purch_q.json()["rows"]}
+    assert set(sipout_purch_rows.keys()) == {"555-66-77", "888-99-00"}
+    assert sipout_purch_rows["555-66-77"]["purchase_price"] is None
+    assert sipout_purch_rows["555-66-77"]["monthly_fee"] is None
+
+    # 2. Sync ONLY MTS Exolve -> SipOut rows stay intact
+    exolve_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=providers,
+        provider_ids=(EXOLVE_PROVIDER_ID,),
+    )
+    assert exolve_res["errors"] == []
+    assert exolve_res["free_total"] == 6  # 2 SipOut + 4 Exolve
+    assert exolve_res["purchased_total"] == 4  # 2 SipOut + 2 Exolve
+
+    # 3. Re-enrich updates stage counters independently
+    await reenrich_all_numbering_tables(pool, providers=providers)
+    stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
+    stages_by_id = {r["stage_id"]: r for r in stages_q.json()["rows"]}
+    assert stages_by_id["sipout:03_free_enrich"]["rows_loaded"] == 2
+    assert stages_by_id["sipout:05_purchased_enrich"]["rows_loaded"] == 2
+    assert stages_by_id["exolve:03_free_enrich"]["rows_loaded"] == 4
+
+    # 4. Per-provider action endpoint works and deduplicates across all 3 numbering blocks
+    for block_id in (NUMBERING_SYNC_BLOCK_ID, NUMBERING_FREE_BLOCK_ID, NUMBERING_PURCHASED_BLOCK_ID):
+        r1 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_sipout", json={})
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["mode"] == "worker"
+        assert body1["deduplicated"] is False
+
+        r2 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_sipout", json={})
         assert r2.status_code == 200
         body2 = r2.json()
         assert body2["command_id"] == body1["command_id"]

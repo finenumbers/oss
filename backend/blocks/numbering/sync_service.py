@@ -33,6 +33,7 @@ from blocks.numbering.providers.base import NumberingProvider, ProgressCallback
 from blocks.numbering.providers.exolve import ExolveProvider
 from blocks.numbering.providers.mcn import McnProvider
 from blocks.numbering.providers.runexis import RunexisProvider
+from blocks.numbering.providers.sipout import SipoutProvider
 from blocks.numbering.providers.uis import UisProvider
 
 logger = logging.getLogger("oss.numbering.sync")
@@ -45,6 +46,7 @@ REGISTERED_PROVIDERS: tuple[NumberingProvider, ...] = (
     UisProvider(),
     McnProvider(),
     ExolveProvider(),
+    SipoutProvider(),
 )
 
 
