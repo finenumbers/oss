@@ -130,7 +130,7 @@ class RowHighlightSpec:
 
     column: str
     equals: str
-    tone: Literal["danger", "warning", "info", "success", "muted"] = "danger"
+    tone: Literal["critical", "danger", "warning", "info", "success", "muted"] = "danger"
 
     def __post_init__(self) -> None:
         validate_identifier(self.column, "row_highlight column")

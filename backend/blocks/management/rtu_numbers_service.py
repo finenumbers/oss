@@ -21,6 +21,7 @@ _NON_DIGITS_RE = re.compile(r"\D+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _COMMA_SPACE_RE = re.compile(r"\s*,\s*")
 _MOBILE_RF_CITY_KEY = "мобильные рф"
+MISSING_MINTSIFRY_LABEL = "Нет в реестре МинЦифры"
 _MOBILE_RF_REGION_REPLACEMENTS: dict[str, str] = {
     "московская область, город москва": "Московская область",
     "город москва, московская область": "Московская область",
@@ -331,10 +332,24 @@ async def rebuild_rtu_numbers(pool: asyncpg.Pool) -> dict[str, int]:
 
             # Single indexed batched lookup against block_directories.numbering_resource
             nr_by_n10: dict[str, tuple[str | None, str | None]] = {}
+            mintsifry_has_rows = False
             has_nr = await conn.fetchval(
                 "SELECT to_regclass('block_directories.numbering_resource') IS NOT NULL"
             )
-            if has_nr and eq_rows:
+            if has_nr:
+                mintsifry_has_rows = bool(
+                    await conn.fetchval(
+                        """
+                        SELECT EXISTS(
+                            SELECT 1
+                            FROM block_directories.numbering_resource
+                            WHERE NULLIF(BTRIM(operator), '') IS NOT NULL
+                            LIMIT 1
+                        )
+                        """
+                    )
+                )
+            if mintsifry_has_rows and eq_rows:
                 unique_n10 = sorted(
                     {
                         str(r["endpoint_number"])[1:]
@@ -353,6 +368,7 @@ async def rebuild_rtu_numbers(pool: asyncpg.Pool) -> dict[str, int]:
                             WHERE code = left(u.n10, 3)
                               AND full_from <= u.n10::bigint
                               AND full_to >= u.n10::bigint
+                              AND NULLIF(BTRIM(operator), '') IS NOT NULL
                             ORDER BY (full_to - full_from) ASC, id ASC
                             LIMIT 1
                         ) AS nr ON TRUE
@@ -408,6 +424,9 @@ async def rebuild_rtu_numbers(pool: asyncpg.Pool) -> dict[str, int]:
                     operator, geography = nr_by_n10.get(full_number[1:], (None, None))
 
                 region = resolve_effective_region(city, region, geography)
+                if mintsifry_has_rows and not operator:
+                    operator = MISSING_MINTSIFRY_LABEL
+                    geography = MISSING_MINTSIFRY_LABEL
                 status = "Активно" if bool(eq["enabled"]) else "Неактивно"
                 sort_key = f"{abc_formatted or ''}|{local_digits or full_number}|{eq_id:010d}"
 

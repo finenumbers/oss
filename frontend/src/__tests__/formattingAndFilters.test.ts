@@ -144,4 +144,42 @@ describe('DataTable cell formatting, safe links, row gaps, and highlights', () =
     expect(resolveRowTone({ category: 'Фантомный', last_cdr: false }, cdrRules)).toBe('success');
     expect(resolveRowTone({ category: 'Исходящий', last_cdr: false }, cdrRules)).toBe('muted');
   });
+
+  it('highlights RTU numbers missing Mintsifry registry with critical tone ahead of muted', () => {
+    const rtuNumbersRules: RowHighlightSpec[] = [
+      { column: 'operator', equals: 'Нет в реестре МинЦифры', tone: 'critical' },
+      { column: 'geography', equals: 'Нет в реестре МинЦифры', tone: 'critical' },
+      { column: 'status', equals: 'Неактивно', tone: 'muted' },
+    ];
+    expect(
+      resolveRowTone(
+        {
+          operator: 'Нет в реестре МинЦифры',
+          geography: 'Нет в реестре МинЦифры',
+          status: 'Неактивно',
+        },
+        rtuNumbersRules,
+      ),
+    ).toBe('critical');
+    expect(
+      resolveRowTone(
+        {
+          operator: 'ООО ТестОператор',
+          geography: 'Новосибирская область',
+          status: 'Неактивно',
+        },
+        rtuNumbersRules,
+      ),
+    ).toBe('muted');
+    expect(
+      resolveRowTone(
+        {
+          operator: 'ООО ТестОператор',
+          geography: 'Новосибирская область',
+          status: 'Активно',
+        },
+        rtuNumbersRules,
+      ),
+    ).toBeNull();
+  });
 });

@@ -288,6 +288,9 @@ describe('CSS tokens and Stage 4 styling invariants', () => {
 
     expect(tokensCss).toContain('--table-row-height: 20px;');
     expect(tokensCss).toContain('--font-size-xs:');
+    expect(appCss).toContain('.oss-tr.is-tone-critical .oss-td');
+    expect(appCss).toContain('.oss-tr.is-tone-critical:hover .oss-td');
+    expect(appCss).toContain('.oss-tr.is-tone-critical .oss-td.is-bold-black');
     expect(appCss).toContain('.oss-tr.is-tone-warning .oss-td');
     expect(appCss).toContain('.oss-tr.is-tone-warning:hover .oss-td');
     expect(appCss).toContain('.oss-toolbar-toggle.tone-warning.is-active');

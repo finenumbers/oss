@@ -9,6 +9,7 @@ from app.core.block_contract import (
     RowHighlightSpec,
 )
 from blocks.management.rtu_numbers_service import (
+    MISSING_MINTSIFRY_LABEL,
     handle_refresh_rtu_numbers_action,
     startup_rebuild_rtu_numbers,
 )
@@ -144,6 +145,16 @@ MANAGEMENT_RTU_NUMBERS_BLOCK = BlockDefinition(
     page_size=100,
     columns=MANAGEMENT_RTU_NUMBERS_COLUMNS,
     row_highlights=(
+        RowHighlightSpec(
+            column="operator",
+            equals=MISSING_MINTSIFRY_LABEL,
+            tone="critical",
+        ),
+        RowHighlightSpec(
+            column="geography",
+            equals=MISSING_MINTSIFRY_LABEL,
+            tone="critical",
+        ),
         RowHighlightSpec(
             column="status",
             equals="Неактивно",

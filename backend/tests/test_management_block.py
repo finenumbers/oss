@@ -12,6 +12,7 @@ from app.main import create_app
 from blocks.directories.numbering_collector import replace_numbering_table
 from blocks.management.rtu_numbers_block import MANAGEMENT_RTU_NUMBERS_BLOCK
 from blocks.management.rtu_numbers_service import (
+    MISSING_MINTSIFRY_LABEL,
     compute_canonical_mask,
     format_abc_and_local,
     format_local_number_dashes,
@@ -324,6 +325,11 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert cols_by_key["local_number"]["align"] == "right"
     assert cols_by_key["local_number"]["format"] == "mono_bold"
     assert cols_by_key["status"]["align"] == "center"
+    assert meta["row_highlights"] == [
+        {"column": "operator", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
+        {"column": "geography", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
+        {"column": "status", "equals": "Неактивно", "tone": "muted"},
+    ]
 
     # Verify bold key-column formats across all 8 configured sections
     expected_bold: list[tuple[str, str | None, tuple[str, ...]]] = [
@@ -375,6 +381,8 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
             _eq_row(13, True, "PBX_73842220000", "Клиент Кемерово", 6, "73842220000", None),
             _eq_row(14, True, "PBX_73655412345", "Клиент Бахчисарай", 6, "73655412345", 2),
             _eq_row(15, True, "PBX_78001112331", "Клиент 800", 6, "78001112331", 16),
+            _eq_row(16, True, "PBX_74701112233", "Клиент без МинЦифры", 6, "74701112233", 2),
+            _eq_row(17, False, "PBX_79990001122", "Мобильный без МинЦифры", 6, "79990001122", 1),
         ],
     )
 
@@ -397,7 +405,7 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
 
     # 6. Query management_rtu_numbers and verify sort order (ABC ASC, Номер ASC) + every column
     resp = (await client.post("/api/blocks/management_rtu_numbers/rows", json={})).json()
-    assert resp["table_total"] == 6
+    assert resp["table_total"] == 8
     rows = resp["rows"]
 
     assert [(r["abc"], r["local_number"]) for r in rows] == [
@@ -405,8 +413,10 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
         ("+7 (383)", "200-34-43"),
         ("+7 (383)", "200-34-44"),
         ("+7 (3842)", "22-00-00"),
+        ("+7 (470)", "111-22-33"),
         ("+7 (800)", "111-23-31"),
         ("+7 (900)", "012-34-56"),
+        ("+7 (999)", "000-11-22"),
     ]
 
     # 5-digit Бахчисарай
@@ -438,22 +448,34 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert rows[3]["sale_price"] == "По запросу"
     assert rows[3]["premium_price"] == 9000
 
+    # 7-digit unlisted code 7470 (not covered by Mintsifry registry)
+    assert rows[4]["operator"] == MISSING_MINTSIFRY_LABEL
+    assert rows[4]["geography"] == MISSING_MINTSIFRY_LABEL
+    assert rows[4]["status"] == "Активно"
+
     # 7-digit 800 (Бесплатный вызов)
-    assert rows[4]["city"] == "Бесплатный вызов"
-    assert rows[4]["region"] == "Российская Федерация"
-    assert rows[4]["mask"] == "XXXYZZX"
-    assert rows[4]["mask_type"] == "Красивый 800"
-    assert rows[4]["sale_price"] == "80000"
-    assert rows[4]["premium_price"] == 5000
-    assert rows[4]["operator"] == "ООО ТестОператор-4"
+    assert rows[5]["city"] == "Бесплатный вызов"
+    assert rows[5]["region"] == "Российская Федерация"
+    assert rows[5]["mask"] == "XXXYZZX"
+    assert rows[5]["mask_type"] == "Красивый 800"
+    assert rows[5]["sale_price"] == "80000"
+    assert rows[5]["premium_price"] == 5000
+    assert rows[5]["operator"] == "ООО ТестОператор-4"
 
     # 7-digit Мобильный (Город = Мобильные РФ -> Регион заполняется из Географии)
-    assert rows[5]["city"] == "Мобильные РФ"
-    assert rows[5]["geography"] == "Новосибирская область"
-    assert rows[5]["region"] == "Новосибирская область"
-    assert rows[5]["operator"] == "ООО ТестОператор-5"
+    assert rows[6]["city"] == "Мобильные РФ"
+    assert rows[6]["geography"] == "Новосибирская область"
+    assert rows[6]["region"] == "Новосибирская область"
+    assert rows[6]["operator"] == "ООО ТестОператор-5"
+
+    # 7-digit Мобильный not covered by Mintsifry -> sentinel in operator & geography, region stays tariff region
+    assert rows[7]["city"] == "Мобильные РФ"
+    assert rows[7]["region"] == "Российская Федерация"
+    assert rows[7]["operator"] == MISSING_MINTSIFRY_LABEL
+    assert rows[7]["geography"] == MISSING_MINTSIFRY_LABEL
+    assert rows[7]["status"] == "Неактивно"
 
     # 7. Verify XLSX export works
     exp = await client.post("/api/blocks/management_rtu_numbers/export/xlsx", json={})
     assert exp.status_code == 200
-    assert int(exp.headers["x-export-row-count"]) == 6
+    assert int(exp.headers["x-export-row-count"]) == 8

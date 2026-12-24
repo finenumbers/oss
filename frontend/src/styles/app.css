@@ -906,6 +906,26 @@ input {
   background: #f5f8fd;
 }
 
+.oss-tr.is-tone-critical .oss-td {
+  background: #dc2626;
+  color: #ffffff;
+  border-bottom-color: #b91c1c;
+  border-right-color: #ef4444;
+}
+
+.oss-tr.is-tone-critical:hover .oss-td {
+  background: #b91c1c;
+}
+
+.oss-tr.is-tone-critical .oss-td.is-bold-black {
+  color: #ffffff;
+}
+
+.oss-tr.is-tone-critical .oss-cell-link {
+  color: #ffffff;
+  text-decoration: underline;
+}
+
 .oss-tr.is-tone-danger .oss-td {
   background: #fef2f2;
   color: #991b1b;
