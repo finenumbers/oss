@@ -25,6 +25,20 @@ from blocks.numbering.config import (
 )
 from blocks.numbering.enrichment import match_mintsifry_ranges_sweep
 from blocks.numbering.providers.base import normalize_ru_phone, to_decimal_price
+from blocks.numbering.providers.mcn import (
+    MCN_PROVIDER_ID,
+    MCN_PROVIDER_LABEL,
+    MCN_SHOP_DEFAULT_URL,
+    MCN_VPBX_DEFAULT_URL,
+    McnApiClient,
+    McnApiError,
+    McnConfig,
+    McnConfigError,
+    McnProvider,
+    build_mcn_config,
+    check_mcn_connection,
+    normalize_mcn_base_url,
+)
 from blocks.numbering.providers.runexis import (
     RUNEXIS_DEFAULT_URL,
     RUNEXIS_PROVIDER_LABEL,
@@ -647,6 +661,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
             "sync_now",
             "sync_provider_runexis",
             "sync_provider_uis",
+            "sync_provider_mcn",
         ]
 
     sync_meta_resp = await client.get(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/meta")
@@ -659,6 +674,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "sync_purchased",
         "sync_provider_runexis",
         "sync_provider_uis",
+        "sync_provider_mcn",
         "recalculate",
     ]
 
@@ -666,7 +682,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
     assert settings_resp.status_code == 200
     settings_body = settings_resp.json()
     test_ids = [ct["id"] for ct in settings_body["connection_tests"]]
-    assert test_ids == ["runexis_did_api", "uis_data_api"]
+    assert test_ids == ["runexis_did_api", "uis_data_api", "mcn_telecom_api"]
 
 
 @pytest.mark.asyncio
@@ -682,7 +698,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     assert skip_res["configured_providers"] == 0
     stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_q.status_code == 200
-    assert len(stages_q.json()["rows"]) == 10
+    assert len(stages_q.json()["rows"]) == 15
     assert all(r["status"] == STAGE_STATUS_SKIPPED for r in stages_q.json()["rows"])
 
     # 2. Seed another source row to ensure Runexis sync only touches source='Runexis'
@@ -761,11 +777,11 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     assert prow["mask_type"] == "Золотой"
     assert prow["operator"] == "ООО Тест Телеком"
 
-    # 6. Verify Sync stages board & history view (Runexis stages done, UIS stages untouched/skipped)
+    # 6. Verify Sync stages board & history view (Runexis stages done, other providers untouched/skipped)
     stages_after = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_after.status_code == 200
     stage_rows = stages_after.json()["rows"]
-    assert len(stage_rows) == 10
+    assert len(stage_rows) == 15
     runexis_stages = [r for r in stage_rows if r["source"] == RUNEXIS_PROVIDER_LABEL]
     assert len(runexis_stages) == 5
     assert all(r["status"] == STAGE_STATUS_DONE for r in runexis_stages)
@@ -1281,6 +1297,514 @@ async def test_numbering_multi_provider_runexis_and_uis_isolation_and_per_source
         assert body1["deduplicated"] is False
 
         r2 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_uis", json={})
+        assert r2.status_code == 200
+        body2 = r2.json()
+        assert body2["command_id"] == body1["command_id"]
+        assert body2["deduplicated"] is True
+
+
+def _make_mock_mcn_transport(
+    *,
+    expected_token: str = "test-mcn-bearer-token",
+    vpbx_settings_status: int = 200,
+    forbid_vpbx: bool = False,
+    reject_shop_limit_over: int | None = None,
+    cap_shop_page_size: int | None = None,
+    reject_vpbx_limit_over: int | None = None,
+    rate_limit_once: bool = False,
+    extra_showcase_count: int = 0,
+    extra_purchased_count: int = 0,
+) -> tuple[httpx.MockTransport, list[tuple[str, str, dict[str, str]]]]:
+    """Synthetic MCN Telecom (Shop + VPBX) mock transport using example.com hosts and dummy numbers."""
+    seen: list[tuple[str, str, dict[str, str]]] = []
+    state = {"rate_limited": False}
+
+    showcase_items: list[dict[str, Any]] = [
+        {
+            "number": 74951112233,
+            "voip_number": 74951112233,
+            "beauty_level": 2,
+            "price": 1800,
+            "currency": "RUB",
+            "origin_price": 1800,
+            "origin_currency": "RUB",
+            "price2": 1800,
+            "region": 99,
+            "city_id": 1,
+            "ndc_type_id": 1,
+            "country_prefix": 7,
+            "ndc": 495,
+            "number_subscriber": "1112233",
+            "common_ndc": "495",
+            "common_number_subscriber": "1112233",
+            "did_group_id": 10,
+            "default_tariff": {
+                "name": "Базовый городской",
+                "tariff_period_id": 1,
+                "price_setup": 250,
+                "price_per_period": 390,
+                "price_min": 0,
+                "cost_per_period": 390,
+                "lines": 2,
+                "line_price": 0,
+                "call_price_mobile": 2,
+                "call_price_local": 1,
+            },
+            "calls_per_month": {},
+            "source": "mcn",
+            "hasWord": False,
+            "isVerified": True,
+            "contragentId": 1,
+            "numberAddressCountryRule": {},
+        },
+        {
+            "number": 79017770000,
+            "voip_number": 79017770000,
+            "beauty_level": 0,
+            "price": None,
+            "currency": "RUB",
+            "origin_price": 0,
+            "origin_currency": "RUB",
+            "price2": 0,
+            "region": 99,
+            "city_id": 1,
+            "ndc_type_id": 2,
+            "country_prefix": 7,
+            "ndc": 901,
+            "number_subscriber": "7770000",
+            "common_ndc": "901",
+            "common_number_subscriber": "7770000",
+            "did_group_id": 11,
+            "default_tariff": {
+                "name": "Мобильный",
+                "tariff_period_id": 1,
+                "price_setup": 400,
+                "price_per_period": None,
+                "price_min": 100,
+                "cost_per_period": 290.5,
+                "lines": 1,
+                "line_price": 0,
+                "call_price_mobile": 2,
+                "call_price_local": 1,
+            },
+            "calls_per_month": {},
+            "source": "mcn",
+            "hasWord": False,
+            "isVerified": True,
+            "contragentId": 1,
+            "numberAddressCountryRule": {},
+        },
+        {
+            # Non-RU number should be ignored by Russian showcase parser
+            "number": 493012345678,
+            "voip_number": 493012345678,
+            "price": 500,
+            "default_tariff": {"price_setup": 0, "price_per_period": 200},
+        },
+    ]
+    for i in range(extra_showcase_count):
+        num_int = 74952000000 + i
+        showcase_items.append(
+            {
+                "number": num_int,
+                "voip_number": num_int,
+                "price": 100,
+                "currency": "RUB",
+                "default_tariff": {
+                    "price_setup": 0,
+                    "price_per_period": 150,
+                    "cost_per_period": 150,
+                },
+            }
+        )
+
+    purchased_items: list[dict[str, Any]] = [
+        {
+            "id": "did-1",
+            "accountId": 98765,
+            "did": "74955556677",
+            "didFormatted": "+7 (495) 555-66-77",
+            "callLines": 2,
+            "enabled": True,
+            "type": "common",
+            "ndcTypeId": 1,
+            "countryName": "Россия",
+            "cityName": "Москва",
+            "alpha3": "RUS",
+            "enabledAt": "2026-01-10T10:00:00Z",
+            "disabledAt": None,
+        },
+        {
+            # Disabled -> must be excluded
+            "id": "did-2",
+            "accountId": 98765,
+            "did": "74950000001",
+            "enabled": False,
+            "type": "common",
+            "alpha3": "RUS",
+            "disabledAt": None,
+        },
+        {
+            # Has disabledAt timestamp -> must be excluded
+            "id": "did-3",
+            "accountId": 98765,
+            "did": "74950000002",
+            "enabled": True,
+            "type": "common",
+            "alpha3": "RUS",
+            "disabledAt": "2026-02-01T00:00:00Z",
+        },
+    ]
+    for i in range(extra_purchased_count):
+        purchased_items.append(
+            {
+                "id": f"did-extra-{i}",
+                "accountId": 98765,
+                "did": f"7495300{i:04d}",
+                "enabled": True,
+                "type": "common",
+                "alpha3": "RUS",
+                "disabledAt": None,
+            }
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params_dict = dict(request.url.params)
+        seen.append((request.method, f"{request.url.host}{request.url.path}", params_dict))
+        auth_header = request.headers.get("Authorization") or ""
+
+        if request.url.host == "vpbx.example.com":
+            if forbid_vpbx:
+                return httpx.Response(403, json={"message": "IP not in whitelist"})
+            if auth_header != f"Bearer {expected_token}":
+                return httpx.Response(401, json={"message": "Unauthorized"})
+
+            if request.url.path == "/api/protected/vpbx/settings":
+                if vpbx_settings_status != 200:
+                    return httpx.Response(vpbx_settings_status, json={"message": "Entity not found"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [{"id": 101, "accountId": 98765, "name": "Main VPBX", "enabled": True}],
+                        "limit": 1,
+                        "offset": 0,
+                        "totalCount": 1,
+                    },
+                )
+
+            if request.url.path == "/api/protected/phone/composite-dids":
+                limit = int(params_dict.get("limit", 100))
+                offset = int(params_dict.get("offset", 0))
+                if reject_vpbx_limit_over is not None and limit > reject_vpbx_limit_over:
+                    return httpx.Response(400, json={"message": "limit too large"})
+                chunk = purchased_items[offset : offset + limit]
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": chunk,
+                        "limit": limit,
+                        "offset": offset,
+                        "totalCount": len(purchased_items),
+                    },
+                )
+
+        if request.url.host == "shop.example.com":
+            if request.url.path == "/api/protected/showcase/countries":
+                return httpx.Response(
+                    200,
+                    json={
+                        "defaultCountryCode": 643,
+                        "defaultCurrency": "RUB",
+                        "defaultNdcType": 1,
+                        "countries": [
+                            # Kazakhstan appears first with country_prefix=7 to verify RUS is selected!
+                            {
+                                "country_code": 398,
+                                "country_title": "Kazakhstan",
+                                "country_rus": "Казахстан",
+                                "country_prefix": 7,
+                                "country_alpha_3": "KAZ",
+                            },
+                            {
+                                "country_code": 643,
+                                "country_title": "Russia",
+                                "country_rus": "Россия",
+                                "country_prefix": 7,
+                                "country_alpha_3": "RUS",
+                            },
+                        ],
+                    },
+                )
+
+            if request.url.path == "/api/protected/showcase/numbers":
+                if rate_limit_once and not state["rate_limited"]:
+                    state["rate_limited"] = True
+                    return httpx.Response(429, headers={"Retry-After": "0"}, json={"message": "Too Many Requests"})
+                if int(params_dict.get("countryCode", 0)) != 643:
+                    return httpx.Response(200, json={"totalNumbers": 0, "numbers": []})
+                req_limit = int(params_dict.get("limitPerPage", 25))
+                if reject_shop_limit_over is not None and req_limit > reject_shop_limit_over:
+                    return httpx.Response(400, json={"message": "limitPerPage exceeds maximum"})
+                eff_limit = min(req_limit, cap_shop_page_size) if cap_shop_page_size else req_limit
+                page = max(1, int(params_dict.get("pageNumber", 1)))
+                start = (page - 1) * eff_limit
+                chunk = showcase_items[start : start + eff_limit]
+                return httpx.Response(
+                    200,
+                    json={
+                        "totalNumbers": len(showcase_items),
+                        "numbers": chunk,
+                    },
+                )
+
+        return httpx.Response(404, json={"message": "Not found"})
+
+    return httpx.MockTransport(handler), seen
+
+
+def test_normalize_mcn_base_url_and_ssrf_guards() -> None:
+    assert normalize_mcn_base_url(None, default_url=MCN_SHOP_DEFAULT_URL) == MCN_SHOP_DEFAULT_URL
+    assert normalize_mcn_base_url(None, default_url=MCN_VPBX_DEFAULT_URL) == MCN_VPBX_DEFAULT_URL
+    assert (
+        normalize_mcn_base_url("https://shop.example.com/api/protected/", default_url=MCN_SHOP_DEFAULT_URL)
+        == "https://shop.example.com"
+    )
+    assert (
+        normalize_mcn_base_url(
+            "https://vpbx.example.com/api/protected/swagger",
+            default_url=MCN_VPBX_DEFAULT_URL,
+        )
+        == "https://vpbx.example.com"
+    )
+
+    cfg = build_mcn_config(
+        {
+            "mcn_shop_api_url": "https://shop.example.com",
+            "mcn_vpbx_api_url": "https://vpbx.example.com",
+            "mcn_api_token": "Bearer my-secret-token",
+        }
+    )
+    assert cfg.api_token == "my-secret-token"
+
+    for bad_url in (
+        "http://127.0.0.1:8080",
+        "http://169.254.169.254/latest",
+        "http://localhost",
+        "https://user:pass@shop.example.com",
+    ):
+        with pytest.raises(McnConfigError):
+            normalize_mcn_base_url(bad_url, default_url=MCN_SHOP_DEFAULT_URL)
+
+
+@pytest.mark.asyncio
+async def test_mcn_client_enforces_strict_read_only_allowlist() -> None:
+    transport, seen = _make_mock_mcn_transport()
+    cfg = McnConfig(
+        shop_api_url="https://shop.example.com",
+        vpbx_api_url="https://vpbx.example.com",
+        api_token="test-mcn-bearer-token",
+    )
+    async with McnApiClient(cfg, transport=transport) as client:
+        for method_name in ("post", "put", "patch", "delete"):
+            assert not hasattr(client, method_name)
+
+        for bad_shop_path in ("/api/protected/checkout/v2", "/api/protected/cart", "/api/protected/simcard"):
+            with pytest.raises(McnApiError, match="строго в режиме чтения"):
+                await client.shop_get(bad_shop_path)
+
+        for bad_vpbx_path in (
+            "/api/protected/phone/composite-dids/123",
+            "/api/protected/calls/vpbx/outbound",
+        ):
+            with pytest.raises(McnApiError, match="строго в режиме чтения"):
+                await client.vpbx_get(bad_vpbx_path)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_mcn_connection_check_success_fallback_and_errors() -> None:
+    base_settings = {
+        "mcn_shop_api_url": "https://shop.example.com",
+        "mcn_vpbx_api_url": "https://vpbx.example.com",
+        "mcn_api_token": "test-mcn-bearer-token",
+    }
+
+    transport, _ = _make_mock_mcn_transport()
+    res = await check_mcn_connection(base_settings, transport=transport)
+    assert res.ok is True
+    assert "98765" in res.message
+    assert "Свободных номеров (РФ): 3" in res.message
+    assert "подключённых (всего в договоре): 3" in res.message
+    assert res.details["ru_country_code"] == 643
+
+    # Account without VPBX (404 on vpbx/settings) still succeeds via composite-dids
+    transport_no_vpbx, _ = _make_mock_mcn_transport(vpbx_settings_status=404)
+    res_no_vpbx = await check_mcn_connection(base_settings, transport=transport_no_vpbx)
+    assert res_no_vpbx.ok is True
+    assert res_no_vpbx.details["account_id"] == 98765
+
+    # Invalid token -> 401
+    res_401 = await check_mcn_connection(
+        {**base_settings, "mcn_api_token": "wrong-token"},
+        transport=transport,
+    )
+    assert res_401.ok is False
+    assert "HTTP 401" in res_401.message
+
+    # IP whitelist / forbidden -> 403
+    transport_403, _ = _make_mock_mcn_transport(forbid_vpbx=True)
+    res_403 = await check_mcn_connection(base_settings, transport=transport_403)
+    assert res_403.ok is False
+    assert "HTTP 403" in res_403.message
+
+
+@pytest.mark.asyncio
+async def test_mcn_provider_pagination_prices_and_active_only_filter() -> None:
+    transport, seen = _make_mock_mcn_transport(
+        reject_shop_limit_over=100,
+        cap_shop_page_size=50,
+        reject_vpbx_limit_over=100,
+        rate_limit_once=True,
+        extra_showcase_count=120,  # 123 total in mock (122 RU + 1 non-RU) -> 3 pages of 50
+        extra_purchased_count=110,  # 113 total (111 active + 2 inactive) -> 2 pages of 100
+    )
+    provider = McnProvider(transport=transport, rate_limit_wait_cap=0.01)
+
+    async def _noop_progress(_p: str, _r: int | None, _d: str | None) -> None:
+        return None
+
+    session, details = await provider.open_session(
+        {
+            "mcn_shop_api_url": "https://shop.example.com",
+            "mcn_vpbx_api_url": "https://vpbx.example.com",
+            "mcn_api_token": "test-mcn-bearer-token",
+        },
+        _noop_progress,
+    )
+    try:
+        assert session.ru_country_code == 643
+        assert "countryCode=643" in details
+
+        free_res = await provider.fetch_free_numbers(session, _noop_progress)
+        by_num = {it.full_number: it for it in free_res.items}
+        assert len(by_num) == 122  # 2 base RU + 120 extra RU (non-RU 4930... skipped)
+        assert by_num["74951112233"].purchase_price == Decimal("1800.00")
+        assert by_num["74951112233"].monthly_fee == Decimal("390.00")
+        # Fallback when price is None -> price_setup (400), price_per_period is None -> cost_per_period (290.50)
+        assert by_num["79017770000"].purchase_price == Decimal("400.00")
+        assert by_num["79017770000"].monthly_fee == Decimal("290.50")
+        assert "пропущено (не РФ): 1" in free_res.details
+
+        purch_res = await provider.fetch_purchased_numbers(session, _noop_progress)
+        p_by_num = {it.full_number: it for it in purch_res.items}
+        assert len(p_by_num) == 111  # 1 base active + 110 extra active (disabled + disabledAt excluded)
+        assert "74955556677" in p_by_num
+        assert "74950000001" not in p_by_num
+        assert "74950000002" not in p_by_num
+        assert p_by_num["74955556677"].purchase_price is None
+        assert p_by_num["74955556677"].monthly_fee is None
+        assert "disabled=1" in purch_res.details
+        assert "disabled_at=1" in purch_res.details
+
+        # Strict read-only verification: every single HTTP request is GET
+        assert all(method == "GET" for method, _url, _params in seen)
+        # Purchased calls pass type=common & isShowAllConnectedContractPhones=true
+        did_calls = [p for _m, url, p in seen if url.endswith("/api/protected/phone/composite-dids")]
+        assert did_calls
+        assert all(
+            c.get("type") == "common" and c.get("isShowAllConnectedContractPhones") == "true"
+            for c in did_calls
+        )
+    finally:
+        await provider.close_session(session)
+
+
+@pytest.mark.asyncio
+async def test_numbering_multi_provider_mcn_isolation_and_per_source_actions(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    await save_group_settings(
+        pool,
+        app.state.registry.get_group_settings(NUMBERING_GROUP_ID),
+        {
+            "runexis_enabled": True,
+            "runexis_api_url": "https://didapi.example.com",
+            "runexis_email": "partner@example.com",
+            "runexis_password": "secret-pass",
+            "uis_enabled": True,
+            "uis_api_url": "https://dataapi.example.com/v2.0",
+            "uis_access_token": "test-uis-token-123",
+            "mcn_enabled": True,
+            "mcn_shop_api_url": "https://shop.example.com",
+            "mcn_vpbx_api_url": "https://vpbx.example.com",
+            "mcn_api_token": "test-mcn-bearer-token",
+        },
+    )
+
+    runexis_transport, _ = _make_mock_runexis_transport()
+    uis_transport, _ = _make_mock_uis_transport()
+    mcn_transport, _ = _make_mock_mcn_transport()
+    providers = (
+        RunexisProvider(transport=runexis_transport),
+        UisProvider(transport=uis_transport, rate_limit_wait_cap=0.01),
+        McnProvider(transport=mcn_transport, rate_limit_wait_cap=0.01),
+    )
+
+    # 1. Sync ONLY MCN Telecom -> Runexis and UIS stay untouched
+    mcn_only_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=providers,
+        provider_ids=(MCN_PROVIDER_ID,),
+    )
+    assert mcn_only_res["errors"] == []
+    assert mcn_only_res["free_total"] == 2
+    assert mcn_only_res["purchased_total"] == 1
+
+    mcn_free_q = await client.post(
+        f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows",
+        json={"filters": {"source": {"values": [MCN_PROVIDER_LABEL]}}},
+    )
+    assert mcn_free_q.status_code == 200
+    mcn_free_rows = {r["local_number"]: r for r in mcn_free_q.json()["rows"]}
+    assert set(mcn_free_rows.keys()) == {"111-22-33", "777-00-00"}
+    assert mcn_free_rows["111-22-33"]["city"] == "Москва"
+    assert mcn_free_rows["111-22-33"]["mask_type"] == "Золотой"
+    assert mcn_free_rows["111-22-33"]["operator"] == "ООО Тест Телеком"
+    assert float(mcn_free_rows["111-22-33"]["purchase_price"]) == 1800.0
+    assert float(mcn_free_rows["111-22-33"]["monthly_fee"]) == 390.0
+
+    # 2. Sync ONLY UIS -> MCN Telecom rows stay intact
+    uis_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=providers,
+        provider_ids=(UIS_PROVIDER_ID,),
+    )
+    assert uis_res["errors"] == []
+    assert uis_res["free_total"] == 4  # 2 MCN + 2 UIS
+    assert uis_res["purchased_total"] == 3  # 1 MCN + 2 UIS
+
+    # 3. Re-enrich updates stage counters independently for all 3 providers
+    await reenrich_all_numbering_tables(pool, providers=providers)
+    stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
+    stages_by_id = {r["stage_id"]: r for r in stages_q.json()["rows"]}
+    assert stages_by_id["mcn:03_free_enrich"]["rows_loaded"] == 2
+    assert stages_by_id["mcn:05_purchased_enrich"]["rows_loaded"] == 1
+    assert stages_by_id["uis:03_free_enrich"]["rows_loaded"] == 2
+
+    # 4. Per-provider action endpoint works and deduplicates across all 3 numbering blocks
+    for block_id in (NUMBERING_SYNC_BLOCK_ID, NUMBERING_FREE_BLOCK_ID, NUMBERING_PURCHASED_BLOCK_ID):
+        r1 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_mcn", json={})
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["mode"] == "worker"
+        assert body1["deduplicated"] is False
+
+        r2 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_mcn", json={})
         assert r2.status_code == 200
         body2 = r2.json()
         assert body2["command_id"] == body1["command_id"]

@@ -6,6 +6,12 @@ from blocks.numbering.config import (
     NUMBERING_GROUP_ORDER,
     NUMBERING_GROUP_TITLE,
 )
+from blocks.numbering.providers.mcn import (
+    MCN_DOCS_URL,
+    MCN_SHOP_DEFAULT_URL,
+    MCN_VPBX_DEFAULT_URL,
+    check_mcn_connection,
+)
 from blocks.numbering.providers.runexis import (
     RUNEXIS_DEFAULT_URL,
     check_runexis_connection,
@@ -18,6 +24,7 @@ from blocks.numbering.providers.uis import (
 
 _RUNEXIS_SECTION = "Авторизация в Runexis (DID API)"
 _UIS_SECTION = "Авторизация в UIS (Data API)"
+_MCN_SECTION = "Авторизация в MCN Telecom"
 
 NUMBERING_SETTINGS = GroupSettingsSpec(
     group_id=NUMBERING_GROUP_ID,
@@ -140,6 +147,59 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             section=_UIS_SECTION,
             layout="checkbox_inline",
         ),
+        SettingFieldSpec(
+            key="mcn_enabled",
+            label="Включить загрузку нумерации из MCN Telecom",
+            type="boolean",
+            default=True,
+            description="Отключите, если нужно временно пропустить MCN Telecom при общей синхронизации.",
+            section=_MCN_SECTION,
+            section_url=MCN_DOCS_URL,
+            section_description=(
+                "Подключение к API MCN Telecom (Витрина shop.mcn.ru + ВАТС vpbx.mcn.ru) строго в режиме чтения "
+                "(HTTP GET с Bearer-токеном из ЛК MCN: Интеграции → Токены / Методы API)."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="mcn_shop_api_url",
+            label="URL API витрины (свободные)",
+            type="url",
+            default=MCN_SHOP_DEFAULT_URL,
+            placeholder=MCN_SHOP_DEFAULT_URL,
+            description="Базовый адрес API витрины свободных номеров MCN Telecom (по умолчанию https://shop.mcn.ru).",
+            section=_MCN_SECTION,
+        ),
+        SettingFieldSpec(
+            key="mcn_vpbx_api_url",
+            label="URL API ВАТС (купленные)",
+            type="url",
+            default=MCN_VPBX_DEFAULT_URL,
+            placeholder=MCN_VPBX_DEFAULT_URL,
+            description="Базовый адрес API Виртуальной АТС MCN Telecom (по умолчанию https://vpbx.mcn.ru).",
+            section=_MCN_SECTION,
+        ),
+        SettingFieldSpec(
+            key="mcn_api_token",
+            label="API-токен (Bearer)",
+            type="password",
+            secret=True,
+            placeholder="Введите API-токен MCN Telecom",
+            description=(
+                "Токен доступа из личного кабинета MCN Telecom (хранится в зашифрованном виде). "
+                "Передаётся в заголовке Authorization: Bearer."
+            ),
+            section=_MCN_SECTION,
+        ),
+        SettingFieldSpec(
+            key="mcn_verify_ssl",
+            label="Проверять SSL-сертификат (TLS)",
+            type="boolean",
+            default=True,
+            description="Рекомендуется держать включённым для работы с https://shop.mcn.ru и https://vpbx.mcn.ru.",
+            section=_MCN_SECTION,
+            layout="checkbox_inline",
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -160,6 +220,16 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             description=(
                 "Проверяет API-ключ и IP-доступ в UIS Data API (get.account), количество доступных "
                 "свободных и подключённых номеров, а также остаток лимитов запросов."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="mcn_telecom_api",
+            section=_MCN_SECTION,
+            handler=check_mcn_connection,
+            label="Проверить связь",
+            description=(
+                "Проверяет Bearer-токен в ВАТС MCN Telecom, доступность витрины свободных номеров (РФ) "
+                "и количество подключённых номеров по договору."
             ),
         ),
     ),

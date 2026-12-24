@@ -30,6 +30,7 @@ from blocks.numbering.config import (
 )
 from blocks.numbering.enrichment import reenrich_numbering_table, replace_provider_numbers_in_db
 from blocks.numbering.providers.base import NumberingProvider, ProgressCallback
+from blocks.numbering.providers.mcn import McnProvider
 from blocks.numbering.providers.runexis import RunexisProvider
 from blocks.numbering.providers.uis import UisProvider
 
@@ -41,6 +42,7 @@ _PROGRESS_THROTTLE_SECONDS = 1.2
 REGISTERED_PROVIDERS: tuple[NumberingProvider, ...] = (
     RunexisProvider(),
     UisProvider(),
+    McnProvider(),
 )
 
 
