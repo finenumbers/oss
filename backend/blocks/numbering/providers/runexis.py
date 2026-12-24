@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import csv
-import io
 import ipaddress
 import logging
 import math
@@ -13,8 +10,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Mapping
-from urllib.parse import unquote, urlsplit, urlunsplit
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -34,7 +31,8 @@ RUNEXIS_PROVIDER_LABEL = "Runexis"
 RUNEXIS_DEFAULT_URL = "https://didapi.runexis.ru"
 RUNEXIS_API_PREFIX = "/api/v1"
 
-_ADAPTIVE_PAGE_LIMITS: tuple[int, ...] = (500, 100, 30)
+_ADAPTIVE_PAGE_LIMITS: tuple[int, ...] = (10_000, 5_000, 1_000, 500, 100, 30)
+_PAGINATION_CONCURRENCY = 3
 _MAX_PAGES_SAFETY = 5_000
 _TOKEN_REFRESH_MARGIN_SECONDS = 60.0
 
@@ -369,6 +367,7 @@ class RunexisApiClient:
         self._access_token: str | None = None
         self._refresh_token: str | None = None
         self._token_expire_ts: float | None = None
+        self._auth_lock = asyncio.Lock()
 
     async def __aenter__(self) -> RunexisApiClient:
         await self.start()
@@ -469,21 +468,40 @@ class RunexisApiClient:
         return False
 
     async def _ensure_token(self) -> str:
-        if not self._access_token:
-            await self.login()
+        if (
+            self._access_token
+            and (
+                self._token_expire_ts is None
+                or time.time() < self._token_expire_ts - _TOKEN_REFRESH_MARGIN_SECONDS
+            )
+        ):
+            return self._access_token
+
+        async with self._auth_lock:
+            if not self._access_token:
+                await self.login()
+                assert self._access_token is not None
+                return self._access_token
+
+            if (
+                self._token_expire_ts is not None
+                and time.time() >= self._token_expire_ts - _TOKEN_REFRESH_MARGIN_SECONDS
+            ):
+                refreshed = await self.refresh_access_token()
+                if not refreshed:
+                    await self.login()
+
             assert self._access_token is not None
             return self._access_token
 
-        if (
-            self._token_expire_ts is not None
-            and time.time() >= self._token_expire_ts - _TOKEN_REFRESH_MARGIN_SECONDS
-        ):
+    async def _reauthenticate_after_401(self, failed_token: str) -> None:
+        async with self._auth_lock:
+            # Another concurrent request already refreshed the token
+            if self._access_token and self._access_token != failed_token:
+                return
             refreshed = await self.refresh_access_token()
             if not refreshed:
                 await self.login()
-
-        assert self._access_token is not None
-        return self._access_token
 
     async def request_json(
         self,
@@ -494,6 +512,14 @@ class RunexisApiClient:
         json_body: Mapping[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        """Strictly read-only JSON request helper (enforces HTTP GET for all data endpoints)."""
+        method_upper = method.strip().upper()
+        if method_upper != "GET":
+            raise RunexisApiError(
+                f"Запрещённый HTTP-метод {method_upper} для Runexis API ({path}): "
+                "взаимодействие с API источников нумерации разрешено строго в режиме чтения (GET)."
+            )
+
         client = self._require_client()
         auth_retried = False
         last_exc: Exception | None = None
@@ -503,7 +529,7 @@ class RunexisApiClient:
             headers = {"Authorization": f"Bearer {token}"}
             try:
                 resp = await client.request(
-                    method,
+                    method_upper,
                     path,
                     params=params,
                     json=json_body,
@@ -515,23 +541,22 @@ class RunexisApiClient:
                 if attempt < 2:
                     await asyncio.sleep(0.75 * (attempt + 1))
                     continue
-                raise RunexisApiError(f"Сетевая ошибка Runexis API ({method} {path}): {exc}") from exc
+                raise RunexisApiError(f"Сетевая ошибка Runexis API ({method_upper} {path}): {exc}") from exc
 
             if resp.status_code == 401 and not auth_retried:
                 auth_retried = True
-                refreshed = await self.refresh_access_token()
-                if not refreshed:
-                    await self.login()
+                await self._reauthenticate_after_401(token)
                 continue
 
-            if resp.status_code in (502, 503, 504) and attempt < 2:
-                await asyncio.sleep(1.0 * (attempt + 1))
+            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                delay = 2.0 * (attempt + 1) if resp.status_code == 429 else 1.0 * (attempt + 1)
+                await asyncio.sleep(delay)
                 continue
 
             if resp.status_code >= 400:
                 msg = _extract_error_message(resp)
                 raise RunexisApiError(
-                    f"Runexis API ({method} {path}) вернул HTTP {resp.status_code}: {msg}",
+                    f"Runexis API ({method_upper} {path}) вернул HTTP {resp.status_code}: {msg}",
                     status_code=resp.status_code,
                 )
 
@@ -539,18 +564,18 @@ class RunexisApiClient:
                 body = resp.json()
             except ValueError as exc:
                 raise RunexisApiError(
-                    f"Некорректный JSON-ответ от Runexis API ({method} {path}).",
+                    f"Некорректный JSON-ответ от Runexis API ({method_upper} {path}).",
                     status_code=resp.status_code,
                 ) from exc
 
             if not isinstance(body, dict):
                 raise RunexisApiError(
-                    f"Неожиданный формат ответа от Runexis API ({method} {path}).",
+                    f"Неожиданный формат ответа от Runexis API ({method_upper} {path}).",
                     status_code=resp.status_code,
                 )
             return body
 
-        raise RunexisApiError(f"Не удалось выполнить запрос {method} {path}: {last_exc}")
+        raise RunexisApiError(f"Не удалось выполнить запрос {method_upper} {path}: {last_exc}")
 
     async def get_me(self) -> dict[str, Any]:
         body = await self.request_json("GET", "/me")
@@ -586,244 +611,155 @@ class RunexisApiClient:
         base_params: Mapping[str, Any] | None = None,
         on_page: ProgressCallback | None = None,
         stage_label: str = "",
-    ) -> tuple[list[dict[str, Any]], int]:
-        """Fetch all pages of a `{data: [...], meta: {total, page, limit}}` endpoint with adaptive limit."""
-        collected: list[dict[str, Any]] = []
-        page = 1
-        chosen_limit: int | None = None
-        total_reported = 0
+        concurrency: int = _PAGINATION_CONCURRENCY,
+        row_parser: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> tuple[list[Any], int]:
+        """Fetch all pages of a `{data: [...], meta: {total, page, limit}}` endpoint via pure GET."""
 
-        while page <= _MAX_PAGES_SAFETY:
-            body: dict[str, Any] | None = None
-            if chosen_limit is None:
-                for candidate_limit in _ADAPTIVE_PAGE_LIMITS:
-                    params = dict(base_params or {})
-                    params["page"] = page
-                    params["limit"] = candidate_limit
-                    try:
-                        body = await self.request_json("GET", path, params=params)
-                        chosen_limit = candidate_limit
-                        break
-                    except RunexisApiError as exc:
-                        if exc.status_code in (400, 422) and candidate_limit != _ADAPTIVE_PAGE_LIMITS[-1]:
-                            logger.info(
-                                "Runexis %s rejected limit=%d (HTTP %s); retrying smaller page size",
-                                path,
-                                candidate_limit,
-                                exc.status_code,
-                            )
-                            continue
-                        raise
-            else:
-                params = dict(base_params or {})
-                params["page"] = page
-                params["limit"] = chosen_limit
-                body = await self.request_json("GET", path, params=params)
-
-            assert body is not None
-            rows = body.get("data")
-            if not isinstance(rows, list):
-                break
-            if not rows:
-                break
-
-            collected.extend(dict(r) for r in rows if isinstance(r, Mapping))
-
-            meta = body.get("meta") if isinstance(body.get("meta"), Mapping) else {}
-            try:
-                meta_total = int(meta.get("total") or 0)
-            except (TypeError, ValueError):
-                meta_total = 0
-            if meta_total > 0:
-                total_reported = meta_total
-
-            eff_limit = chosen_limit or len(rows)
-            try:
-                meta_limit = int(meta.get("limit") or 0)
-                if meta_limit > 0:
-                    eff_limit = meta_limit
-            except (TypeError, ValueError):
-                pass
-
-            if on_page is not None:
-                if total_reported > 0:
-                    pct = min(99, int(round((len(collected) / total_reported) * 100)))
-                    total_pages = max(1, math.ceil(total_reported / max(1, eff_limit)))
-                    progress = f"{pct}% (стр. {page}/{total_pages})"
+        def _convert_rows(raw_rows: list[Any]) -> list[Any]:
+            out: list[Any] = []
+            for r in raw_rows:
+                if not isinstance(r, Mapping):
+                    continue
+                if row_parser is not None:
+                    parsed = row_parser(r)
+                    if parsed is not None:
+                        out.append(parsed)
                 else:
-                    progress = f"стр. {page}"
-                await on_page(
-                    progress,
-                    len(collected),
-                    f"{stage_label}: получено {len(collected)}"
-                    + (f" из {total_reported}" if total_reported > 0 else ""),
-                )
+                    out.append(dict(r))
+            return out
 
-            if total_reported > 0 and len(collected) >= total_reported:
+        # 1. Fetch page 1 with adaptive page size to discover effective limit and total count
+        first_body: dict[str, Any] | None = None
+        chosen_limit = _ADAPTIVE_PAGE_LIMITS[-1]
+        for candidate_limit in _ADAPTIVE_PAGE_LIMITS:
+            params = dict(base_params or {})
+            params["page"] = 1
+            params["limit"] = candidate_limit
+            try:
+                first_body = await self.request_json("GET", path, params=params)
+                chosen_limit = candidate_limit
                 break
+            except RunexisApiError as exc:
+                if exc.status_code in (400, 422) and candidate_limit != _ADAPTIVE_PAGE_LIMITS[-1]:
+                    logger.info(
+                        "Runexis %s rejected limit=%d (HTTP %s); retrying smaller page size",
+                        path,
+                        candidate_limit,
+                        exc.status_code,
+                    )
+                    continue
+                raise
+
+        assert first_body is not None
+        first_raw = first_body.get("data")
+        if not isinstance(first_raw, list) or not first_raw:
+            return [], 0
+
+        meta = first_body.get("meta") if isinstance(first_body.get("meta"), Mapping) else {}
+        try:
+            total_reported = int(meta.get("total") or 0)
+        except (TypeError, ValueError):
+            total_reported = 0
+
+        eff_limit = chosen_limit
+        try:
+            meta_limit = int(meta.get("limit") or 0)
+            if meta_limit > 0:
+                eff_limit = meta_limit
+        except (TypeError, ValueError):
+            pass
+
+        first_items = _convert_rows(first_raw)
+        loaded_raw_count = len(first_raw)
+
+        if total_reported > 0:
+            total_pages = min(_MAX_PAGES_SAFETY, max(1, math.ceil(total_reported / max(1, eff_limit))))
+        else:
+            total_pages = 0
+
+        if on_page is not None:
+            if total_reported > 0:
+                pct = min(99 if total_pages > 1 else 100, int(round((loaded_raw_count / total_reported) * 100)))
+                progress = f"{pct}% (стр. 1/{total_pages})"
+                detail = f"{stage_label}: получено {loaded_raw_count} из {total_reported} (по {eff_limit}/стр.)"
+            else:
+                progress = "стр. 1"
+                detail = f"{stage_label}: получено {loaded_raw_count}"
+            await on_page(progress, loaded_raw_count, detail)
+
+        if total_reported > 0 and loaded_raw_count >= total_reported:
+            return first_items, total_reported
+        if total_reported <= 0 and len(first_raw) < eff_limit:
+            return first_items, loaded_raw_count
+
+        # 2. Known total_pages -> polite concurrent GET pagination preserving deterministic page order
+        if total_pages > 1:
+            pages_items: dict[int, list[Any]] = {1: first_items}
+            completed_pages = 1
+            sem = asyncio.Semaphore(max(1, concurrency))
+
+            async def _fetch_one(page_num: int) -> None:
+                nonlocal loaded_raw_count, completed_pages
+                async with sem:
+                    params = dict(base_params or {})
+                    params["page"] = page_num
+                    params["limit"] = eff_limit
+                    body = await self.request_json("GET", path, params=params)
+                rows = body.get("data")
+                if isinstance(rows, list) and rows:
+                    pages_items[page_num] = _convert_rows(rows)
+                    loaded_raw_count += len(rows)
+                else:
+                    pages_items[page_num] = []
+                completed_pages += 1
+                if on_page is not None:
+                    pct = min(99, int(round((loaded_raw_count / max(1, total_reported)) * 100)))
+                    await on_page(
+                        f"{pct}% (стр. {completed_pages}/{total_pages})",
+                        loaded_raw_count,
+                        f"{stage_label}: получено {loaded_raw_count} из {total_reported} (по {eff_limit}/стр.)",
+                    )
+
+            tasks = [asyncio.create_task(_fetch_one(p)) for p in range(2, total_pages + 1)]
+            try:
+                await asyncio.gather(*tasks)
+            except Exception:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+            collected: list[Any] = []
+            for p in range(1, total_pages + 1):
+                collected.extend(pages_items.get(p, ()))
+            return collected, total_reported
+
+        # 3. Unknown total -> sequential GET pagination until a short/empty page
+        collected_seq: list[Any] = list(first_items)
+        page = 2
+        while page <= _MAX_PAGES_SAFETY:
+            params = dict(base_params or {})
+            params["page"] = page
+            params["limit"] = eff_limit
+            body = await self.request_json("GET", path, params=params)
+            rows = body.get("data")
+            if not isinstance(rows, list) or not rows:
+                break
+            collected_seq.extend(_convert_rows(rows))
+            loaded_raw_count += len(rows)
+            if on_page is not None:
+                await on_page(
+                    f"стр. {page}",
+                    loaded_raw_count,
+                    f"{stage_label}: получено {loaded_raw_count}",
+                )
             if len(rows) < eff_limit:
                 break
             page += 1
 
-        return collected, (total_reported or len(collected))
-
-    async def fetch_showcase_csv_raw(self, project_id: str | None = None) -> str:
-        payload: dict[str, Any] = {
-            "columns": [
-                "code",
-                "number",
-                "city",
-                "class",
-                "number_type",
-                "purchase_price",
-                "rent_price",
-            ]
-        }
-        if project_id:
-            payload["project_id"] = project_id
-
-        body = await self.request_json(
-            "POST",
-            "/numbers/showcase/file",
-            json_body=payload,
-            timeout=180.0,
-        )
-        data = body.get("data")
-        if not isinstance(data, Mapping):
-            raise RunexisApiError("Неожиданный ответ /numbers/showcase/file: отсутствует поле data.")
-        content = data.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise RunexisApiError("Пустой файл выгрузки в ответе /numbers/showcase/file.")
-        return decode_data_uri_csv(content)
-
-
-def decode_data_uri_csv(content: str) -> str:
-    """Decode `data:text/csv;...` (base64, percent-encoded, or plain UTF-8) into CSV text."""
-    raw = content.strip()
-    if raw.lower().startswith("data:") and "," in raw:
-        header, payload = raw.split(",", 1)
-        header_lower = header.lower()
-        if ";base64" in header_lower:
-            decoded_bytes = base64.b64decode(payload)
-            text = decoded_bytes.decode("utf-8-sig", errors="replace")
-        else:
-            # Unquote only if payload looks percent-encoded (e.g. contains %0A, %2C, %3B, %D0)
-            if "%0a" in payload.lower() or "%2c" in payload.lower() or "%3b" in payload.lower() or "%d0" in payload.lower():
-                text = unquote(payload)
-            else:
-                text = payload
-    else:
-        text = raw
-    return text.lstrip("\ufeff")
-
-
-def _detect_csv_delimiter(first_line: str) -> str:
-    semis = first_line.count(";")
-    commas = first_line.count(",")
-    tabs = first_line.count("\t")
-    if semis > commas and semis >= tabs:
-        return ";"
-    if tabs > commas and tabs > semis:
-        return "\t"
-    return ","
-
-
-_CSV_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
-    "code": ("code", "region_code", "city_code", "abc", "код", "код города", "префикс"),
-    "number": ("number", "phone_number", "full_number", "номер", "телефон"),
-    "city": ("city", "city_name", "город"),
-    "class": ("class", "class_name", "класс", "категория"),
-    "purchase_price": (
-        "purchase_price",
-        "installation_cost",
-        "installationcost",
-        "buy_price",
-        "price",
-        "mera_price",
-        "покупка",
-        "цена покупки",
-        "стоимость подключения",
-        "подключение",
-    ),
-    "rent_price": (
-        "rent_price",
-        "subscription_fee",
-        "subscriptionfee",
-        "period_price",
-        "monthly_fee",
-        "абонплата",
-        "абонентская плата",
-        "арендная плата",
-    ),
-}
-
-
-def _resolve_csv_header_map(headers: list[str]) -> dict[str, int]:
-    norm_headers = [h.strip().lstrip("\ufeff").lower() for h in headers]
-    resolved: dict[str, int] = {}
-    for canonical, aliases in _CSV_HEADER_ALIASES.items():
-        for alias in aliases:
-            if alias in norm_headers:
-                resolved[canonical] = norm_headers.index(alias)
-                break
-    return resolved
-
-
-def parse_showcase_csv(
-    csv_text: str,
-    price_matrix: TariffPriceMatrix | None = None,
-) -> list[RawNumberItem]:
-    """Parse CSV from `POST /api/v1/numbers/showcase/file` into deduplicated `RawNumberItem`s."""
-    lines = [ln for ln in csv_text.splitlines() if ln.strip()]
-    if len(lines) < 2:
-        return []
-
-    delimiter = _detect_csv_delimiter(lines[0])
-    reader = csv.reader(io.StringIO(csv_text), delimiter=delimiter)
-    headers = next(reader, None)
-    if not headers:
-        return []
-
-    col_map = _resolve_csv_header_map(headers)
-    if "number" not in col_map:
-        return []
-
-    items_by_number: dict[str, RawNumberItem] = {}
-    for row in reader:
-        if not row:
-            continue
-        code_val = row[col_map["code"]].strip() if "code" in col_map and col_map["code"] < len(row) else None
-        num_val = row[col_map["number"]].strip() if col_map["number"] < len(row) else None
-        full_number = normalize_ru_phone(code_val, num_val)
-        if not full_number:
-            continue
-
-        purchase = (
-            to_decimal_price(row[col_map["purchase_price"]])
-            if "purchase_price" in col_map and col_map["purchase_price"] < len(row)
-            else None
-        )
-        rent = (
-            to_decimal_price(row[col_map["rent_price"]])
-            if "rent_price" in col_map and col_map["rent_price"] < len(row)
-            else None
-        )
-
-        if (purchase is None or rent is None) and price_matrix is not None and price_matrix.entry_count > 0:
-            city_val = row[col_map["city"]].strip() if "city" in col_map and col_map["city"] < len(row) else None
-            fb_purchase, fb_rent = price_matrix.lookup(city_name=city_val, code=code_val)
-            if purchase is None:
-                purchase = fb_purchase
-            if rent is None:
-                rent = fb_rent
-
-        items_by_number[full_number] = RawNumberItem(
-            full_number=full_number,
-            purchase_price=purchase,
-            monthly_fee=rent,
-        )
-
-    return list(items_by_number.values())
+        return collected_seq, loaded_raw_count
 
 
 def _extract_nested_int(obj: Any, key: str = "id") -> int | None:
@@ -1097,55 +1033,24 @@ class RunexisProvider:
         items_by_number: dict[str, RawNumberItem] = {}
         method_notes: list[str] = []
 
-        for proj_idx, pid in enumerate(project_targets, start=1):
+        for pid in project_targets:
             proj_label = session.project_labels.get(pid, pid) if pid else "общая витрина"
-            # Strategy 1: fast single-call CSV export via POST /api/v1/numbers/showcase/file
-            csv_ok = False
-            try:
-                await on_progress(
-                    f"CSV ({proj_idx}/{len(project_targets)})",
-                    len(items_by_number),
-                    f"Запрос CSV-выгрузки витрины ({proj_label})…",
-                )
-                csv_text = await session.client.fetch_showcase_csv_raw(project_id=pid)
-                parsed = parse_showcase_csv(csv_text, price_matrix=session.price_matrix)
-                if parsed:
-                    for item in parsed:
-                        items_by_number[item.full_number] = item
-                    csv_ok = True
-                    method_notes.append(f"showcase/file CSV ({proj_label}: {len(parsed)})")
-                    await on_progress(
-                        "100%",
-                        len(items_by_number),
-                        f"CSV-выгрузка ({proj_label}): получено {len(parsed)} номеров",
-                    )
-            except RunexisApiError as exc:
-                logger.info(
-                    "Runexis showcase/file CSV failed for project=%s (%s); falling back to paginated GET /numbers/showcase",
-                    pid,
-                    exc,
-                )
-
-            if csv_ok:
-                continue
-
-            # Strategy 2: paginated GET /api/v1/numbers/showcase
             params: dict[str, Any] = {}
             if pid:
                 params["project_id"] = pid
-            rows, total = await session.client.request_paginated(
+            parsed_items, total = await session.client.request_paginated(
                 "/numbers/showcase",
                 base_params=params,
                 on_page=on_progress,
                 stage_label=f"Витрина ({proj_label})",
+                concurrency=_PAGINATION_CONCURRENCY,
+                row_parser=lambda raw_row: _parse_showcase_json_item(raw_row, session.price_matrix),
             )
             added = 0
-            for raw_row in rows:
-                item = _parse_showcase_json_item(raw_row, session.price_matrix)
-                if item is not None:
-                    items_by_number[item.full_number] = item
-                    added += 1
-            method_notes.append(f"showcase JSON ({proj_label}: {added}/{total})")
+            for item in parsed_items:
+                items_by_number[item.full_number] = item
+                added += 1
+            method_notes.append(f"GET /numbers/showcase ({proj_label}: {added}/{total})")
 
         items = list(items_by_number.values())
         with_purchase = sum(1 for i in items if i.purchase_price is not None)

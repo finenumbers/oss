@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from decimal import Decimal
@@ -23,7 +24,7 @@ from blocks.numbering.providers.base import ProgressCallback, RawNumberItem
 logger = logging.getLogger("oss.numbering.enrichment")
 
 _RU_11_RE = re.compile(r"^7\d{10}$")
-_NR_CHUNK_SIZE = 20_000
+_ENRICH_YIELD_BATCH = 25_000
 _COPY_BATCH_SIZE = 50_000
 
 _ALLOWED_TABLES: frozenset[str] = frozenset({"free_numbers", "purchased_numbers"})
@@ -49,6 +50,47 @@ _COPY_COLUMNS: tuple[str, ...] = (
 _COPY_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _COPY_COLUMNS)
 
 
+def match_mintsifry_ranges_sweep(
+    sorted_n10_ints: Sequence[int],
+    sorted_ranges: Sequence[tuple[int, int, int, str | None, str | None]],
+) -> dict[str, tuple[str | None, str | None]]:
+    """O(N + M) two-pointer sweep matching each 10-digit number to its narrowest Mintsifry range.
+
+    Equivalent to SQL `ORDER BY (full_to - full_from) ASC, id ASC LIMIT 1` per number.
+    Each range tuple is `(range_id, full_from, full_to, operator, geography)` sorted by `full_from ASC`.
+    """
+    if not sorted_n10_ints or not sorted_ranges:
+        return {}
+
+    # active items: (span, range_id, full_to, operator, geography)
+    active: list[tuple[int, int, int, str | None, str | None]] = []
+    r_idx = 0
+    r_len = len(sorted_ranges)
+    nr_by_n10: dict[str, tuple[str | None, str | None]] = {}
+
+    for n in sorted_n10_ints:
+        while r_idx < r_len:
+            rid, r_from, r_to, op, geo = sorted_ranges[r_idx]
+            if r_from > n:
+                break
+            r_idx += 1
+            if r_to >= n:
+                active.append((r_to - r_from, rid, r_to, op, geo))
+
+        if active:
+            if len(active) == 1:
+                if active[0][2] < n:
+                    active.clear()
+            else:
+                active = [a for a in active if a[2] >= n]
+
+        if active:
+            best = active[0] if len(active) == 1 else min(active, key=lambda a: (a[0], a[1]))
+            nr_by_n10[f"{n:010d}"] = (best[3], best[4])
+
+    return nr_by_n10
+
+
 async def _load_reference_indexes(
     conn: asyncpg.Connection,
     full_numbers: Sequence[str],
@@ -58,7 +100,7 @@ async def _load_reference_indexes(
     dict[tuple[int, str, str, str], tuple[str | None, str | None, int | None]],
     dict[str, tuple[str | None, str | None]],
 ]:
-    """Load Tariffs, Masks, and chunked Mintsifry Numbering lookups for a set of full numbers."""
+    """Load Tariffs, Masks, and O(N + M) Mintsifry Numbering lookups for a set of full numbers."""
     has_tariffs = await conn.fetchval("SELECT to_regclass('block_variables.tariffs') IS NOT NULL")
     tariff_rows = (
         await conn.fetch(
@@ -90,38 +132,52 @@ async def _load_reference_indexes(
         "SELECT to_regclass('block_directories.numbering_resource') IS NOT NULL"
     )
     if has_nr and full_numbers:
-        unique_n10 = sorted({num[1:] for num in full_numbers if _RU_11_RE.match(num)})
-        total_n10 = len(unique_n10)
-        for start in range(0, total_n10, _NR_CHUNK_SIZE):
-            chunk = unique_n10[start : start + _NR_CHUNK_SIZE]
-            nr_rows = await conn.fetch(
-                """
-                SELECT u.n10, nr.operator, nr.gar_territory
-                FROM unnest($1::text[]) AS u(n10)
-                LEFT JOIN LATERAL (
-                    SELECT operator, gar_territory
-                    FROM block_directories.numbering_resource
-                    WHERE code = left(u.n10, 3)
-                      AND full_from <= u.n10::bigint
-                      AND full_to >= u.n10::bigint
-                    ORDER BY (full_to - full_from) ASC, id ASC
-                    LIMIT 1
-                ) AS nr ON TRUE
-                """,
-                chunk,
-            )
-            for nr in nr_rows:
-                op = (nr["operator"] or "").strip() or None
-                geo = (nr["gar_territory"] or "").strip() or None
-                nr_by_n10[str(nr["n10"])] = (op, geo)
+        unique_n10_ints = sorted({int(num[1:]) for num in full_numbers if _RU_11_RE.match(num)})
+        if unique_n10_ints:
+            codes = sorted({f"{n:010d}"[:3] for n in unique_n10_ints})
+            min_n = unique_n10_ints[0]
+            max_n = unique_n10_ints[-1]
 
-            if on_progress is not None and total_n10 > _NR_CHUNK_SIZE:
-                done = min(start + len(chunk), total_n10)
-                pct = min(85, int(round((done / total_n10) * 80)))
+            if on_progress is not None:
                 await on_progress(
-                    f"{pct}%",
-                    done,
-                    f"Справочник Минцифры: обработано {done} из {total_n10}",
+                    "15%",
+                    len(unique_n10_ints),
+                    f"Загрузка диапазонов Минцифры для {len(codes)} кодов…",
+                )
+
+            range_rows = await conn.fetch(
+                """
+                SELECT id, full_from, full_to, operator, gar_territory
+                FROM block_directories.numbering_resource
+                WHERE code = ANY($1::text[])
+                  AND full_from <= $2
+                  AND full_to >= $3
+                ORDER BY full_from ASC, (full_to - full_from) ASC, id ASC
+                """,
+                codes,
+                max_n,
+                min_n,
+            )
+
+            sorted_ranges: list[tuple[int, int, int, str | None, str | None]] = [
+                (
+                    int(r["id"]),
+                    int(r["full_from"]),
+                    int(r["full_to"]),
+                    (r["operator"] or "").strip() or None,
+                    (r["gar_territory"] or "").strip() or None,
+                )
+                for r in range_rows
+            ]
+            await asyncio.sleep(0)
+            nr_by_n10 = match_mintsifry_ranges_sweep(unique_n10_ints, sorted_ranges)
+            await asyncio.sleep(0)
+
+            if on_progress is not None:
+                await on_progress(
+                    "30%",
+                    len(unique_n10_ints),
+                    f"Справочник Минцифры: сопоставлено {len(nr_by_n10)} из {len(unique_n10_ints)}",
                 )
 
     return build_tariff_prefix_index(tariff_rows), build_masks_index(mask_rows), nr_by_n10
@@ -233,24 +289,34 @@ async def replace_provider_numbers_in_db(
             on_progress=on_progress,
         )
 
-        if on_progress is not None:
-            await on_progress("85%", len(unique_items), f"Разбор и подготовка {len(unique_items)} строк…")
-
-        records = [
-            enrich_single_number(
-                source=source_label,
-                full_number=it.full_number,
-                purchase_price=it.purchase_price,
-                monthly_fee=it.monthly_fee,
-                tariffs_index=tariffs_index,
-                masks_index=masks_index,
-                nr_by_n10=nr_by_n10,
+        records: list[tuple[Any, ...]] = []
+        total_items = len(unique_items)
+        for start in range(0, total_items, _ENRICH_YIELD_BATCH):
+            chunk = unique_items[start : start + _ENRICH_YIELD_BATCH]
+            records.extend(
+                enrich_single_number(
+                    source=source_label,
+                    full_number=it.full_number,
+                    purchase_price=it.purchase_price,
+                    monthly_fee=it.monthly_fee,
+                    tariffs_index=tariffs_index,
+                    masks_index=masks_index,
+                    nr_by_n10=nr_by_n10,
+                )
+                for it in chunk
             )
-            for it in unique_items
-        ]
+            done = min(start + len(chunk), total_items)
+            if on_progress is not None:
+                pct = 30 + int(round((done / max(1, total_items)) * 55))
+                await on_progress(
+                    f"{pct}%",
+                    done,
+                    f"Разбор и подготовка: {done} из {total_items}",
+                )
+            await asyncio.sleep(0)
 
         if on_progress is not None:
-            await on_progress("92%", len(records), f"Запись {len(records)} строк в базу данных…")
+            await on_progress("90%", len(records), f"Запись {len(records)} строк в базу данных…")
 
         async with conn.transaction():
             await conn.execute(
@@ -346,19 +412,22 @@ async def reenrich_numbering_table(
             on_progress=on_progress,
         )
 
-        # Deduplicate by (source, full_number) in case sort_key changed after tariff numbering update
+        # Deduplicate by sort_key in case tariff numbering changed
         records_by_key: dict[str, tuple[Any, ...]] = {}
-        for row in existing:
-            rec = enrich_single_number(
-                source=str(row["source"]),
-                full_number=str(row["full_number"]),
-                purchase_price=row["purchase_price"],
-                monthly_fee=row["monthly_fee"],
-                tariffs_index=tariffs_index,
-                masks_index=masks_index,
-                nr_by_n10=nr_by_n10,
-            )
-            records_by_key[str(rec[0])] = rec
+        total_existing = len(existing)
+        for start in range(0, total_existing, _ENRICH_YIELD_BATCH):
+            for row in existing[start : start + _ENRICH_YIELD_BATCH]:
+                rec = enrich_single_number(
+                    source=str(row["source"]),
+                    full_number=str(row["full_number"]),
+                    purchase_price=row["purchase_price"],
+                    monthly_fee=row["monthly_fee"],
+                    tariffs_index=tariffs_index,
+                    masks_index=masks_index,
+                    nr_by_n10=nr_by_n10,
+                )
+                records_by_key[str(rec[0])] = rec
+            await asyncio.sleep(0)
         records = list(records_by_key.values())
 
         async with conn.transaction():

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import base64
 import io
 import json
 from decimal import Decimal
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 import openpyxl
@@ -21,22 +19,23 @@ from blocks.numbering.config import (
     NUMBERING_PURCHASED_BLOCK_ID,
     NUMBERING_SYNC_BLOCK_ID,
     STAGE_STATUS_DONE,
-    STAGE_STATUS_IDLE,
     STAGE_STATUS_SKIPPED,
     VIEW_SYNC_HISTORY,
     VIEW_SYNC_STAGES,
 )
+from blocks.numbering.enrichment import match_mintsifry_ranges_sweep
 from blocks.numbering.providers.base import normalize_ru_phone, to_decimal_price
 from blocks.numbering.providers.runexis import (
     RUNEXIS_DEFAULT_URL,
     RUNEXIS_PROVIDER_LABEL,
+    RunexisApiClient,
+    RunexisApiError,
+    RunexisConfig,
     RunexisConfigError,
     RunexisProvider,
     TariffPriceMatrix,
     check_runexis_connection,
-    decode_data_uri_csv,
     normalize_runexis_base_url,
-    parse_showcase_csv,
 )
 from blocks.numbering.sync_service import (
     enqueue_numbering_reenrich_if_nonempty,
@@ -50,10 +49,10 @@ def _make_mock_runexis_transport(
     *,
     expected_email: str = "partner@example.com",
     expected_password: str = "secret-pass",
-    fail_showcase_csv: bool = False,
     reject_limit_over: int | None = None,
     management_status_code: int = 200,
     expire_first_token_once: bool = False,
+    extra_showcase_count: int = 0,
 ) -> tuple[httpx.MockTransport, list[tuple[str, str]]]:
     """Synthetic Runexis DID API mock transport using RFC 2606 / example.com test data."""
     seen: list[tuple[str, str]] = []
@@ -70,8 +69,10 @@ def _make_mock_runexis_transport(
             "number_type": "abc",
             "city": {"id": 58, "name": "Москва"},
             "class": {"id": 2, "name": "Золотой", "mnemonic": "gold"},
-            "tariff": {"id": tariff_uuid, "name": "Base", "purchase_price": 1500, "rent_price": 450.5},
-            "mera_price": 1500,
+            "tariff": None,
+            "purchase_price": 1500,
+            "rent_price": 450.5,
+            "mera_price": None,
         },
         {
             "id": "01999f43-6500-70f5-8e53-000000000002",
@@ -84,6 +85,20 @@ def _make_mock_runexis_transport(
             "mera_price": 250,
         },
     ]
+    for idx in range(extra_showcase_count):
+        showcase_items.append(
+            {
+                "id": f"01999f43-6500-70f5-8e53-{idx + 100:012d}",
+                "code": "495",
+                "number": f"{2000000 + idx:07d}",
+                "number_type": "abc",
+                "city": {"id": 58, "name": "Москва"},
+                "class": {"id": 0, "name": "Простой", "mnemonic": "simple"},
+                "tariff": None,
+                "purchase_price": 350,
+                "rent_price": 150,
+            }
+        )
 
     management_items = [
         {
@@ -247,29 +262,6 @@ def _make_mock_runexis_transport(
                 },
             )
 
-        if request.method == "POST" and path == "/api/v1/numbers/showcase/file":
-            if fail_showcase_csv:
-                return httpx.Response(
-                    500,
-                    json={"code": 500, "message": "CSV export unavailable", "success": False},
-                )
-            csv_body = (
-                "code,number,city,class,number_type,purchase_price,rent_price\n"
-                "495,1112233,Москва,Золотой,abc,1500,450.50\n"
-                "901,7770000,Москва,Простой,def,300,199.90\n"
-            )
-            encoded = base64.b64encode(csv_body.encode("utf-8")).decode("ascii")
-            return httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "data": {
-                        "name": "report.csv",
-                        "content": f"data:text/csv;base64,{encoded}",
-                    },
-                },
-            )
-
         if request.method == "GET" and path == "/api/v1/numbers/showcase":
             limit = int(request.url.params.get("limit", "30"))
             page = int(request.url.params.get("page", "1"))
@@ -356,33 +348,51 @@ def test_normalize_runexis_base_url_and_ssrf_guards() -> None:
         normalize_runexis_base_url("https://user:pass@didapi.example.com")
 
 
-def test_decode_and_parse_showcase_csv_variants() -> None:
-    raw_csv = "code;number;city;purchase_price;rent_price\n495;1234567;Москва;1000;250,5\n"
-    percent_uri = f"data:text/csv;charset=utf-8,{quote(raw_csv)}"
-    assert "495;1234567" in decode_data_uri_csv(percent_uri)
+def test_match_mintsifry_ranges_sweep_accuracy() -> None:
+    # Ranges sorted by full_from ASC: (id, full_from, full_to, operator, geography)
+    ranges = [
+        (1, 4950000000, 4959999999, "Большой оператор", "г. Москва"),
+        (2, 4951000000, 4951000999, "Узкий оператор", "г. Москва (локальный)"),
+        (3, 4951000000, 4951000999, "Дубль с большим ID", "не должен победить"),
+        (4, 4952000000, 4952000005, "Короткий диапазон", "г. Химки"),
+        (5, 9010000000, 9010000100, "Мобайл Тест", "Московская область"),
+    ]
+    n10_list = [
+        3010000000,  # before all ranges
+        4950000000,  # exact start of broad range 1
+        4951000500,  # inside nested range 2 & 3 -> narrowest + smallest id (id=2)
+        4951001000,  # just after nested range -> falls back to broad range 1
+        4952000005,  # exact end of short range 4 -> id=4
+        4952000006,  # just after short range 4 -> falls back to broad range 1
+        9010000050,  # inside range 5
+        9010000101,  # after all ranges
+    ]
+    matched = match_mintsifry_ranges_sweep(n10_list, ranges)
+    assert "3010000000" not in matched
+    assert matched["4950000000"] == ("Большой оператор", "г. Москва")
+    assert matched["4951000500"] == ("Узкий оператор", "г. Москва (локальный)")
+    assert matched["4951001000"] == ("Большой оператор", "г. Москва")
+    assert matched["4952000005"] == ("Короткий диапазон", "г. Химки")
+    assert matched["4952000006"] == ("Большой оператор", "г. Москва")
+    assert matched["9010000050"] == ("Мобайл Тест", "Московская область")
+    assert "9010000101" not in matched
+    assert match_mintsifry_ranges_sweep([], ranges) == {}
+    assert match_mintsifry_ranges_sweep(n10_list, []) == {}
 
-    items = parse_showcase_csv(decode_data_uri_csv(percent_uri))
-    assert len(items) == 1
-    assert items[0].full_number == "74951234567"
-    assert items[0].purchase_price == Decimal("1000.00")
-    assert items[0].monthly_fee == Decimal("250.50")
 
-    matrix = TariffPriceMatrix()
-    matrix.add_entry(
-        {
-            "city_id": 58,
-            "city_name": "Москва",
-            "city_code": "495",
-            "class": {"id": 0},
-            "purchase_price": 700,
-            "rent_price": 190,
-        }
+@pytest.mark.asyncio
+async def test_runexis_client_enforces_strict_read_only_get() -> None:
+    transport, seen = _make_mock_runexis_transport()
+    cfg = RunexisConfig(
+        base_url="https://didapi.example.com",
+        email="partner@example.com",
+        password="secret-pass",
     )
-    csv_missing_prices = "code,number,city,purchase_price,rent_price\n495,7654321,Москва,,\n"
-    items2 = parse_showcase_csv(csv_missing_prices, price_matrix=matrix)
-    assert len(items2) == 1
-    assert items2[0].purchase_price == Decimal("700.00")
-    assert items2[0].monthly_fee == Decimal("190.00")
+    async with RunexisApiClient(cfg, transport=transport) as client:
+        for forbidden_method in ("POST", "PUT", "PATCH", "DELETE"):
+            with pytest.raises(RunexisApiError, match="строго в режиме чтения"):
+                await client.request_json(forbidden_method, "/numbers/buy")
+    assert seen == []
 
 
 @pytest.mark.asyncio
@@ -428,12 +438,12 @@ async def test_runexis_connection_check_and_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runexis_provider_fallbacks_and_token_refresh() -> None:
+async def test_runexis_provider_multipage_get_fallbacks_and_token_refresh() -> None:
     transport, seen = _make_mock_runexis_transport(
-        fail_showcase_csv=True,
-        reject_limit_over=100,
+        reject_limit_over=30,
         management_status_code=403,
         expire_first_token_once=True,
+        extra_showcase_count=73,  # total = 75 -> 3 pages at limit=30 (pages 2 & 3 fetched concurrently)
     )
     provider = RunexisProvider(transport=transport)
 
@@ -454,12 +464,17 @@ async def test_runexis_provider_fallbacks_and_token_refresh() -> None:
 
         free_res = await provider.fetch_free_numbers(session, _noop_progress)
         by_num = {it.full_number: it for it in free_res.items}
-        assert set(by_num.keys()) == {"74951112233", "79017770000"}
+        assert len(by_num) == 75
+        assert "74951112233" in by_num
+        assert "79017770000" in by_num
+        assert "74952000072" in by_num
         assert by_num["74951112233"].purchase_price == Decimal("1500.00")
         assert by_num["74951112233"].monthly_fee == Decimal("450.50")
-        # Tariff matrix filled missing tariff on 79017770000!
+        # Tariff matrix filled missing prices on 79017770000
         assert by_num["79017770000"].purchase_price == Decimal("300.00")
         assert by_num["79017770000"].monthly_fee == Decimal("199.90")
+        assert by_num["74952000072"].purchase_price == Decimal("350.00")
+        assert by_num["74952000072"].monthly_fee == Decimal("150.00")
 
         purchased_res = await provider.fetch_purchased_numbers(session, _noop_progress)
         assert len(purchased_res.items) == 1
@@ -467,6 +482,11 @@ async def test_runexis_provider_fallbacks_and_token_refresh() -> None:
         # Filled via tariff matrix because /numbers/management returned 403
         assert purchased_res.items[0].purchase_price == Decimal("1500.00")
         assert purchased_res.items[0].monthly_fee == Decimal("450.50")
+
+        # Strict read-only audit: only POST allowed is /login and /refresh; all data endpoints are pure GET
+        non_get = [(m, p) for m, p in seen if m != "GET"]
+        assert all(m == "POST" and p in ("/api/v1/login", "/api/v1/refresh") for m, p in non_get)
+        assert ("POST", "/api/v1/numbers/showcase/file") not in seen
     finally:
         await provider.close_session(session)
 
