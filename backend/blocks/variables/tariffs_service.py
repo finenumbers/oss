@@ -352,6 +352,12 @@ async def import_tariffs_xlsx(
 
     await _notify_management_rtu_numbers(pool)
     recalc_cmd_id = await _enqueue_rtu_cdr_details_current_month_recalc(pool)
+    try:
+        from blocks.numbering.sync_service import enqueue_numbering_reenrich_if_nonempty
+
+        await enqueue_numbering_reenrich_if_nonempty(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning("Post-sync enqueue for block_numbering after tariffs update failed", exc_info=True)
 
     if mode == "append":
         summary = f"Добавлено строк: {len(records)} (всего в таблице: {total})"

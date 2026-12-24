@@ -209,7 +209,7 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     client, app = management_client
     pool = app.state.db.require_pool()
 
-    # 1. Verify exact sidebar block group order: Управление, Софтсвитч РТУ, Трафик РТУ, Трафик SMG, iTooLabs, Справочники, Переменные
+    # 1. Verify exact sidebar block group order: Управление, Софтсвитч РТУ, Трафик РТУ, Трафик SMG, iTooLabs, Нумерация, Справочники, Переменные
     catalog = (await client.get("/api/blocks")).json()
     assert [g["id"] for g in catalog["groups"]] == [
         "management",
@@ -217,6 +217,7 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
         "rtu_cdr",
         "smg_cdr",
         "itoolabs",
+        "numbering",
         "directories",
         "variables",
     ]
@@ -226,6 +227,7 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
         "Трафик РТУ",
         "Трафик SMG",
         "iTooLabs",
+        "Нумерация",
         "Справочники",
         "Переменные",
     ]

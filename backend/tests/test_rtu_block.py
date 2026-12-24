@@ -318,7 +318,16 @@ async def test_rtu_group_listed_in_catalog_and_exposes_mtt_22_settings(
     body = blocks_res.json()
     groups = body["groups"]
     group_ids = [g["id"] for g in groups]
-    assert group_ids[:7] == ["management", "rtu", "rtu_cdr", "smg_cdr", "itoolabs", "directories", "variables"]
+    assert group_ids[:8] == [
+        "management",
+        "rtu",
+        "rtu_cdr",
+        "smg_cdr",
+        "itoolabs",
+        "numbering",
+        "directories",
+        "variables",
+    ]
 
     rtu_group = next(g for g in groups if g["id"] == "rtu")
     assert rtu_group["title"] == "Софтсвитч РТУ"

@@ -154,6 +154,12 @@ async def seed_masks_if_needed(pool: asyncpg.Pool) -> int | None:
 
     if seeded:
         await _notify_management_rtu_numbers(pool)
+    try:
+        from blocks.numbering.sync_service import enqueue_numbering_reenrich_if_nonempty
+
+        await enqueue_numbering_reenrich_if_nonempty(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning("Post-sync enqueue for block_numbering after masks update failed", exc_info=True)
     return result_count
 
 
@@ -298,6 +304,12 @@ async def import_masks_xlsx(
         await conn.execute("ANALYZE block_variables.masks")
 
     await _notify_management_rtu_numbers(pool)
+    try:
+        from blocks.numbering.sync_service import enqueue_numbering_reenrich_if_nonempty
+
+        await enqueue_numbering_reenrich_if_nonempty(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning("Post-sync enqueue for block_numbering after masks update failed", exc_info=True)
 
     if mode == "replace":
         summary = f"Таблица заменена: загружено {len(records)} строк"

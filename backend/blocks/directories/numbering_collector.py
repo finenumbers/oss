@@ -358,6 +358,16 @@ async def replace_numbering_table(
             exc_info=True,
         )
 
+    try:
+        from blocks.numbering.sync_service import enqueue_numbering_reenrich_if_nonempty
+
+        await enqueue_numbering_reenrich_if_nonempty(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync enqueue for block_numbering after Mintsifry numbering load failed",
+            exc_info=True,
+        )
+
     return len(records)
 
 
