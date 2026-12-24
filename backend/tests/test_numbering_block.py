@@ -1809,3 +1809,51 @@ async def test_numbering_multi_provider_mcn_isolation_and_per_source_actions(
         body2 = r2.json()
         assert body2["command_id"] == body1["command_id"]
         assert body2["deduplicated"] is True
+
+
+@pytest.mark.asyncio
+async def test_mcn_provider_default_limits_and_concurrent_pagination() -> None:
+    """Verify MCN starts showcase at 2000/page, composite-dids at 200, and paginates pages 2..N concurrently."""
+    transport, seen = _make_mock_mcn_transport(
+        cap_shop_page_size=25,
+        extra_showcase_count=100,  # 103 total (102 RU + 1 non-RU) -> 5 pages of 25
+    )
+    provider = McnProvider(transport=transport, rate_limit_wait_cap=0.01, shop_concurrency=2)
+
+    progress_events: list[tuple[str, int | None]] = []
+
+    async def _track_progress(p: str, rows: int | None, _d: str | None) -> None:
+        progress_events.append((p, rows))
+
+    session, _ = await provider.open_session(
+        {
+            "mcn_shop_api_url": "https://shop.example.com",
+            "mcn_vpbx_api_url": "https://vpbx.example.com",
+            "mcn_api_token": "test-mcn-bearer-token",
+        },
+        _track_progress,
+    )
+    try:
+        free_res = await provider.fetch_free_numbers(session, _track_progress)
+        assert len(free_res.items) == 102
+        assert "25/стр." in free_res.details
+
+        purch_res = await provider.fetch_purchased_numbers(session, _track_progress)
+        assert len(purch_res.items) == 1
+
+        # First showcase request uses 2000/page; subsequent pages align to server cap (25)
+        shop_calls = [p for _m, url, p in seen if url.endswith("/api/protected/showcase/numbers")]
+        assert shop_calls[0]["limitPerPage"] == "2000"
+        assert shop_calls[0]["pageNumber"] == "1"
+        assert sorted(int(c["pageNumber"]) for c in shop_calls[1:]) == [2, 3, 4, 5]
+        assert all(c["limitPerPage"] == "25" for c in shop_calls[1:])
+
+        # Purchased request starts at limit=200 (never sends rejected limit=500)
+        did_calls = [p for _m, url, p in seen if url.endswith("/api/protected/phone/composite-dids")]
+        assert len(did_calls) == 1
+        assert did_calls[0]["limit"] == "200"
+
+        # Strict read-only GET invariant
+        assert all(method == "GET" for method, _url, _params in seen)
+    finally:
+        await provider.close_session(session)

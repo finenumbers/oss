@@ -48,9 +48,11 @@ _ALLOWED_VPBX_GET_PATHS: frozenset[str] = frozenset(
     }
 )
 
-_SHOP_ADAPTIVE_LIMITS: tuple[int, ...] = (1_000, 500, 200, 100, 50, 25)
-_VPBX_ADAPTIVE_LIMITS: tuple[int, ...] = (500, 200, 100, 50)
+_SHOP_ADAPTIVE_LIMITS: tuple[int, ...] = (2_000, 1_000, 500, 200, 100, 50, 25)
+_SHOP_PAGINATION_CONCURRENCY = 2
+_VPBX_ADAPTIVE_LIMITS: tuple[int, ...] = (200, 100, 50)
 _MAX_PAGES_SAFETY = 5_000
+_MAX_TAIL_DRIFT_PAGES = 5
 
 _FORBIDDEN_SSRF_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -586,9 +588,11 @@ class McnProvider:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         rate_limit_wait_cap: float = 65.0,
+        shop_concurrency: int = _SHOP_PAGINATION_CONCURRENCY,
     ) -> None:
         self._transport = transport
         self._rate_limit_wait_cap = rate_limit_wait_cap
+        self._shop_concurrency = max(1, int(shop_concurrency))
 
     def is_configured(self, raw_settings: Mapping[str, str]) -> tuple[bool, str]:
         enabled = _parse_bool(raw_settings.get("mcn_enabled"), default=True)
@@ -673,16 +677,26 @@ class McnProvider:
         skipped_non_ru = 0
         positive_setup_count = 0
 
-        def _collect(rows: list[Mapping[str, Any]]) -> int:
-            nonlocal skipped_non_ru, positive_setup_count
-            before = len(items_by_number)
+        def _parse_rows(rows: list[Mapping[str, Any]]) -> tuple[list[RawNumberItem], int, int]:
+            parsed: list[RawNumberItem] = []
+            page_skipped = 0
+            page_pos_setup = 0
             for r in rows:
                 item, has_pos_setup = _parse_showcase_item(r)
                 if item is None:
-                    skipped_non_ru += 1
+                    page_skipped += 1
                     continue
                 if has_pos_setup:
-                    positive_setup_count += 1
+                    page_pos_setup += 1
+                parsed.append(item)
+            return parsed, page_skipped, page_pos_setup
+
+        def _merge_parsed(parsed: list[RawNumberItem], page_skipped: int, page_pos_setup: int) -> int:
+            nonlocal skipped_non_ru, positive_setup_count
+            skipped_non_ru += page_skipped
+            positive_setup_count += page_pos_setup
+            before = len(items_by_number)
+            for item in parsed:
                 items_by_number[item.full_number] = item
             return len(items_by_number) - before
 
@@ -718,7 +732,8 @@ class McnProvider:
         first_rows = [r for r in raw_first if isinstance(r, Mapping)] if isinstance(raw_first, list) else []
         total_numbers = _safe_int(first_payload.get("totalNumbers"), 0)
 
-        _collect(first_rows)
+        first_parsed, first_skipped, first_pos_setup = _parse_rows(first_rows)
+        _merge_parsed(first_parsed, first_skipped, first_pos_setup)
         loaded_raw = len(first_rows)
 
         # If the server silently capped page 1 below requested limit while more items remain, align limitPerPage.
@@ -726,13 +741,18 @@ class McnProvider:
         if 0 < len(first_rows) < chosen_limit and total_numbers > len(first_rows):
             eff_limit = len(first_rows)
 
+        total_pages = (
+            min(_MAX_PAGES_SAFETY, max(1, math.ceil(total_numbers / max(1, eff_limit))))
+            if total_numbers > 0
+            else 0
+        )
+
         if on_progress is not None:
             if total_numbers > 0:
                 pct = min(
                     100 if loaded_raw >= total_numbers else 99,
                     int(round((loaded_raw / max(1, total_numbers)) * 100)),
                 )
-                total_pages = max(1, math.ceil(total_numbers / max(1, eff_limit)))
                 await on_progress(
                     f"{pct}% (стр. 1/{total_pages})",
                     loaded_raw,
@@ -745,65 +765,135 @@ class McnProvider:
                     f"Свободные MCN Telecom: получено {loaded_raw}",
                 )
 
-        # Step 2: Paginate remaining pages (`pageNumber = 2, 3, ...`)
-        need_more = bool(first_rows) and (
-            (total_numbers > 0 and loaded_raw < total_numbers)
-            or (total_numbers <= 0 and len(first_rows) >= eff_limit)
-        )
-        page_num = 2
-        stale_pages = 0
+        # Step 2A: Known total_pages -> polite concurrent GET pagination preserving deterministic page order
+        if first_rows and total_numbers > 0 and loaded_raw < total_numbers and total_pages > 1:
+            pages_parsed: dict[int, tuple[list[RawNumberItem], int, int, int]] = {}
+            completed_pages = 1
+            sem = asyncio.Semaphore(self._shop_concurrency)
 
-        while need_more and page_num <= _MAX_PAGES_SAFETY:
-            payload = await session.client.shop_get(
-                "/api/protected/showcase/numbers",
-                {
-                    "countryCode": session.ru_country_code,
-                    "limitPerPage": eff_limit,
-                    "pageNumber": page_num,
-                },
-            )
-            if not isinstance(payload, Mapping):
-                break
-            raw_data = payload.get("numbers")
-            rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
-            if not rows:
-                break
-
-            added = _collect(rows)
-            loaded_raw += len(rows)
-
-            if added == 0:
-                stale_pages += 1
-                if stale_pages >= 2:
-                    logger.warning(
-                        "MCN showcase/numbers returned 2 consecutive pages with 0 new numbers (page=%d); stopping.",
-                        page_num,
+            async def _fetch_page(page_num: int) -> None:
+                nonlocal loaded_raw, completed_pages
+                async with sem:
+                    payload = await session.client.shop_get(
+                        "/api/protected/showcase/numbers",
+                        {
+                            "countryCode": session.ru_country_code,
+                            "limitPerPage": eff_limit,
+                            "pageNumber": page_num,
+                        },
                     )
-                    break
-            else:
-                stale_pages = 0
+                if isinstance(payload, Mapping):
+                    raw_data = payload.get("numbers")
+                    rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
+                else:
+                    rows = []
+                parsed, page_skipped, page_pos_setup = _parse_rows(rows)
+                pages_parsed[page_num] = (parsed, page_skipped, page_pos_setup, len(rows))
+                loaded_raw += len(rows)
+                completed_pages += 1
 
-            if on_progress is not None:
-                if total_numbers > 0:
+                if on_progress is not None:
                     pct = min(99, int(round((loaded_raw / max(1, total_numbers)) * 100)))
-                    total_pages = max(1, math.ceil(total_numbers / max(1, eff_limit)))
                     await on_progress(
-                        f"{pct}% (стр. {page_num}/{total_pages})",
+                        f"{pct}% (стр. {completed_pages}/{total_pages})",
                         loaded_raw,
                         f"Свободные MCN Telecom: получено {loaded_raw} из {total_numbers} (по {eff_limit}/стр.)",
                     )
+
+            tasks = [asyncio.create_task(_fetch_page(p)) for p in range(2, total_pages + 1)]
+            try:
+                await asyncio.gather(*tasks)
+            except Exception:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+            for p in range(2, total_pages + 1):
+                parsed, page_skipped, page_pos_setup, _raw_cnt = pages_parsed.get(p, ([], 0, 0, 0))
+                _merge_parsed(parsed, page_skipped, page_pos_setup)
+
+            # Handle small upward drift in totalNumbers during sync if the final page was completely full
+            last_raw_cnt = pages_parsed.get(total_pages, ([], 0, 0, 0))[3]
+            if last_raw_cnt >= eff_limit:
+                extra_page = total_pages + 1
+                extra_fetched = 0
+                stale_pages = 0
+                while extra_page <= _MAX_PAGES_SAFETY and extra_fetched < _MAX_TAIL_DRIFT_PAGES:
+                    payload = await session.client.shop_get(
+                        "/api/protected/showcase/numbers",
+                        {
+                            "countryCode": session.ru_country_code,
+                            "limitPerPage": eff_limit,
+                            "pageNumber": extra_page,
+                        },
+                    )
+                    if not isinstance(payload, Mapping):
+                        break
+                    raw_data = payload.get("numbers")
+                    rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
+                    if not rows:
+                        break
+                    parsed, page_skipped, page_pos_setup = _parse_rows(rows)
+                    added = _merge_parsed(parsed, page_skipped, page_pos_setup)
+                    loaded_raw += len(rows)
+                    extra_fetched += 1
+                    if added == 0:
+                        stale_pages += 1
+                        if stale_pages >= 2:
+                            break
+                    else:
+                        stale_pages = 0
+                    if len(rows) < eff_limit:
+                        break
+                    extra_page += 1
+
+        # Step 2B: Unknown totalNumbers -> sequential GET pagination with stale-page guard
+        elif first_rows and total_numbers <= 0 and len(first_rows) >= eff_limit:
+            page_num = 2
+            stale_pages = 0
+            while page_num <= _MAX_PAGES_SAFETY:
+                payload = await session.client.shop_get(
+                    "/api/protected/showcase/numbers",
+                    {
+                        "countryCode": session.ru_country_code,
+                        "limitPerPage": eff_limit,
+                        "pageNumber": page_num,
+                    },
+                )
+                if not isinstance(payload, Mapping):
+                    break
+                raw_data = payload.get("numbers")
+                rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
+                if not rows:
+                    break
+
+                parsed, page_skipped, page_pos_setup = _parse_rows(rows)
+                added = _merge_parsed(parsed, page_skipped, page_pos_setup)
+                loaded_raw += len(rows)
+
+                if added == 0:
+                    stale_pages += 1
+                    if stale_pages >= 2:
+                        logger.warning(
+                            "MCN showcase/numbers returned 2 consecutive pages with 0 new numbers (page=%d); stopping.",
+                            page_num,
+                        )
+                        break
                 else:
+                    stale_pages = 0
+
+                if on_progress is not None:
                     await on_progress(
                         f"стр. {page_num}",
                         loaded_raw,
                         f"Свободные MCN Telecom: получено {loaded_raw}",
                     )
 
-            if total_numbers > 0 and loaded_raw >= total_numbers:
-                break
-            if len(rows) < eff_limit and (total_numbers <= 0 or loaded_raw >= total_numbers):
-                break
-            page_num += 1
+                if len(rows) < eff_limit:
+                    break
+                page_num += 1
 
         items = list(items_by_number.values())
         with_purchase = sum(1 for i in items if i.purchase_price is not None)
