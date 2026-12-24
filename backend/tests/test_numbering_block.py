@@ -2937,13 +2937,17 @@ async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile
                 ('Мобильные РФ', 'Российская Федерация', '79', '11', 7, 'Мобильный', 1.80)
             """
         )
-        # Narrow exact range in code 920: [9201000000, 9201000002]
+        # Narrow exact ranges in codes 920-924 (incl. Moscow/MO and SPb/LO pairs)
         await conn.execute(
             """
             INSERT INTO block_directories.numbering_resource
                 (code, range_from, range_to, full_from, full_to, capacity, operator, gar_territory, inn, source_file)
             VALUES
-                ('920', '1000000', '1000002', 9201000000, 9201000002, 3, 'ООО Точный Мобайл', 'Краснодарский край', '2300000001', 'DEF-9xx')
+                ('920', '1000000', '1000002', 9201000000, 9201000002, 3, 'ООО Точный Мобайл', 'Краснодарский край', '2300000001', 'DEF-9xx'),
+                ('921', '1000000', '1000001', 9211000000, 9211000001, 2, 'ООО Точный Мобайл', 'Московская область, Город Москва', '7700000001', 'DEF-9xx'),
+                ('922', '1000000', '1000001', 9221000000, 9221000001, 2, 'ООО Точный Мобайл', 'Город Москва, Московская область', '7700000002', 'DEF-9xx'),
+                ('923', '1000000', '1000001', 9231000000, 9231000001, 2, 'ООО Точный Мобайл', 'Ленинградская область, Город Санкт-Петербург', '7800000001', 'DEF-9xx'),
+                ('924', '1000000', '1000001', 9241000000, 9241000001, 2, 'ООО Точный Мобайл', 'Город Санкт-Петербург, Ленинградская область', '7800000002', 'DEF-9xx')
             """
         )
 
@@ -2952,6 +2956,10 @@ async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile
         RawNumberItem("74951112233", Decimal("100.00"), Decimal("200.00")),  # Moscow ABC (valid)
         RawNumberItem("79201000000", Decimal("0.00"), Decimal("222.00")),  # exact full_from (valid, Мобильные РФ)
         RawNumberItem("79201000002", Decimal("0.00"), Decimal("222.00")),  # exact full_to (valid, Мобильные РФ)
+        RawNumberItem("79211000000", Decimal("0.00"), Decimal("222.00")),  # MO + Moscow -> Московская область
+        RawNumberItem("79221000000", Decimal("0.00"), Decimal("222.00")),  # Moscow + MO -> Московская область
+        RawNumberItem("79231000000", Decimal("0.00"), Decimal("222.00")),  # LO + SPb -> Ленинградская область
+        RawNumberItem("79241000000", Decimal("0.00"), Decimal("222.00")),  # SPb + LO -> Ленинградская область
         RawNumberItem("79200999999", Decimal("0.00"), Decimal("222.00")),  # full_from - 1 -> DROP
         RawNumberItem("79201000003", Decimal("0.00"), Decimal("222.00")),  # full_to + 1 -> DROP
         RawNumberItem("74701112233", Decimal("600.00"), Decimal("155.00")),  # unlisted code -> DROP
@@ -2962,23 +2970,41 @@ async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile
         source_label="SipOut",
         items=free_items,
     )
-    assert free_stats["saved"] == 3
-    assert free_stats["total"] == 3
+    assert free_stats["saved"] == 7
+    assert free_stats["total"] == 7
     assert free_stats["dropped_no_operator"] == 3
 
     free_q = await client.post(f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows", json={})
     assert free_q.status_code == 200
     free_by_full = {r["sort_key"].rsplit("|", 1)[-1]: r for r in free_q.json()["rows"]}
-    assert set(free_by_full.keys()) == {"74951112233", "79201000000", "79201000002"}
+    assert set(free_by_full.keys()) == {
+        "74951112233",
+        "79201000000",
+        "79201000002",
+        "79211000000",
+        "79221000000",
+        "79231000000",
+        "79241000000",
+    }
     assert free_by_full["74951112233"]["city"] == "Москва"
     assert free_by_full["74951112233"]["region"] == "Москва"
     assert free_by_full["79201000000"]["city"] == "Мобильные РФ"
     assert free_by_full["79201000000"]["geography"] == "Краснодарский край"
     assert free_by_full["79201000000"]["region"] == "Краснодарский край"
+    assert free_by_full["79211000000"]["geography"] == "Московская область, Город Москва"
+    assert free_by_full["79211000000"]["region"] == "Московская область"
+    assert free_by_full["79221000000"]["geography"] == "Город Москва, Московская область"
+    assert free_by_full["79221000000"]["region"] == "Московская область"
+    assert free_by_full["79231000000"]["geography"] == "Ленинградская область, Город Санкт-Петербург"
+    assert free_by_full["79231000000"]["region"] == "Ленинградская область"
+    assert free_by_full["79241000000"]["geography"] == "Город Санкт-Петербург, Ленинградская область"
+    assert free_by_full["79241000000"]["region"] == "Ленинградская область"
 
-    # 2. Purchased numbers: unlisted operator is NOT deleted; Мобильные РФ still gets region = geography
+    # 2. Purchased numbers: unlisted operator is NOT deleted; Мобильные РФ still gets normalized region
     purch_items = [
         RawNumberItem("79201000001", None, None),  # in Mintsifry -> Мобильные РФ, region=Краснодарский край
+        RawNumberItem("79211000001", None, None),  # MO + Moscow -> region=Московская область
+        RawNumberItem("79241000001", None, None),  # SPb + LO -> region=Ленинградская область
         RawNumberItem("74709998877", None, None),  # unlisted -> preserved in purchased_numbers
     ]
     purch_stats = await replace_provider_numbers_in_db(
@@ -2987,15 +3013,19 @@ async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile
         source_label="SipOut",
         items=purch_items,
     )
-    assert purch_stats["saved"] == 2
+    assert purch_stats["saved"] == 4
     assert purch_stats["dropped_no_operator"] == 0
 
     purch_q = await client.post(f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows", json={})
     assert purch_q.status_code == 200
     purch_by_full = {r["sort_key"].rsplit("|", 1)[-1]: r for r in purch_q.json()["rows"]}
-    assert set(purch_by_full.keys()) == {"79201000001", "74709998877"}
+    assert set(purch_by_full.keys()) == {"79201000001", "79211000001", "79241000001", "74709998877"}
     assert purch_by_full["79201000001"]["city"] == "Мобильные РФ"
     assert purch_by_full["79201000001"]["region"] == "Краснодарский край"
+    assert purch_by_full["79211000001"]["geography"] == "Московская область, Город Москва"
+    assert purch_by_full["79211000001"]["region"] == "Московская область"
+    assert purch_by_full["79241000001"]["geography"] == "Город Санкт-Петербург, Ленинградская область"
+    assert purch_by_full["79241000001"]["region"] == "Ленинградская область"
 
     # 3. Re-enrich removes rows from free_numbers if Mintsifry range shrinks/disappears
     async with pool.acquire() as conn:
@@ -3007,14 +3037,21 @@ async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile
             """
         )
     reenrich_free = await reenrich_numbering_table(pool, table_name="free_numbers")
-    assert reenrich_free["total"] == 2
+    assert reenrich_free["total"] == 6
     assert reenrich_free["dropped_no_operator"] == 1
     assert reenrich_free["dropped_by_source"] == {"SipOut": 1}
 
     free_after_q = await client.post(f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows", json={})
     assert {
         r["sort_key"].rsplit("|", 1)[-1] for r in free_after_q.json()["rows"]
-    } == {"74951112233", "79201000000"}
+    } == {
+        "74951112233",
+        "79201000000",
+        "79211000000",
+        "79221000000",
+        "79231000000",
+        "79241000000",
+    }
 
     # 4. Empty Mintsifry registry MUST NOT wipe free_numbers
     async with pool.acquire() as conn:

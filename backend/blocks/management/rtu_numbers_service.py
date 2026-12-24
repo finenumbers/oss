@@ -18,7 +18,15 @@ _RTU_NUMBERS_LOCK_KEY = "block_management.rtu_numbers"
 _RU_11_RE = re.compile(r"^7\d{10}$")
 _DIGITS_ONLY_RE = re.compile(r"^\d+$")
 _NON_DIGITS_RE = re.compile(r"\D+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_COMMA_SPACE_RE = re.compile(r"\s*,\s*")
 _MOBILE_RF_CITY_KEY = "мобильные рф"
+_MOBILE_RF_REGION_REPLACEMENTS: dict[str, str] = {
+    "московская область, город москва": "Московская область",
+    "город москва, московская область": "Московская область",
+    "ленинградская область, город санкт-петербург": "Ленинградская область",
+    "город санкт-петербург, ленинградская область": "Ленинградская область",
+}
 
 _COPY_COLUMNS: tuple[str, ...] = (
     "sort_key",
@@ -115,16 +123,26 @@ def resolve_tariff_city_region(
     return None, None
 
 
+def _normalize_mobile_region_key(value: str) -> str:
+    collapsed = _WHITESPACE_RE.sub(" ", value.strip())
+    return _COMMA_SPACE_RE.sub(", ", collapsed).casefold()
+
+
 def resolve_effective_region(
     city: str | None,
     region: str | None,
     geography: str | None,
 ) -> str | None:
-    """For numbers with Город = 'Мобильные РФ', populate Регион from Mintsifry География."""
+    """For numbers with Город = 'Мобильные РФ', populate Регион from Mintsifry География
+    with regional normalization for combined Moscow/MO and SPb/LO values.
+    """
     if (city or "").strip().casefold() == _MOBILE_RF_CITY_KEY:
         clean_geo = (geography or "").strip()
         if clean_geo:
-            return clean_geo
+            return _MOBILE_RF_REGION_REPLACEMENTS.get(
+                _normalize_mobile_region_key(clean_geo),
+                clean_geo,
+            )
     return region
 
 
