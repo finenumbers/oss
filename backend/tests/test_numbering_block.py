@@ -1881,8 +1881,10 @@ def _make_mock_exolve_transport(
     reject_free_limit_over: int | None = None,
     cap_free_page_size: int | None = None,
     max_free_offset: int | None = None,
+    hard_cap_first_page_size: int | None = None,
     reject_purchased_limit_over: int | None = None,
-    include_unsupported_cen_type: bool = False,
+    include_extra_reference_types: bool = False,
+    price_not_found_category_id: int | None = None,
     rate_limit_once: bool = False,
     extra_def_count: int = 0,
     extra_purchased_count: int = 0,
@@ -1894,6 +1896,7 @@ def _make_mock_exolve_transport(
         {
             "number_code": "79017770000",
             "type_name": "DEF",
+            "region_id": 10230,
             "region_name": "Moscow",
             "category_name": "REGULAR",
             "category_id": 10000,
@@ -1905,7 +1908,8 @@ def _make_mock_exolve_transport(
         {
             "number_code": "49301234567",
             "type_name": "DEF",
-            "region_name": "Foreign",
+            "region_id": 10230,
+            "region_name": "Moscow",
             "category_name": "REGULAR",
             "category_id": 10000,
             "subscription_fee": 200,
@@ -1918,6 +1922,7 @@ def _make_mock_exolve_transport(
             {
                 "number_code": f"7901{3000000 + i:07d}",
                 "type_name": "DEF",
+                "region_id": 10230,
                 "region_name": "Moscow",
                 "category_name": "REGULAR" if cat_id == 10000 else "BRONZE",
                 "category_id": cat_id,
@@ -1930,6 +1935,7 @@ def _make_mock_exolve_transport(
         {
             "number_code": "74951112233",
             "type_name": "ABC",
+            "region_id": 10230,
             "region_name": "Moscow",
             "category_name": "GOLD",
             "category_id": 10031,
@@ -1941,11 +1947,24 @@ def _make_mock_exolve_transport(
         {
             "number_code": "78005553535",
             "type_name": "KDU",
+            "region_id": 10084,
             "region_name": "Russia",
             "category_name": "REGULAR",
             "category_id": 10002,
             "subscription_fee": 1200,
             "install_fee": 0,
+        }
+    ]
+    uan_rows: list[dict[str, Any]] = [
+        {
+            "number_code": "78043331122",
+            "type_name": "UAN",
+            "region_id": 10084,
+            "region_name": "Russia",
+            "category_name": "REGULAR",
+            "category_id": 10009,
+            "subscription_fee": 400,
+            "install_fee": 990,
         }
     ]
 
@@ -2002,9 +2021,16 @@ def _make_mock_exolve_transport(
                 {"type_id": 1104, "type_name": "DEF"},
                 {"type_id": 1105, "type_name": "ABC"},
                 {"type_id": 1106, "type_name": "KDU"},
+                {"type_id": 1723, "type_name": "UAN"},
             ]
-            if include_unsupported_cen_type:
-                types.append({"type_id": 1107, "type_name": "CEN"})
+            if include_extra_reference_types:
+                types.extend(
+                    [
+                        {"type_id": 1107, "type_name": "CEN"},
+                        {"type_id": 20969792, "type_name": "Other"},
+                        {"type_id": 20970099, "type_name": "STAR"},
+                    ]
+                )
             return httpx.Response(
                 200,
                 json={
@@ -2014,13 +2040,23 @@ def _make_mock_exolve_transport(
                         {"category_id": 10010, "type_id": 1104, "type_name": "DEF", "category_name": "BRONZE"},
                         {"category_id": 10031, "type_id": 1105, "type_name": "ABC", "category_name": "GOLD"},
                         {"category_id": 10002, "type_id": 1106, "type_name": "KDU", "category_name": "REGULAR"},
+                        {"category_id": 10009, "type_id": 1723, "type_name": "UAN", "category_name": "REGULAR"},
+                        {"category_id": 10003, "type_id": 1107, "type_name": "CEN", "category_name": "REGULAR"},
                     ],
                     "regions": [
                         {
                             "project_id": 1,
+                            "region_id": 10070,
+                            "parent_region_id": None,
+                            "region_code": "CEN",
+                            "region_name": "Global",
+                            "description": "",
+                        },
+                        {
+                            "project_id": 1,
                             "region_id": 10084,
-                            "parent_region_id": 0,
-                            "region_code": "RUS",
+                            "parent_region_id": None,
+                            "region_code": "RU",
                             "region_name": "Russia",
                             "description": "Россия",
                         },
@@ -2043,17 +2079,23 @@ def _make_mock_exolve_transport(
 
             type_id = body.get("type_id")
             if type_id is None:
-                return httpx.Response(400, json={"message": "proto: syntax error: type_id required"})
-            if type_id == 1107:
-                return httpx.Response(400, json={"message": "unsupported type_id"})
-            if type_id == 1106 and body.get("region_id") != 10084:
-                return httpx.Response(400, json={"message": "KDU requires region_id=10084"})
+                return httpx.Response(400, json={"message": "invalid GetFreeRequest.TypeId: value must be greater than 0"})
+            # Mirror real MTS Exolve behavior: Global (10070) triggers HTTP 500 price not found.
+            region_id = body.get("region_id")
+            category_id = body.get("category_id")
+            if region_id == 10070:
+                return httpx.Response(500, json={"message": "price not found"})
+            if price_not_found_category_id is not None and category_id == price_not_found_category_id:
+                return httpx.Response(500, json={"message": "price not found"})
+            # Real MTS Exolve silently returns empty list unless BOTH region_id and category_id are provided.
+            if region_id is None or category_id is None:
+                return httpx.Response(200, json={"numbers": []})
 
             limit = int(body.get("limit", 100))
             offset = int(body.get("offset", 0))
             if reject_free_limit_over is not None and limit > reject_free_limit_over:
                 return httpx.Response(400, json={"message": f"limit must be <= {reject_free_limit_over}"})
-            if max_free_offset is not None and offset >= max_free_offset and body.get("category_id") is None:
+            if max_free_offset is not None and offset >= max_free_offset and body.get("mask") is None:
                 return httpx.Response(400, json={"message": "offset exceeds maximum"})
 
             if type_id == 1104:
@@ -2062,14 +2104,36 @@ def _make_mock_exolve_transport(
                 source_rows = abc_rows
             elif type_id == 1106:
                 source_rows = kdu_rows
+            elif type_id == 1723:
+                source_rows = uan_rows
             else:
                 source_rows = []
 
-            cat_filter = body.get("category_id")
-            if cat_filter is not None:
-                source_rows = [r for r in source_rows if r.get("category_id") == cat_filter]
+            source_rows = [
+                r
+                for r in source_rows
+                if r.get("region_id") == region_id and r.get("category_id") == category_id
+            ]
 
-            eff_limit = min(limit, cap_free_page_size) if cap_free_page_size is not None else limit
+            mask = body.get("mask")
+            if isinstance(mask, str) and mask:
+                if mask.startswith("*"):
+                    suffix = mask[1:]
+                    source_rows = [r for r in source_rows if str(r.get("number_code", "")).endswith(suffix)]
+                elif mask.endswith("*"):
+                    prefix = mask[:-1]
+                    source_rows = [r for r in source_rows if str(r.get("number_code", "")).startswith(prefix)]
+                else:
+                    source_rows = [r for r in source_rows if mask in str(r.get("number_code", ""))]
+
+            if hard_cap_first_page_size is not None:
+                # Mirror real MTS Exolve 1000-row hard ceiling: offset >= cap returns []
+                if offset >= hard_cap_first_page_size:
+                    return httpx.Response(200, json={"numbers": []})
+                eff_limit = min(limit, hard_cap_first_page_size - offset)
+            else:
+                eff_limit = min(limit, cap_free_page_size) if cap_free_page_size is not None else limit
+
             chunk = source_rows[offset : offset + eff_limit]
             return httpx.Response(200, json={"numbers": chunk})
 
@@ -2159,14 +2223,20 @@ async def test_exolve_connection_check_success_and_errors() -> None:
     transport, seen = _make_mock_exolve_transport()
     res = await check_exolve_connection(base_settings, transport=transport)
     assert res.ok is True
-    assert "типов 3 (DEF, ABC, KDU)" in res.message
+    assert "типов 4 (DEF, ABC, KDU, UAN)" in res.message
+    assert "проба DEF: 1 шт." in res.message
     assert "купленных номеров: 2" in res.message
+    assert res.details["free_sample_count"] == 1
     assert res.details["purchased_total"] == 2
     assert {path for _m, path, _b in seen} == {
         "/number/reference/v1/GetList",
         "/number/v1/GetFree",
         "/number/customer/v1/GetList",
     }
+    free_probe_call = next(b for _m, p, b in seen if p == "/number/v1/GetFree")
+    assert free_probe_call["type_id"] == 1104
+    assert free_probe_call["region_id"] == 10230
+    assert free_probe_call["category_id"] == 10000
 
     # With optional application_uuid filter -> sees only 1 purchased number
     transport_app, _ = _make_mock_exolve_transport()
@@ -2194,18 +2264,18 @@ async def test_exolve_connection_check_success_and_errors() -> None:
 
 
 @pytest.mark.asyncio
-async def test_exolve_provider_pagination_caps_offset_fallback_and_prices() -> None:
+async def test_exolve_provider_three_filter_slices_mask_sharding_and_prices() -> None:
     transport, seen = _make_mock_exolve_transport(
-        reject_free_limit_over=100,
-        cap_free_page_size=25,
-        max_free_offset=50,  # Triggers category slicing fallback for DEF (>50 rows)
+        reject_free_limit_over=50,
+        hard_cap_first_page_size=50,  # Mirrors real Exolve: offset>=cap returns [] -> triggers *0..*9 mask sharding
         reject_purchased_limit_over=50,
-        include_unsupported_cen_type=True,
+        include_extra_reference_types=True,
+        price_not_found_category_id=10010,  # Mirrors soft HTTP 500 "price not found" on one slice
         rate_limit_once=True,
-        extra_def_count=80,  # 81 RU DEF + 1 non-RU + 1 ABC + 1 KDU = 83 unique RU
+        extra_def_count=160,  # 80 in REGULAR (10000) + 1 base RU + 1 non-RU = 82 > 50 cap; 80 in BRONZE (skipped 500)
         extra_purchased_count=65,  # app-uuid-1 has 1 + 65 = 66 purchased rows -> 2 pages of 50
     )
-    provider = ExolveProvider(transport=transport, rate_limit_wait_cap=0.01)
+    provider = ExolveProvider(transport=transport, rate_limit_wait_cap=0.01, free_concurrency=4)
 
     async def _noop_progress(_p: str, _r: int | None, _d: str | None) -> None:
         return None
@@ -2219,19 +2289,23 @@ async def test_exolve_provider_pagination_caps_offset_fallback_and_prices() -> N
         _noop_progress,
     )
     try:
-        assert "типов: 4" in details
+        assert "типов: 7" in details
         assert "app-uuid-1" in details
 
         free_res = await provider.fetch_free_numbers(session, _noop_progress)
         by_num = {it.full_number: it for it in free_res.items}
-        assert len(by_num) == 83
+        # 81 RU DEF (REGULAR, recovered across 50-row hard cap via *0..*9 mask shards) + 1 ABC + 1 KDU + 1 UAN = 84
+        assert len(by_num) == 84
         assert by_num["74951112233"].purchase_price == Decimal("1800.00")
         assert by_num["74951112233"].monthly_fee == Decimal("390.50")
         assert by_num["79017770000"].purchase_price == Decimal("590.00")
         assert by_num["79017770000"].monthly_fee == Decimal("150.00")
         assert by_num["78005553535"].purchase_price == Decimal("0.00")
         assert by_num["78005553535"].monthly_fee == Decimal("1200.00")
-        assert "CEN(HTTP 400)" in free_res.details
+        assert by_num["78043331122"].purchase_price == Decimal("990.00")
+        assert by_num["78043331122"].monthly_fee == Decimal("400.00")
+        assert "шардов по маске: 10" in free_res.details
+        assert "пропущено срезов: 1" in free_res.details
         assert "пропущено (не РФ)" in free_res.details
 
         purch_res = await provider.fetch_purchased_numbers(session, _noop_progress)
@@ -2249,10 +2323,23 @@ async def test_exolve_provider_pagination_caps_offset_fallback_and_prices() -> N
             "/number/customer/v1/GetList",
         }
         assert all(method == "POST" and path in allowed for method, path, _b in seen)
-        # KDU requests pass region_id=10084
-        kdu_calls = [b for _m, p, b in seen if p == "/number/v1/GetFree" and b.get("type_id") == 1106]
-        assert kdu_calls
-        assert all(c.get("region_id") == 10084 for c in kdu_calls)
+
+        free_calls = [b for _m, p, b in seen if p == "/number/v1/GetFree"]
+        assert free_calls
+        # Every GetFree call passes all 3 filters (type_id, region_id, category_id)
+        assert all(
+            c.get("type_id") is not None and c.get("region_id") is not None and c.get("category_id") is not None
+            for c in free_calls
+        )
+        # Never queries Global region (10070) or non-RU types (CEN=1107, Other, STAR)
+        assert all(c.get("region_id") != 10070 for c in free_calls)
+        assert all(c.get("type_id") in (1104, 1105, 1106, 1723) for c in free_calls)
+        # DEF/ABC use Russian child region (10230), KDU/UAN use Russia (10084)
+        assert all(c["region_id"] == 10230 for c in free_calls if c["type_id"] in (1104, 1105))
+        assert all(c["region_id"] == 10084 for c in free_calls if c["type_id"] in (1106, 1723))
+        # Suffix mask shards *0..*9 were issued for DEF REGULAR
+        mask_values = {c["mask"] for c in free_calls if c.get("mask")}
+        assert mask_values == {f"*{d}" for d in "0123456789"}
     finally:
         await provider.close_session(session)
 
@@ -2304,7 +2391,7 @@ async def test_numbering_multi_provider_exolve_isolation_and_per_source_actions(
         provider_ids=(EXOLVE_PROVIDER_ID,),
     )
     assert exolve_res["errors"] == []
-    assert exolve_res["free_total"] == 3  # DEF + ABC + KDU
+    assert exolve_res["free_total"] == 4  # DEF + ABC + KDU + UAN
     assert exolve_res["purchased_total"] == 2  # both apps (no application_uuid filter)
 
     exolve_free_q = await client.post(
@@ -2313,7 +2400,7 @@ async def test_numbering_multi_provider_exolve_isolation_and_per_source_actions(
     )
     assert exolve_free_q.status_code == 200
     exolve_free_rows = {r["local_number"]: r for r in exolve_free_q.json()["rows"]}
-    assert set(exolve_free_rows.keys()) == {"111-22-33", "777-00-00", "555-35-35"}
+    assert set(exolve_free_rows.keys()) == {"111-22-33", "777-00-00", "555-35-35", "333-11-22"}
     assert exolve_free_rows["111-22-33"]["city"] == "Москва"
     assert exolve_free_rows["111-22-33"]["mask_type"] == "Золотой"
     assert exolve_free_rows["111-22-33"]["operator"] == "ООО Тест Телеком"
@@ -2338,14 +2425,14 @@ async def test_numbering_multi_provider_exolve_isolation_and_per_source_actions(
         provider_ids=(MCN_PROVIDER_ID,),
     )
     assert mcn_res["errors"] == []
-    assert mcn_res["free_total"] == 5  # 3 Exolve + 2 MCN
+    assert mcn_res["free_total"] == 6  # 4 Exolve + 2 MCN
     assert mcn_res["purchased_total"] == 3  # 2 Exolve + 1 MCN
 
     # 3. Re-enrich updates stage counters independently
     await reenrich_all_numbering_tables(pool, providers=providers)
     stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     stages_by_id = {r["stage_id"]: r for r in stages_q.json()["rows"]}
-    assert stages_by_id["exolve:03_free_enrich"]["rows_loaded"] == 3
+    assert stages_by_id["exolve:03_free_enrich"]["rows_loaded"] == 4
     assert stages_by_id["exolve:05_purchased_enrich"]["rows_loaded"] == 2
     assert stages_by_id["mcn:03_free_enrich"]["rows_loaded"] == 2
 

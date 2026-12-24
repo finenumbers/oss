@@ -40,15 +40,20 @@ _ALLOWED_POST_PATHS: frozenset[str] = frozenset(
 )
 
 _DEFAULT_RUSSIA_REGION_ID = 10084
-_CORE_TYPE_NAMES: frozenset[str] = frozenset({"DEF", "ABC", "KDU"})
+_REGIONAL_RU_TYPE_NAMES: frozenset[str] = frozenset({"DEF", "ABC"})
+_FEDERAL_RU_TYPE_NAMES: frozenset[str] = frozenset({"KDU", "UAN"})
 _FALLBACK_TYPES: tuple[tuple[int, str], ...] = (
     (1104, "DEF"),
     (1105, "ABC"),
     (1106, "KDU"),
+    (1723, "UAN"),
 )
 
 _FREE_ADAPTIVE_LIMITS: tuple[int, ...] = (1_000, 500, 200, 100, 50)
 _PURCHASED_ADAPTIVE_LIMITS: tuple[int, ...] = (1_000, 500, 200, 100, 50)
+_CANDIDATE_SILENT_CAPS: frozenset[int] = frozenset({25, 50, 100, 200, 250, 500})
+_FREE_CONCURRENCY = 8
+_MAX_MASK_DEPTH = 3
 _MAX_PAGES_PER_SLICE = 2_000
 _STALE_PAGES_LIMIT = 2
 
@@ -352,7 +357,7 @@ class ExolveApiClient:
         body = {k: v for k, v in (payload or {}).items() if v is not None}
         last_exc: Exception | None = None
 
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 resp = await client.post(
                     url,
@@ -361,12 +366,12 @@ class ExolveApiClient:
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
-                if attempt < 2:
+                if attempt < 3:
                     await asyncio.sleep(0.75 * (attempt + 1))
                     continue
                 raise ExolveApiError(f"Сетевая ошибка MTS Exolve ({clean_path}): {exc}") from exc
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+            if resp.status_code in (429, 502, 503, 504) and attempt < 3:
                 if resp.status_code == 429:
                     retry_after = _safe_int(resp.headers.get("Retry-After"), 0)
                     wait_sec = float(retry_after) if retry_after > 0 else 2.0 * (attempt + 1)
@@ -525,8 +530,96 @@ def _parse_exolve_number(row: Mapping[str, Any], *, is_purchased: bool = False) 
     )
 
 
-def _is_kdu_type(num_type: ExolveNumberType) -> bool:
-    return num_type.type_name.upper() == "KDU" or num_type.type_id == 1106
+def _is_regional_ru_type(num_type: ExolveNumberType) -> bool:
+    return num_type.type_name.upper() in _REGIONAL_RU_TYPE_NAMES or num_type.type_id in (1104, 1105)
+
+
+def _is_federal_ru_type(num_type: ExolveNumberType) -> bool:
+    return num_type.type_name.upper() in _FEDERAL_RU_TYPE_NAMES or num_type.type_id in (1106, 1723)
+
+
+def _get_russia_child_regions(regions: list[ExolveRegion], russia_region_id: int) -> list[ExolveRegion]:
+    return [
+        r
+        for r in regions
+        if r.parent_region_id == russia_region_id and r.region_id != russia_region_id
+    ]
+
+
+def _pick_preferred_probe_region_id(
+    num_type: ExolveNumberType,
+    regions: list[ExolveRegion],
+    russia_region_id: int,
+) -> int:
+    if _is_federal_ru_type(num_type):
+        return russia_region_id
+    child_regions = _get_russia_child_regions(regions, russia_region_id)
+    if not child_regions:
+        return russia_region_id
+    moscow = next(
+        (
+            r
+            for r in child_regions
+            if r.region_code.upper() == "MOW"
+            or r.region_name.lower() == "moscow"
+            or "москв" in r.description.lower()
+        ),
+        None,
+    )
+    return moscow.region_id if moscow is not None else child_regions[0].region_id
+
+
+def _pick_preferred_probe_category_id(
+    num_type: ExolveNumberType,
+    categories_by_type: dict[int, list[ExolveCategory]],
+) -> int | None:
+    cats = categories_by_type.get(num_type.type_id, [])
+    if not cats:
+        return None
+    regular = next((c for c in cats if c.category_name.upper() == "REGULAR"), None)
+    return regular.category_id if regular is not None else cats[0].category_id
+
+
+def _build_free_slices(
+    types: list[ExolveNumberType],
+    categories_by_type: dict[int, list[ExolveCategory]],
+    regions: list[ExolveRegion],
+    russia_region_id: int,
+) -> list[tuple[ExolveNumberType, int, int | None]]:
+    """Build Russian `(type, region_id, category_id)` slices for `/number/v1/GetFree`.
+
+    MTS Exolve requires all three filters (`type_id`, `region_id`, `category_id`) together;
+    omitting `region_id` or `category_id` silently returns HTTP 200 with an empty list.
+    - `DEF` / `ABC`: Russian child regions (`parent_region_id == russia_region_id`) × type categories.
+    - `KDU` (`8-800`) / `UAN` (`8-804`): `russia_region_id` (`10084`) × type categories.
+    - Non-Russian/global regions (e.g. `Global`/`CEN`) are intentionally excluded.
+    """
+    child_regions = _get_russia_child_regions(regions, russia_region_id)
+    regional_ids = [r.region_id for r in child_regions] if child_regions else [russia_region_id]
+
+    slices: list[tuple[ExolveNumberType, int, int | None]] = []
+    for num_type in types:
+        if _is_regional_ru_type(num_type):
+            target_regions = regional_ids
+        elif _is_federal_ru_type(num_type):
+            target_regions = [russia_region_id]
+        else:
+            continue
+
+        cats = categories_by_type.get(num_type.type_id, [])
+        cat_ids: list[int | None] = [c.category_id for c in cats] if cats else [None]
+        for rid in target_regions:
+            for cid in cat_ids:
+                slices.append((num_type, rid, cid))
+    return slices
+
+
+def _is_soft_slice_error(exc: ExolveApiError) -> bool:
+    if exc.status_code in (400, 422):
+        return True
+    if exc.status_code == 500 and "price not found" in str(exc).lower():
+        return True
+    return False
 
 
 class ExolveProvider:
@@ -540,9 +633,11 @@ class ExolveProvider:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         rate_limit_wait_cap: float = 65.0,
+        free_concurrency: int = _FREE_CONCURRENCY,
     ) -> None:
         self._transport = transport
         self._rate_limit_wait_cap = rate_limit_wait_cap
+        self._free_concurrency = max(1, int(free_concurrency))
 
     def is_configured(self, raw_settings: Mapping[str, str]) -> tuple[bool, str]:
         enabled = _parse_bool(raw_settings.get("exolve_enabled"), default=True)
@@ -603,9 +698,28 @@ class ExolveProvider:
         items_by_number: dict[str, RawNumberItem] = {}
         skipped_non_ru = 0
         type_counts: Counter[str] = Counter()
-        skipped_types: list[str] = []
-        chosen_limit: int | None = None
+        skipped_slices = 0
+        mask_shards_total = 0
+
+        slices = _build_free_slices(
+            session.types,
+            session.categories_by_type,
+            session.regions,
+            session.russia_region_id,
+        )
+        if not slices:
+            return ProviderFetchResult(
+                items=[],
+                details="Метод: POST number/v1/GetFree; подходящих российских срезов (тип/регион/категория) не найдено",
+            )
+
+        sem = asyncio.Semaphore(self._free_concurrency)
+        chosen_limit: int = _FREE_ADAPTIVE_LIMITS[-1]
         observed_server_cap: int | None = None
+        checked_silent_cap_sizes: set[int] = set()
+        offset_hard_capped = False
+        completed_base_slices = 0
+        total_base_slices = len(slices)
 
         def _collect(rows: list[Mapping[str, Any]], type_label: str) -> int:
             nonlocal skipped_non_ru
@@ -620,255 +734,276 @@ class ExolveProvider:
                 items_by_number[item.full_number] = item
             return len(items_by_number) - before
 
-        async def _request_first_page(
-            base_body: dict[str, Any],
-        ) -> tuple[list[Mapping[str, Any]], int]:
-            nonlocal chosen_limit
-            limits_to_try: tuple[int, ...] = (
-                (chosen_limit,) + tuple(x for x in _FREE_ADAPTIVE_LIMITS if x < chosen_limit)
-                if chosen_limit is not None
-                else _FREE_ADAPTIVE_LIMITS
-            )
-            payload: Any = None
-            used_limit = limits_to_try[-1]
-            for cand_limit in limits_to_try:
-                try:
-                    payload = await session.client.post_readonly(
-                        "/number/v1/GetFree",
-                        {**base_body, "limit": cand_limit, "offset": 0},
-                    )
-                    used_limit = cand_limit
-                    chosen_limit = cand_limit
-                    break
-                except ExolveApiError as exc:
-                    if exc.status_code in (400, 422) and cand_limit != limits_to_try[-1]:
-                        logger.info(
-                            "MTS Exolve GetFree rejected limit=%d (HTTP %s); retrying smaller limit",
-                            cand_limit,
-                            exc.status_code,
-                        )
-                        continue
-                    raise
-
+        async def _post_free(body: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+            async with sem:
+                payload = await session.client.post_readonly("/number/v1/GetFree", body)
             if not isinstance(payload, Mapping):
                 raise ExolveApiError("Неожиданный формат ответа /number/v1/GetFree.")
             raw_rows = payload.get("numbers")
-            rows = [r for r in raw_rows if isinstance(r, Mapping)] if isinstance(raw_rows, list) else []
-            return rows, used_limit
+            return [r for r in raw_rows if isinstance(r, Mapping)] if isinstance(raw_rows, list) else []
 
-        async def _fetch_slice(
+        async def _emit_progress() -> None:
+            if on_progress is None:
+                return
+            pct = min(
+                99 if completed_base_slices < total_base_slices else 100,
+                int(round((completed_base_slices / max(1, total_base_slices)) * 100)),
+            )
+            shard_note = f", шардов по маске: {mask_shards_total}" if mask_shards_total else ""
+            await on_progress(
+                f"{pct}% ({completed_base_slices}/{total_base_slices})",
+                len(items_by_number),
+                f"Свободные MTS Exolve: получено {len(items_by_number)} "
+                f"(срезов: {completed_base_slices}/{total_base_slices}{shard_note})",
+            )
+
+        # Step 1: Discover accepted `limit` once on the first slice before fanning out concurrently.
+        def _slice_body(
             num_type: ExolveNumberType,
+            region_id: int,
+            category_id: int | None,
             *,
-            region_id: int | None = None,
-            category_id: int | None = None,
-            type_idx: int,
-            total_types: int,
-        ) -> tuple[bool, bool]:
-            """Fetch all pages for one `(type_id, region_id, category_id)` slice.
-
-            Returns `(hit_offset_limit, ok)`.
-            """
-            nonlocal observed_server_cap
-            base_body: dict[str, Any] = {"type_id": num_type.type_id}
-            if region_id is not None:
-                base_body["region_id"] = region_id
+            mask: str | None = None,
+        ) -> dict[str, Any]:
+            body: dict[str, Any] = {
+                "type_id": num_type.type_id,
+                "region_id": region_id,
+            }
             if category_id is not None:
-                base_body["category_id"] = category_id
+                body["category_id"] = category_id
+            if mask is not None:
+                body["mask"] = mask
+            return body
 
-            first_rows, req_limit = await _request_first_page(base_body)
+        first_slice_rows: list[Mapping[str, Any]] | None = None
+        first_slice_error: ExolveApiError | None = None
+        first_type, first_rid, first_cid = slices[0]
+        first_base = _slice_body(first_type, first_rid, first_cid)
+
+        for cand_limit in _FREE_ADAPTIVE_LIMITS:
+            try:
+                first_slice_rows = await _post_free({**first_base, "limit": cand_limit, "offset": 0})
+                chosen_limit = cand_limit
+                break
+            except ExolveApiError as exc:
+                if exc.status_code in (400, 422) and cand_limit != _FREE_ADAPTIVE_LIMITS[-1]:
+                    logger.info(
+                        "MTS Exolve GetFree rejected limit=%d (HTTP %s); retrying smaller limit",
+                        cand_limit,
+                        exc.status_code,
+                    )
+                    continue
+                if _is_soft_slice_error(exc):
+                    first_slice_error = exc
+                    chosen_limit = cand_limit
+                    break
+                raise
+
+        async def _subdivide_by_suffix(
+            num_type: ExolveNumberType,
+            region_id: int,
+            category_id: int | None,
+            suffix: str,
+            depth: int,
+        ) -> None:
+            """Recursively split a capped bucket via exact suffix masks (`*0`..`*9` → `*00`..`*99`)."""
+            nonlocal mask_shards_total
+            if depth >= _MAX_MASK_DEPTH:
+                return
+            child_suffixes = [f"{d}{suffix}" for d in "0123456789"]
+
+            async def _fetch_child(child_suf: str) -> None:
+                nonlocal mask_shards_total
+                mask_shards_total += 1
+                mask_val = f"*{child_suf}"
+                body = _slice_body(num_type, region_id, category_id, mask=mask_val)
+                eff_lim = observed_server_cap or chosen_limit
+                try:
+                    rows = await _post_free({**body, "limit": eff_lim, "offset": 0})
+                except ExolveApiError as exc:
+                    if _is_soft_slice_error(exc):
+                        return
+                    raise
+                if not rows:
+                    return
+
+                # Verify that the server actually honored suffix filtering (guards against mock/server ignoring `mask`).
+                matched_suffix = 0
+                for r in rows:
+                    raw_code = str(r.get("number_code") or r.get("number_name") or "").strip()
+                    if raw_code.endswith(child_suf):
+                        matched_suffix += 1
+                _collect(rows, num_type.type_name)
+                if matched_suffix != len(rows):
+                    return
+
+                if len(rows) >= eff_lim and (depth + 1) < _MAX_MASK_DEPTH:
+                    await _subdivide_by_suffix(num_type, region_id, category_id, child_suf, depth + 1)
+
+            tasks = [asyncio.create_task(_fetch_child(cs)) for cs in child_suffixes]
+            try:
+                await asyncio.gather(*tasks)
+            except Exception:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        async def _process_slice(
+            num_type: ExolveNumberType,
+            region_id: int,
+            category_id: int | None,
+            *,
+            preloaded_rows: list[Mapping[str, Any]] | None = None,
+            preloaded_error: ExolveApiError | None = None,
+        ) -> bool:
+            """Fetch all numbers in one `(type, region, category)` slice. Returns True on success."""
+            nonlocal observed_server_cap, offset_hard_capped, skipped_slices, completed_base_slices
+
+            base_body = _slice_body(num_type, region_id, category_id)
+            eff_limit = observed_server_cap or chosen_limit
+
+            try:
+                if preloaded_error is not None:
+                    raise preloaded_error
+                if preloaded_rows is not None:
+                    first_rows = preloaded_rows
+                else:
+                    first_rows = await _post_free({**base_body, "limit": eff_limit, "offset": 0})
+            except ExolveApiError as exc:
+                if _is_soft_slice_error(exc):
+                    skipped_slices += 1
+                    completed_base_slices += 1
+                    await _emit_progress()
+                    return False
+                raise
+
             if not first_rows:
-                return False, True
+                completed_base_slices += 1
+                await _emit_progress()
+                return True
 
             _collect(first_rows, num_type.type_name)
             offset = len(first_rows)
-            eff_limit = observed_server_cap if (observed_server_cap and observed_server_cap < req_limit) else req_limit
 
-            if on_progress is not None:
-                await on_progress(
-                    f"{num_type.type_name} ({type_idx}/{total_types})",
-                    len(items_by_number),
-                    f"Свободные MTS Exolve ({num_type.type_name}): получено {len(items_by_number)}",
-                )
+            # Case 1: Short page 1 matching a common page cap -> probe page 2 once per candidate size
+            # to detect silent server-side page caps without wasting requests on normal short slices.
+            probe_silent_cap = (
+                observed_server_cap is None
+                and not offset_hard_capped
+                and 0 < len(first_rows) < eff_limit
+                and len(first_rows) in _CANDIDATE_SILENT_CAPS
+                and len(first_rows) not in checked_silent_cap_sizes
+            )
+            if probe_silent_cap:
+                checked_silent_cap_sizes.add(len(first_rows))
+            need_more = len(first_rows) >= eff_limit or probe_silent_cap
 
-            # Determine whether page 1 was silently capped by the server or is already the only page.
-            # When len(first_rows) < eff_limit, probe once at offset=len(first_rows) to detect silent caps.
-            probe_for_silent_cap = 0 < len(first_rows) < eff_limit
-            if len(first_rows) < eff_limit and not probe_for_silent_cap:
-                return False, True
-
-            page_num = 2
-            stale_pages = 0
-            while page_num <= _MAX_PAGES_PER_SLICE:
-                try:
-                    payload = await session.client.post_readonly(
-                        "/number/v1/GetFree",
-                        {**base_body, "limit": eff_limit, "offset": offset},
-                    )
-                except ExolveApiError as exc:
-                    if exc.status_code in (400, 422):
-                        logger.info(
-                            "MTS Exolve GetFree hit offset/limit ceiling for type=%s at offset=%d (HTTP %s)",
-                            num_type.type_name,
-                            offset,
-                            exc.status_code,
-                        )
-                        return True, True
-                    raise
-
-                if not isinstance(payload, Mapping):
-                    break
-                raw_rows = payload.get("numbers")
-                rows = [r for r in raw_rows if isinstance(r, Mapping)] if isinstance(raw_rows, list) else []
-                if not rows:
-                    break
-
-                if probe_for_silent_cap:
-                    # Server returned more rows after a short page 1 -> first_rows length is server's real cap.
-                    eff_limit = len(first_rows)
-                    observed_server_cap = eff_limit
-                    probe_for_silent_cap = False
-
-                added = _collect(rows, num_type.type_name)
-                offset += len(rows)
-
-                if added == 0:
-                    stale_pages += 1
-                    if stale_pages >= _STALE_PAGES_LIMIT:
-                        logger.warning(
-                            "MTS Exolve GetFree returned %d consecutive pages with 0 new numbers (type=%s, offset=%d); stopping slice.",
-                            stale_pages,
-                            num_type.type_name,
-                            offset,
-                        )
-                        break
+            if need_more:
+                if offset_hard_capped and len(first_rows) >= eff_limit:
+                    await _subdivide_by_suffix(num_type, region_id, category_id, "", 0)
                 else:
+                    page_num = 2
                     stale_pages = 0
+                    hit_cap_need_mask = False
+                    while page_num <= _MAX_PAGES_PER_SLICE:
+                        try:
+                            rows = await _post_free({**base_body, "limit": eff_limit, "offset": offset})
+                        except ExolveApiError as exc:
+                            if exc.status_code in (400, 422):
+                                hit_cap_need_mask = True
+                                break
+                            raise
 
-                if on_progress is not None:
-                    await on_progress(
-                        f"{num_type.type_name} ({type_idx}/{total_types}, стр. {page_num})",
-                        len(items_by_number),
-                        f"Свободные MTS Exolve ({num_type.type_name}): получено {len(items_by_number)}",
-                    )
+                        if not rows:
+                            if page_num == 2 and len(first_rows) >= eff_limit and not probe_silent_cap:
+                                # Server returned full page 1 (e.g. 1000) and empty page 2 at offset=1000:
+                                # MTS Exolve hard-caps offset+limit at 1000 -> subdivide by suffix mask.
+                                offset_hard_capped = True
+                                hit_cap_need_mask = True
+                            break
 
-                if len(rows) < eff_limit:
-                    break
-                page_num += 1
+                        if probe_silent_cap:
+                            eff_limit = len(first_rows)
+                            observed_server_cap = eff_limit
+                            probe_silent_cap = False
 
-            return False, True
+                        added = _collect(rows, num_type.type_name)
+                        offset += len(rows)
 
-        total_types = len(session.types)
-        succeeded_types = 0
-        last_type_error: Exception | None = None
+                        if added == 0:
+                            stale_pages += 1
+                            if stale_pages >= _STALE_PAGES_LIMIT:
+                                break
+                        else:
+                            stale_pages = 0
 
-        for idx, num_type in enumerate(session.types, start=1):
-            default_region_id = session.russia_region_id if _is_kdu_type(num_type) else None
+                        if len(rows) < eff_limit:
+                            break
+                        page_num += 1
+
+                    if hit_cap_need_mask:
+                        await _subdivide_by_suffix(num_type, region_id, category_id, "", 0)
+
+            completed_base_slices += 1
+            await _emit_progress()
+            return True
+
+        # Process slice 0 first (completes limit/cap/offset-cap detection), then run remaining slices concurrently.
+        succeeded_slices = 0
+        if await _process_slice(
+            first_type,
+            first_rid,
+            first_cid,
+            preloaded_rows=first_slice_rows,
+            preloaded_error=first_slice_error,
+        ):
+            succeeded_slices += 1
+
+        if len(slices) > 1:
+            tasks = [
+                asyncio.create_task(_process_slice(t, rid, cid))
+                for t, rid, cid in slices[1:]
+            ]
             try:
-                hit_ceiling, _ = await _fetch_slice(
-                    num_type,
-                    region_id=default_region_id,
-                    type_idx=idx,
-                    total_types=total_types,
-                )
-                succeeded_types += 1
-            except ExolveApiError as exc:
-                # If KDU rejected default region_id, retry once without region_id.
-                if _is_kdu_type(num_type) and default_region_id is not None and exc.status_code in (400, 422):
-                    try:
-                        hit_ceiling, _ = await _fetch_slice(
-                            num_type,
-                            region_id=None,
-                            type_idx=idx,
-                            total_types=total_types,
-                        )
-                        succeeded_types += 1
-                    except ExolveApiError as retry_exc:
-                        last_type_error = retry_exc
-                        skipped_types.append(f"{num_type.type_name}(HTTP {retry_exc.status_code or '?'})")
-                        continue
-                elif exc.status_code in (400, 422) and num_type.type_name.upper() not in _CORE_TYPE_NAMES:
-                    logger.info(
-                        "Skipping non-core MTS Exolve type %s (id=%d): HTTP %s",
-                        num_type.type_name,
-                        num_type.type_id,
-                        exc.status_code,
-                    )
-                    skipped_types.append(f"{num_type.type_name}(HTTP {exc.status_code})")
-                    continue
-                elif exc.status_code in (400, 422) and session.regions and default_region_id is None:
-                    # Account may require explicit region_id for this type -> fall back to per-region slicing.
-                    hit_ceiling = True
-                    succeeded_types += 1
-                else:
-                    raise
+                results = await asyncio.gather(*tasks)
+            except Exception:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            succeeded_slices += sum(1 for ok in results if ok)
 
-            if hit_ceiling:
-                # Fallback slicing: first by category_id for this type, else by regions.
-                type_cats = session.categories_by_type.get(num_type.type_id, [])
-                if type_cats:
-                    for cat in type_cats:
-                        try:
-                            cat_hit, _ = await _fetch_slice(
-                                num_type,
-                                region_id=default_region_id,
-                                category_id=cat.category_id,
-                                type_idx=idx,
-                                total_types=total_types,
-                            )
-                        except ExolveApiError as exc:
-                            if exc.status_code in (400, 422):
-                                continue
-                            raise
-                        if cat_hit and session.regions and default_region_id is None:
-                            for reg in session.regions:
-                                try:
-                                    await _fetch_slice(
-                                        num_type,
-                                        region_id=reg.region_id,
-                                        category_id=cat.category_id,
-                                        type_idx=idx,
-                                        total_types=total_types,
-                                    )
-                                except ExolveApiError as exc:
-                                    if exc.status_code in (400, 422):
-                                        continue
-                                    raise
-                elif session.regions and default_region_id is None:
-                    for reg in session.regions:
-                        try:
-                            await _fetch_slice(
-                                num_type,
-                                region_id=reg.region_id,
-                                type_idx=idx,
-                                total_types=total_types,
-                            )
-                        except ExolveApiError as exc:
-                            if exc.status_code in (400, 422):
-                                continue
-                            raise
-
-        if succeeded_types == 0 and last_type_error is not None:
-            raise last_type_error
+        if succeeded_slices == 0 and first_slice_error is not None:
+            raise first_slice_error
 
         items = list(items_by_number.values())
         with_purchase = sum(1 for i in items if i.purchase_price is not None)
         with_rent = sum(1 for i in items if i.monthly_fee is not None)
-        eff_page_note = observed_server_cap or chosen_limit or _FREE_ADAPTIVE_LIMITS[-1]
+        eff_page_note = observed_server_cap or chosen_limit
 
         parts = [
             f"всего уникальных: {len(items)}",
             f"с ценой покупки: {with_purchase}",
             f"с абонплатой: {with_rent}",
+            f"срезов: {total_base_slices}",
         ]
+        if mask_shards_total > 0:
+            parts.append(f"шардов по маске: {mask_shards_total}")
         if type_counts:
             breakdown = ", ".join(f"{k}={v}" for k, v in type_counts.most_common())
             parts.append(f"по типам: {breakdown}")
         if skipped_non_ru > 0:
             parts.append(f"пропущено (не РФ): {skipped_non_ru}")
-        if skipped_types:
-            parts.append(f"пропущено типов: {', '.join(skipped_types)}")
+        if skipped_slices > 0:
+            parts.append(f"пропущено срезов: {skipped_slices}")
 
-        details = f"Метод: POST number/v1/GetFree ({eff_page_note}/стр.); " + "; ".join(parts)
+        details = (
+            f"Метод: POST number/v1/GetFree ({eff_page_note}/стр., потоков: {self._free_concurrency}); "
+            + "; ".join(parts)
+        )
         return ProviderFetchResult(items=items, details=details)
 
     async def fetch_purchased_numbers(
@@ -1043,18 +1178,22 @@ async def check_exolve_connection(
             ref_payload = await client.post_readonly("/number/reference/v1/GetList", {})
             types, categories_by_type, regions, russia_region_id = _parse_reference_payload(ref_payload)
 
-            # Probe free numbers showcase using first available core type (preferring DEF/ABC)
+            # Probe free numbers showcase using a real (type_id, region_id, category_id) tuple
+            # (MTS Exolve returns empty list unless all three filters are provided together).
             probe_type = next(
                 (t for t in types if t.type_name.upper() in ("DEF", "ABC")),
-                types[0],
+                next((t for t in types if _is_federal_ru_type(t)), types[0]),
             )
+            probe_region_id = _pick_preferred_probe_region_id(probe_type, regions, russia_region_id)
+            probe_category_id = _pick_preferred_probe_category_id(probe_type, categories_by_type)
             free_probe_body: dict[str, Any] = {
                 "type_id": probe_type.type_id,
+                "region_id": probe_region_id,
                 "limit": 1,
                 "offset": 0,
             }
-            if _is_kdu_type(probe_type):
-                free_probe_body["region_id"] = russia_region_id
+            if probe_category_id is not None:
+                free_probe_body["category_id"] = probe_category_id
 
             free_status: str
             free_sample_count: int | None = None
