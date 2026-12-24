@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 import uuid
+import weakref
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal, Sequence
@@ -13,6 +17,7 @@ import asyncpg
 from app.core.block_contract import ActionHandler, CollectorContext
 from app.core.settings_store import get_group_settings_raw
 from app.db import BLOCK_UPDATED_CHANNEL, WORKER_COMMAND_CHANNEL
+from app.worker import CANCELLED_SYNC_ERROR, STALE_SYNC_ERROR
 from blocks.numbering.config import (
     NUMBERING_FREE_BLOCK_ID,
     NUMBERING_GROUP_ID,
@@ -44,6 +49,44 @@ logger = logging.getLogger("oss.numbering.sync")
 
 _HISTORY_MAX_ROWS = 500
 _PROGRESS_THROTTLE_SECONDS = 1.2
+_NUMBERING_SYNC_LOCK_KEY = f"{NUMBERING_SCHEMA}.sync_group"
+_PROCESS_SYNC_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_process_sync_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _PROCESS_SYNC_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PROCESS_SYNC_LOCKS[loop] = lock
+    return lock
+
+
+@asynccontextmanager
+async def numbering_sync_lock(pool: asyncpg.Pool) -> AsyncIterator[None]:
+    """Serialize numbering sync, re-enrichment, and cleanup across tasks and worker processes."""
+    proc_lock = _get_process_sync_lock()
+    async with proc_lock:
+        async with pool.acquire() as lock_conn:
+            await lock_conn.execute(
+                "SELECT pg_advisory_lock(hashtext($1))",
+                _NUMBERING_SYNC_LOCK_KEY,
+            )
+            try:
+                yield
+            finally:
+                try:
+                    await asyncio.wait_for(
+                        lock_conn.execute(
+                            "SELECT pg_advisory_unlock(hashtext($1))",
+                            _NUMBERING_SYNC_LOCK_KEY,
+                        ),
+                        timeout=3.0,
+                    )
+                except BaseException:  # noqa: BLE001
+                    lock_conn.terminate()
 
 REGISTERED_PROVIDERS: tuple[NumberingProvider, ...] = (
     RunexisProvider(),
@@ -135,8 +178,81 @@ async def ensure_sync_stages_seeded(
         return int(await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.sync_stages") or 0)
 
 
+async def recover_stale_numbering_sync_stages(pool: asyncpg.Pool) -> tuple[int, int]:
+    """Reset orphaned `Выполняется` rows in `sync_stages` and `sync_history` to `Ошибка` on startup."""
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        has_stages = await conn.fetchval(
+            f"SELECT to_regclass('{NUMBERING_SCHEMA}.sync_stages') IS NOT NULL"
+        )
+        has_history = await conn.fetchval(
+            f"SELECT to_regclass('{NUMBERING_SCHEMA}.sync_history') IS NOT NULL"
+        )
+        if not has_stages and not has_history:
+            return 0, 0
+
+        stages_recovered = 0
+        history_recovered = 0
+        async with conn.transaction():
+            if has_stages:
+                stage_rows = await conn.fetch(
+                    f"""
+                    UPDATE {NUMBERING_SCHEMA}.sync_stages
+                    SET status = $1,
+                        progress = 'Ошибка',
+                        finished_at = $2,
+                        duration_sec = CASE
+                            WHEN started_at IS NOT NULL
+                            THEN ROUND(GREATEST(0, EXTRACT(EPOCH FROM ($2 - started_at)))::numeric, 2)
+                            ELSE duration_sec
+                        END,
+                        details = $3
+                    WHERE status = $4
+                    RETURNING stage_id
+                    """,
+                    STAGE_STATUS_ERROR,
+                    now,
+                    STALE_SYNC_ERROR,
+                    STAGE_STATUS_RUNNING,
+                )
+                stages_recovered = len(stage_rows)
+
+            if has_history:
+                hist_rows = await conn.fetch(
+                    f"""
+                    UPDATE {NUMBERING_SCHEMA}.sync_history
+                    SET status = $1,
+                        progress = 'Ошибка',
+                        finished_at = $2,
+                        duration_sec = CASE
+                            WHEN started_at IS NOT NULL
+                            THEN ROUND(GREATEST(0, EXTRACT(EPOCH FROM ($2 - started_at)))::numeric, 2)
+                            ELSE duration_sec
+                        END,
+                        details = $3
+                    WHERE status = $4
+                    RETURNING id
+                    """,
+                    STAGE_STATUS_ERROR,
+                    now,
+                    STALE_SYNC_ERROR,
+                    STAGE_STATUS_RUNNING,
+                )
+                history_recovered = len(hist_rows)
+
+    if stages_recovered or history_recovered:
+        logger.warning(
+            "Recovered stale running numbering sync rows on startup: %d stage(s), %d history row(s)",
+            stages_recovered,
+            history_recovered,
+        )
+    return stages_recovered, history_recovered
+
+
 async def startup_seed_numbering_sync_stages(pool: asyncpg.Pool) -> int | None:
-    return await ensure_sync_stages_seeded(pool)
+    count = await ensure_sync_stages_seeded(pool)
+    await recover_stale_numbering_sync_stages(pool)
+    return count
 
 
 class _StageTracker:
@@ -396,7 +512,6 @@ async def run_numbering_sync(
     provider_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute staged numbering synchronization for all (or selected) registered providers."""
-    await ensure_sync_stages_seeded(pool, providers=providers)
     if provider_ids is not None:
         wanted = set(provider_ids)
         target_providers: Sequence[NumberingProvider] = tuple(p for p in providers if p.id in wanted)
@@ -405,268 +520,316 @@ async def run_numbering_sync(
     else:
         target_providers = providers
 
-    raw_settings = await get_group_settings_raw(pool, NUMBERING_GROUP_ID)
+    async with numbering_sync_lock(pool):
+        await ensure_sync_stages_seeded(pool, providers=providers)
+        raw_settings = await get_group_settings_raw(pool, NUMBERING_GROUP_ID)
 
-    run_id = uuid.uuid4().hex[:12]
-    tracker = _StageTracker(pool, run_id)
+        run_id = uuid.uuid4().hex[:12]
+        tracker = _StageTracker(pool, run_id)
 
-    errors: list[str] = []
-    free_updated = False
-    purchased_updated = False
-    configured_count = 0
-    free_total: int | None = None
-    purchased_total: int | None = None
+        errors: list[str] = []
+        free_updated = False
+        purchased_updated = False
+        configured_count = 0
+        free_total: int | None = None
+        purchased_total: int | None = None
+        active_stage: tuple[NumberingProvider, str] | None = None
 
-    for provider in target_providers:
-        ready, skip_reason = provider.is_configured(raw_settings)
-        if not ready:
-            for skey in _stage_keys_for_scope(scope):
-                await tracker.finish(
-                    provider,
-                    skey,
-                    status=STAGE_STATUS_SKIPPED,
-                    progress="—",
-                    rows_loaded=None,
-                    details=skip_reason,
-                )
-            continue
-
-        configured_count += 1
-        session: Any = None
         try:
-            await tracker.start(provider, "auth", progress="10%", details="Подключение к API…")
-            session, auth_details = await provider.open_session(
-                raw_settings,
-                tracker.make_progress_callback(provider, "auth"),
-            )
-            await tracker.finish(
-                provider,
-                "auth",
-                status=STAGE_STATUS_DONE,
-                progress="100%",
-                rows_loaded=None,
-                details=auth_details,
-            )
-        except Exception as exc:  # noqa: BLE001
-            err_text = f"{provider.label} (авторизация): {exc}"
-            errors.append(err_text)
-            logger.exception("Numbering auth stage failed for provider=%s", provider.id)
-            await tracker.finish(
-                provider,
-                "auth",
-                status=STAGE_STATUS_ERROR,
-                progress="Ошибка",
-                rows_loaded=None,
-                details=str(exc),
-            )
-            for skey in _stage_keys_for_scope(scope):
-                if skey == "auth":
+            for provider in target_providers:
+                ready, skip_reason = provider.is_configured(raw_settings)
+                if not ready:
+                    for skey in _stage_keys_for_scope(scope):
+                        await tracker.finish(
+                            provider,
+                            skey,
+                            status=STAGE_STATUS_SKIPPED,
+                            progress="—",
+                            rows_loaded=None,
+                            details=skip_reason,
+                        )
                     continue
-                await tracker.finish(
-                    provider,
-                    skey,
-                    status=STAGE_STATUS_SKIPPED,
-                    progress="—",
-                    rows_loaded=None,
-                    details="Пропущено из-за ошибки на этапе авторизации",
+
+                configured_count += 1
+                session: Any = None
+                try:
+                    active_stage = (provider, "auth")
+                    await tracker.start(provider, "auth", progress="10%", details="Подключение к API…")
+                    session, auth_details = await provider.open_session(
+                        raw_settings,
+                        tracker.make_progress_callback(provider, "auth"),
+                    )
+                    await tracker.finish(
+                        provider,
+                        "auth",
+                        status=STAGE_STATUS_DONE,
+                        progress="100%",
+                        rows_loaded=None,
+                        details=auth_details,
+                    )
+                    active_stage = None
+                except Exception as exc:  # noqa: BLE001
+                    err_text = f"{provider.label} (авторизация): {exc}"
+                    errors.append(err_text)
+                    logger.exception("Numbering auth stage failed for provider=%s", provider.id)
+                    await tracker.finish(
+                        provider,
+                        "auth",
+                        status=STAGE_STATUS_ERROR,
+                        progress="Ошибка",
+                        rows_loaded=None,
+                        details=str(exc),
+                    )
+                    active_stage = None
+                    for skey in _stage_keys_for_scope(scope):
+                        if skey == "auth":
+                            continue
+                        await tracker.finish(
+                            provider,
+                            skey,
+                            status=STAGE_STATUS_SKIPPED,
+                            progress="—",
+                            rows_loaded=None,
+                            details="Пропущено из-за ошибки на этапе авторизации",
+                        )
+                    continue
+
+                try:
+                    if scope in ("all", "free"):
+                        current_free_stage = "free_fetch"
+                        try:
+                            active_stage = (provider, "free_fetch")
+                            await tracker.start(
+                                provider,
+                                "free_fetch",
+                                progress="0%",
+                                details="Запрос свободных номеров из API…",
+                            )
+                            fetch_res = await provider.fetch_free_numbers(
+                                session,
+                                tracker.make_progress_callback(provider, "free_fetch"),
+                            )
+                            await tracker.finish(
+                                provider,
+                                "free_fetch",
+                                status=STAGE_STATUS_DONE,
+                                progress="100%",
+                                rows_loaded=len(fetch_res.items),
+                                details=fetch_res.details,
+                            )
+                            active_stage = None
+
+                            current_free_stage = "free_enrich"
+                            active_stage = (provider, "free_enrich")
+                            await tracker.start(
+                                provider,
+                                "free_enrich",
+                                progress="0%",
+                                details=f"Обогащение {len(fetch_res.items)} свободных номеров…",
+                            )
+                            stats = await replace_provider_numbers_in_db(
+                                pool,
+                                table_name="free_numbers",
+                                source_label=provider.label,
+                                items=fetch_res.items,
+                                on_progress=tracker.make_progress_callback(provider, "free_enrich"),
+                            )
+                            free_total = stats["total"]
+                            free_updated = True
+                            dropped_no_op = int(stats.get("dropped_no_operator") or 0)
+                            dropped_note = (
+                                f"удалено без оператора Минцифры: {dropped_no_op}; "
+                                if dropped_no_op > 0
+                                else ""
+                            )
+                            await tracker.finish(
+                                provider,
+                                "free_enrich",
+                                status=STAGE_STATUS_DONE,
+                                progress="100%",
+                                rows_loaded=stats["saved"],
+                                details=(
+                                    f"Сохранено: {stats['saved']} "
+                                    f"({dropped_note}всего в разделе: {stats['total']})"
+                                ),
+                            )
+                            active_stage = None
+                            await notify_numbering_block(
+                                pool,
+                                block_id=NUMBERING_FREE_BLOCK_ID,
+                                sync_status="ok",
+                                row_count_estimate=stats["total"],
+                                last_error=None,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            err_text = f"{provider.label} (свободные): {exc}"
+                            errors.append(err_text)
+                            logger.exception("Numbering free stage failed for provider=%s", provider.id)
+                            await tracker.finish(
+                                provider,
+                                current_free_stage,
+                                status=STAGE_STATUS_ERROR,
+                                progress="Ошибка",
+                                rows_loaded=None,
+                                details=str(exc),
+                            )
+                            active_stage = None
+                            if current_free_stage == "free_fetch":
+                                await tracker.finish(
+                                    provider,
+                                    "free_enrich",
+                                    status=STAGE_STATUS_SKIPPED,
+                                    progress="—",
+                                    rows_loaded=None,
+                                    details="Пропущено из-за ошибки загрузки из API",
+                                )
+
+                    if scope in ("all", "purchased"):
+                        current_purchased_stage = "purchased_fetch"
+                        try:
+                            active_stage = (provider, "purchased_fetch")
+                            await tracker.start(
+                                provider,
+                                "purchased_fetch",
+                                progress="0%",
+                                details="Запрос купленных номеров из API…",
+                            )
+                            fetch_res = await provider.fetch_purchased_numbers(
+                                session,
+                                tracker.make_progress_callback(provider, "purchased_fetch"),
+                            )
+                            await tracker.finish(
+                                provider,
+                                "purchased_fetch",
+                                status=STAGE_STATUS_DONE,
+                                progress="100%",
+                                rows_loaded=len(fetch_res.items),
+                                details=fetch_res.details,
+                            )
+                            active_stage = None
+
+                            current_purchased_stage = "purchased_enrich"
+                            active_stage = (provider, "purchased_enrich")
+                            await tracker.start(
+                                provider,
+                                "purchased_enrich",
+                                progress="0%",
+                                details=f"Обогащение {len(fetch_res.items)} купленных номеров…",
+                            )
+                            stats = await replace_provider_numbers_in_db(
+                                pool,
+                                table_name="purchased_numbers",
+                                source_label=provider.label,
+                                items=fetch_res.items,
+                                on_progress=tracker.make_progress_callback(provider, "purchased_enrich"),
+                            )
+                            purchased_total = stats["total"]
+                            purchased_updated = True
+                            await tracker.finish(
+                                provider,
+                                "purchased_enrich",
+                                status=STAGE_STATUS_DONE,
+                                progress="100%",
+                                rows_loaded=stats["saved"],
+                                details=f"Сохранено: {stats['saved']} (всего в разделе: {stats['total']})",
+                            )
+                            active_stage = None
+                            await notify_numbering_block(
+                                pool,
+                                block_id=NUMBERING_PURCHASED_BLOCK_ID,
+                                sync_status="ok",
+                                row_count_estimate=stats["total"],
+                                last_error=None,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            err_text = f"{provider.label} (купленные): {exc}"
+                            errors.append(err_text)
+                            logger.exception("Numbering purchased stage failed for provider=%s", provider.id)
+                            await tracker.finish(
+                                provider,
+                                current_purchased_stage,
+                                status=STAGE_STATUS_ERROR,
+                                progress="Ошибка",
+                                rows_loaded=None,
+                                details=str(exc),
+                            )
+                            active_stage = None
+                            if current_purchased_stage == "purchased_fetch":
+                                await tracker.finish(
+                                    provider,
+                                    "purchased_enrich",
+                                    status=STAGE_STATUS_SKIPPED,
+                                    progress="—",
+                                    rows_loaded=None,
+                                    details="Пропущено из-за ошибки загрузки из API",
+                                )
+                finally:
+                    if session is not None:
+                        await provider.close_session(session)
+        except asyncio.CancelledError:
+            if active_stage is not None:
+                act_provider, act_stage_key = active_stage
+                logger.warning(
+                    "Numbering sync cancelled during provider=%s stage=%s",
+                    act_provider.id,
+                    act_stage_key,
                 )
-            continue
-
-        try:
-            if scope in ("all", "free"):
-                current_free_stage = "free_fetch"
-                try:
-                    await tracker.start(
-                        provider,
-                        "free_fetch",
-                        progress="0%",
-                        details="Запрос свободных номеров из API…",
-                    )
-                    fetch_res = await provider.fetch_free_numbers(
-                        session,
-                        tracker.make_progress_callback(provider, "free_fetch"),
-                    )
-                    await tracker.finish(
-                        provider,
-                        "free_fetch",
-                        status=STAGE_STATUS_DONE,
-                        progress="100%",
-                        rows_loaded=len(fetch_res.items),
-                        details=fetch_res.details,
-                    )
-
-                    current_free_stage = "free_enrich"
-                    await tracker.start(
-                        provider,
-                        "free_enrich",
-                        progress="0%",
-                        details=f"Обогащение {len(fetch_res.items)} свободных номеров…",
-                    )
-                    stats = await replace_provider_numbers_in_db(
-                        pool,
-                        table_name="free_numbers",
-                        source_label=provider.label,
-                        items=fetch_res.items,
-                        on_progress=tracker.make_progress_callback(provider, "free_enrich"),
-                    )
-                    free_total = stats["total"]
-                    free_updated = True
-                    dropped_no_op = int(stats.get("dropped_no_operator") or 0)
-                    dropped_note = (
-                        f"удалено без оператора Минцифры: {dropped_no_op}; "
-                        if dropped_no_op > 0
-                        else ""
-                    )
-                    await tracker.finish(
-                        provider,
-                        "free_enrich",
-                        status=STAGE_STATUS_DONE,
-                        progress="100%",
-                        rows_loaded=stats["saved"],
-                        details=(
-                            f"Сохранено: {stats['saved']} "
-                            f"({dropped_note}всего в разделе: {stats['total']})"
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        tracker.finish(
+                            act_provider,
+                            act_stage_key,
+                            status=STAGE_STATUS_ERROR,
+                            progress="Ошибка",
+                            rows_loaded=None,
+                            details=CANCELLED_SYNC_ERROR,
                         ),
+                        timeout=3.0,
                     )
-                    await notify_numbering_block(
+            with suppress(BaseException):
+                await asyncio.wait_for(
+                    notify_numbering_block(
                         pool,
-                        block_id=NUMBERING_FREE_BLOCK_ID,
-                        sync_status="ok",
-                        row_count_estimate=stats["total"],
-                        last_error=None,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    err_text = f"{provider.label} (свободные): {exc}"
-                    errors.append(err_text)
-                    logger.exception("Numbering free stage failed for provider=%s", provider.id)
-                    await tracker.finish(
-                        provider,
-                        current_free_stage,
-                        status=STAGE_STATUS_ERROR,
-                        progress="Ошибка",
-                        rows_loaded=None,
-                        details=str(exc),
-                    )
-                    if current_free_stage == "free_fetch":
-                        await tracker.finish(
-                            provider,
-                            "free_enrich",
-                            status=STAGE_STATUS_SKIPPED,
-                            progress="—",
-                            rows_loaded=None,
-                            details="Пропущено из-за ошибки загрузки из API",
-                        )
+                        block_id=NUMBERING_SYNC_BLOCK_ID,
+                        sync_status="error",
+                        last_error=CANCELLED_SYNC_ERROR,
+                    ),
+                    timeout=3.0,
+                )
+            raise
 
-            if scope in ("all", "purchased"):
-                current_purchased_stage = "purchased_fetch"
-                try:
-                    await tracker.start(
-                        provider,
-                        "purchased_fetch",
-                        progress="0%",
-                        details="Запрос купленных номеров из API…",
-                    )
-                    fetch_res = await provider.fetch_purchased_numbers(
-                        session,
-                        tracker.make_progress_callback(provider, "purchased_fetch"),
-                    )
-                    await tracker.finish(
-                        provider,
-                        "purchased_fetch",
-                        status=STAGE_STATUS_DONE,
-                        progress="100%",
-                        rows_loaded=len(fetch_res.items),
-                        details=fetch_res.details,
-                    )
+        async with pool.acquire() as conn:
+            stage_count = int(
+                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.sync_stages") or 0
+            )
+            if free_total is None:
+                free_total = int(
+                    await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.free_numbers") or 0
+                )
+            if purchased_total is None:
+                purchased_total = int(
+                    await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.purchased_numbers") or 0
+                )
 
-                    current_purchased_stage = "purchased_enrich"
-                    await tracker.start(
-                        provider,
-                        "purchased_enrich",
-                        progress="0%",
-                        details=f"Обогащение {len(fetch_res.items)} купленных номеров…",
-                    )
-                    stats = await replace_provider_numbers_in_db(
-                        pool,
-                        table_name="purchased_numbers",
-                        source_label=provider.label,
-                        items=fetch_res.items,
-                        on_progress=tracker.make_progress_callback(provider, "purchased_enrich"),
-                    )
-                    purchased_total = stats["total"]
-                    purchased_updated = True
-                    await tracker.finish(
-                        provider,
-                        "purchased_enrich",
-                        status=STAGE_STATUS_DONE,
-                        progress="100%",
-                        rows_loaded=stats["saved"],
-                        details=f"Сохранено: {stats['saved']} (всего в разделе: {stats['total']})",
-                    )
-                    await notify_numbering_block(
-                        pool,
-                        block_id=NUMBERING_PURCHASED_BLOCK_ID,
-                        sync_status="ok",
-                        row_count_estimate=stats["total"],
-                        last_error=None,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    err_text = f"{provider.label} (купленные): {exc}"
-                    errors.append(err_text)
-                    logger.exception("Numbering purchased stage failed for provider=%s", provider.id)
-                    await tracker.finish(
-                        provider,
-                        current_purchased_stage,
-                        status=STAGE_STATUS_ERROR,
-                        progress="Ошибка",
-                        rows_loaded=None,
-                        details=str(exc),
-                    )
-                    if current_purchased_stage == "purchased_fetch":
-                        await tracker.finish(
-                            provider,
-                            "purchased_enrich",
-                            status=STAGE_STATUS_SKIPPED,
-                            progress="—",
-                            rows_loaded=None,
-                            details="Пропущено из-за ошибки загрузки из API",
-                        )
-        finally:
-            if session is not None:
-                await provider.close_session(session)
-
-    async with pool.acquire() as conn:
-        stage_count = int(
-            await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.sync_stages") or 0
+        final_err = "; ".join(errors) if errors else None
+        await notify_numbering_block(
+            pool,
+            block_id=NUMBERING_SYNC_BLOCK_ID,
+            sync_status="error" if final_err else "ok",
+            row_count_estimate=stage_count,
+            last_error=final_err,
         )
-        if free_total is None:
-            free_total = int(
-                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.free_numbers") or 0
-            )
-        if purchased_total is None:
-            purchased_total = int(
-                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.purchased_numbers") or 0
-            )
 
-    final_err = "; ".join(errors) if errors else None
-    await notify_numbering_block(
-        pool,
-        block_id=NUMBERING_SYNC_BLOCK_ID,
-        sync_status="error" if final_err else "ok",
-        row_count_estimate=stage_count,
-        last_error=final_err,
-    )
-
-    return {
-        "run_id": run_id,
-        "scope": scope,
-        "configured_providers": configured_count,
-        "free_updated": free_updated,
-        "purchased_updated": purchased_updated,
-        "free_total": free_total,
-        "purchased_total": purchased_total,
-        "errors": errors,
-    }
+        return {
+            "run_id": run_id,
+            "scope": scope,
+            "configured_providers": configured_count,
+            "free_updated": free_updated,
+            "purchased_updated": purchased_updated,
+            "free_total": free_total,
+            "purchased_total": purchased_total,
+            "errors": errors,
+        }
 
 
 async def collect_numbering_free(ctx: CollectorContext) -> int:
@@ -763,89 +926,90 @@ async def reenrich_all_numbering_tables(
     providers: Sequence[NumberingProvider] = REGISTERED_PROVIDERS,
 ) -> dict[str, int]:
     """Re-enrich both `free_numbers` and `purchased_numbers` from local Tariffs/Masks/Mintsifry."""
-    await ensure_sync_stages_seeded(pool, providers=providers)
-    run_id = uuid.uuid4().hex[:12]
-    tracker = _StageTracker(pool, run_id)
+    async with numbering_sync_lock(pool):
+        await ensure_sync_stages_seeded(pool, providers=providers)
+        run_id = uuid.uuid4().hex[:12]
+        tracker = _StageTracker(pool, run_id)
 
-    free_stats = await reenrich_numbering_table(pool, table_name="free_numbers")
-    purchased_stats = await reenrich_numbering_table(pool, table_name="purchased_numbers")
+        free_stats = await reenrich_numbering_table(pool, table_name="free_numbers")
+        purchased_stats = await reenrich_numbering_table(pool, table_name="purchased_numbers")
 
-    if providers:
-        async with pool.acquire() as conn:
-            free_by_src = {
-                str(r["source"]): int(r["cnt"])
-                for r in await conn.fetch(
-                    f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.free_numbers GROUP BY source"
+        if providers:
+            async with pool.acquire() as conn:
+                free_by_src = {
+                    str(r["source"]): int(r["cnt"])
+                    for r in await conn.fetch(
+                        f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.free_numbers GROUP BY source"
+                    )
+                }
+                purchased_by_src = {
+                    str(r["source"]): int(r["cnt"])
+                    for r in await conn.fetch(
+                        f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.purchased_numbers GROUP BY source"
+                    )
+                }
+            dropped_by_source = free_stats.get("dropped_by_source") or {}
+            for provider in providers:
+                p_free = free_by_src.get(provider.label, 0)
+                p_purch = purchased_by_src.get(provider.label, 0)
+                p_dropped = int(dropped_by_source.get(provider.label, 0))
+                dropped_note = (
+                    f"удалено без оператора Минцифры: {p_dropped}; "
+                    if p_dropped > 0
+                    else ""
                 )
-            }
-            purchased_by_src = {
-                str(r["source"]): int(r["cnt"])
-                for r in await conn.fetch(
-                    f"SELECT source, COUNT(*) AS cnt FROM {NUMBERING_SCHEMA}.purchased_numbers GROUP BY source"
+                await tracker.finish(
+                    provider,
+                    "free_enrich",
+                    status=STAGE_STATUS_DONE,
+                    progress="100%",
+                    rows_loaded=p_free,
+                    details=(
+                        f"Пересчитано из локальных справочников: {p_free} строк "
+                        f"({dropped_note}всего в разделе: {free_stats['total']})"
+                    ),
                 )
-            }
-        dropped_by_source = free_stats.get("dropped_by_source") or {}
-        for provider in providers:
-            p_free = free_by_src.get(provider.label, 0)
-            p_purch = purchased_by_src.get(provider.label, 0)
-            p_dropped = int(dropped_by_source.get(provider.label, 0))
-            dropped_note = (
-                f"удалено без оператора Минцифры: {p_dropped}; "
-                if p_dropped > 0
-                else ""
-            )
-            await tracker.finish(
-                provider,
-                "free_enrich",
-                status=STAGE_STATUS_DONE,
-                progress="100%",
-                rows_loaded=p_free,
-                details=(
-                    f"Пересчитано из локальных справочников: {p_free} строк "
-                    f"({dropped_note}всего в разделе: {free_stats['total']})"
-                ),
-            )
-            await tracker.finish(
-                provider,
-                "purchased_enrich",
-                status=STAGE_STATUS_DONE,
-                progress="100%",
-                rows_loaded=p_purch,
-                details=(
-                    f"Пересчитано из локальных справочников: {p_purch} строк "
-                    f"(всего в разделе: {purchased_stats['total']})"
-                ),
-            )
+                await tracker.finish(
+                    provider,
+                    "purchased_enrich",
+                    status=STAGE_STATUS_DONE,
+                    progress="100%",
+                    rows_loaded=p_purch,
+                    details=(
+                        f"Пересчитано из локальных справочников: {p_purch} строк "
+                        f"(всего в разделе: {purchased_stats['total']})"
+                    ),
+                )
 
-    await notify_numbering_block(
-        pool,
-        block_id=NUMBERING_FREE_BLOCK_ID,
-        sync_status="ok",
-        row_count_estimate=free_stats["total"],
-        last_error=None,
-    )
-    await notify_numbering_block(
-        pool,
-        block_id=NUMBERING_PURCHASED_BLOCK_ID,
-        sync_status="ok",
-        row_count_estimate=purchased_stats["total"],
-        last_error=None,
-    )
-    async with pool.acquire() as conn:
-        stage_count = int(
-            await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.sync_stages") or 0
+        await notify_numbering_block(
+            pool,
+            block_id=NUMBERING_FREE_BLOCK_ID,
+            sync_status="ok",
+            row_count_estimate=free_stats["total"],
+            last_error=None,
         )
-    await notify_numbering_block(
-        pool,
-        block_id=NUMBERING_SYNC_BLOCK_ID,
-        sync_status="ok",
-        row_count_estimate=stage_count,
-        last_error=None,
-    )
-    return {
-        "free_total": free_stats["total"],
-        "purchased_total": purchased_stats["total"],
-    }
+        await notify_numbering_block(
+            pool,
+            block_id=NUMBERING_PURCHASED_BLOCK_ID,
+            sync_status="ok",
+            row_count_estimate=purchased_stats["total"],
+            last_error=None,
+        )
+        async with pool.acquire() as conn:
+            stage_count = int(
+                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.sync_stages") or 0
+            )
+        await notify_numbering_block(
+            pool,
+            block_id=NUMBERING_SYNC_BLOCK_ID,
+            sync_status="ok",
+            row_count_estimate=stage_count,
+            last_error=None,
+        )
+        return {
+            "free_total": free_stats["total"],
+            "purchased_total": purchased_stats["total"],
+        }
 
 
 async def refresh_purchased_clients_and_notify(pool: asyncpg.Pool) -> dict[str, int]:

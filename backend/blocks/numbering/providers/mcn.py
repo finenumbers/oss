@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import math
-import socket
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 import httpx
 
@@ -17,8 +15,12 @@ from blocks.numbering.providers.base import (
     ProgressCallback,
     ProviderFetchResult,
     RawNumberItem,
+    make_request_timeout,
     normalize_ru_phone,
+    redact_secrets,
     to_decimal_price,
+    validate_https_public_url,
+    validate_url_ssrf,
 )
 
 logger = logging.getLogger("oss.numbering.mcn")
@@ -54,28 +56,6 @@ _VPBX_ADAPTIVE_LIMITS: tuple[int, ...] = (200, 100, 50)
 _MAX_PAGES_SAFETY = 5_000
 _MAX_TAIL_DRIFT_PAGES = 5
 
-_FORBIDDEN_SSRF_HOSTNAMES: frozenset[str] = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "host.docker.internal",
-        "gateway.docker.internal",
-        "db",
-        "backend",
-        "web",
-        "worker",
-        "ftp",
-    }
-)
-_ZERO_NETWORK_V4 = ipaddress.ip_network("0.0.0.0/8")
-_CGNAT_NETWORK_V4 = ipaddress.ip_network("100.64.0.0/10")
-_NAT64_NETWORK_V6 = ipaddress.ip_network("64:ff9b::/96")
-_SITE_LOCAL_NETWORK_V6 = ipaddress.ip_network("fec0::/10")
-
 
 class McnConfigError(RuntimeError):
     """Raised when MCN Telecom API connection settings are missing or invalid."""
@@ -102,34 +82,6 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _assert_allowed_ip(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    host_label: str,
-) -> None:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-
-    if (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-        or (
-            isinstance(ip, ipaddress.IPv4Address)
-            and (ip in _ZERO_NETWORK_V4 or ip in _CGNAT_NETWORK_V4)
-        )
-        or (
-            isinstance(ip, ipaddress.IPv6Address)
-            and (ip in _NAT64_NETWORK_V6 or ip in _SITE_LOCAL_NETWORK_V6)
-        )
-    ):
-        raise McnConfigError(
-            f"Адрес MCN Telecom API ({host_label}) указывает на запрещённый сетевой диапазон "
-            "(loopback / link-local / metadata / служебный адрес)."
-        )
-
-
 def normalize_mcn_base_url(
     raw_url: str | None,
     *,
@@ -137,43 +89,13 @@ def normalize_mcn_base_url(
     label: str = "MCN Telecom API",
 ) -> str:
     """Normalize an MCN Telecom service base URL into `https://{host[:port]}` without `/api/protected`."""
-    cleaned = (raw_url or "").strip() or default_url
-    if "://" not in cleaned:
-        cleaned = f"https://{cleaned}"
-
-    parsed = urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise McnConfigError(
-            f"Некорректный URL {label}: ожидается адрес вида {default_url}"
-        )
-    if parsed.username or parsed.password:
-        raise McnConfigError(
-            "Укажите API-токен MCN Telecom в отдельном поле настроек, а не внутри URL."
-        )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise McnConfigError(f"Некорректный порт в URL {label}.") from exc
-
-    host_lower = parsed.hostname.lower().rstrip(".")
-    if not host_lower or host_lower in _FORBIDDEN_SSRF_HOSTNAMES:
-        raise McnConfigError(
-            f"Недопустимый хост {label} ({parsed.hostname}): локальные и служебные адреса запрещены."
-        )
-    try:
-        ip_obj = ipaddress.ip_address(host_lower)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, parsed.hostname)
-
-    netloc = parsed.hostname
-    if ":" in netloc and not netloc.startswith("["):
-        netloc = f"[{netloc}]"
-    if port is not None:
-        netloc = f"{netloc}:{port}"
+    parsed, netloc = validate_https_public_url(
+        raw_url,
+        default_url=default_url,
+        label=label,
+        credentials_hint="Укажите API-токен MCN Telecom в отдельном поле настроек, а не внутри URL.",
+        error_cls=McnConfigError,
+    )
 
     path = parsed.path.rstrip("/")
     for suffix in (
@@ -186,39 +108,11 @@ def normalize_mcn_base_url(
         if path.lower().endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
 
-    return urlunsplit((scheme, netloc, path, "", "")).rstrip("/")
+    return urlunsplit(("https", netloc, path, "", "")).rstrip("/")
 
 
 async def _validate_resolved_host_ssrf(base_url: str, label: str) -> None:
-    parsed = urlsplit(base_url)
-    host = parsed.hostname
-    if not host:
-        raise McnConfigError(f"Не указан хост {label}.")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, host)
-        return
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    loop = asyncio.get_running_loop()
-    try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
-
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        _assert_allowed_ip(resolved_ip, f"{host} -> {raw_ip}")
+    await validate_url_ssrf(base_url, label=label, error_cls=McnConfigError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +155,7 @@ def build_mcn_config(raw_settings: Mapping[str, str]) -> McnConfig:
     )
 
 
-def _extract_error_message(resp: httpx.Response) -> str:
+def _extract_error_message(resp: httpx.Response, *secrets: str) -> str:
     try:
         body = resp.json()
         if isinstance(body, Mapping):
@@ -269,15 +163,15 @@ def _extract_error_message(resp: httpx.Response) -> str:
             if isinstance(msg, list):
                 msg = "; ".join(str(x) for x in msg if x)
             if isinstance(msg, str) and msg.strip():
-                return msg.strip()
+                return redact_secrets(msg.strip(), *secrets)
     except Exception:  # noqa: BLE001
         pass
     snippet = (resp.text or "").strip().replace("\n", " ")
-    return snippet[:200] if snippet else f"HTTP {resp.status_code}"
+    return redact_secrets(snippet[:200], *secrets) if snippet else f"HTTP {resp.status_code}"
 
 
-def _format_http_error(service_label: str, path: str, resp: httpx.Response) -> str:
-    detail = _extract_error_message(resp)
+def _format_http_error(service_label: str, path: str, resp: httpx.Response, *secrets: str) -> str:
+    detail = _extract_error_message(resp, *secrets)
     if resp.status_code == 401:
         return (
             f"Ошибка авторизации MCN Telecom ({service_label}, HTTP 401): "
@@ -369,14 +263,22 @@ class McnApiClient:
                 resp = await client.get(
                     url,
                     params=query_params or None,
-                    timeout=timeout or self._timeout,
+                    timeout=make_request_timeout(timeout),
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < 2:
                     await asyncio.sleep(0.75 * (attempt + 1))
                     continue
-                raise McnApiError(f"Сетевая ошибка MCN Telecom ({service} {clean_path}): {exc}") from exc
+                safe_exc = redact_secrets(str(exc), self.config.api_token)
+                raise McnApiError(
+                    f"Сетевая ошибка MCN Telecom ({service} {clean_path}): {safe_exc}"
+                ) from None
+            except httpx.HTTPError as exc:
+                safe_exc = redact_secrets(str(exc), self.config.api_token)
+                raise McnApiError(
+                    f"Ошибка HTTP MCN Telecom ({service} {clean_path}): {safe_exc}"
+                ) from None
 
             if resp.status_code in (429, 502, 503, 504) and attempt < 2:
                 if resp.status_code == 429:
@@ -389,21 +291,30 @@ class McnApiClient:
                     await asyncio.sleep(wait_sec)
                 continue
 
+            if 300 <= resp.status_code < 400:
+                raise McnApiError(
+                    f"MCN Telecom ({service} {clean_path}) вернул HTTP {resp.status_code}: редиректы запрещены.",
+                    status_code=resp.status_code,
+                )
+
             if resp.status_code >= 400:
                 raise McnApiError(
-                    _format_http_error(service, clean_path, resp),
+                    _format_http_error(service, clean_path, resp, self.config.api_token),
                     status_code=resp.status_code,
                 )
 
             try:
                 return resp.json()
-            except ValueError as exc:
+            except ValueError:
                 raise McnApiError(
                     f"Некорректный JSON-ответ от MCN Telecom ({service} {clean_path}).",
                     status_code=resp.status_code,
-                ) from exc
+                ) from None
 
-        raise McnApiError(f"Не удалось выполнить GET {service} {clean_path}: {last_exc}")
+        safe_last = redact_secrets(str(last_exc), self.config.api_token)
+        raise McnApiError(
+            f"Не удалось выполнить GET {service} {clean_path}: {safe_last}"
+        ) from None
 
     async def shop_get(
         self,
@@ -664,7 +575,7 @@ class McnProvider:
                 ),
                 "; ".join(parts),
             )
-        except Exception:
+        except BaseException:
             await client.close()
             raise
 
@@ -803,7 +714,7 @@ class McnProvider:
             tasks = [asyncio.create_task(_fetch_page(p)) for p in range(2, total_pages + 1)]
             try:
                 await asyncio.gather(*tasks)
-            except Exception:
+            except BaseException:
                 for t in tasks:
                     if not t.done():
                         t.cancel()
@@ -1157,8 +1068,9 @@ async def check_mcn_connection(
     except (McnConfigError, McnApiError) as exc:
         return ConnectionTestResult(ok=False, message=str(exc))
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Unexpected error during MCN Telecom connection check")
+        safe_exc = redact_secrets(str(exc), config.api_token)
+        logger.error("Unexpected error during MCN Telecom connection check: %s", safe_exc)
         return ConnectionTestResult(
             ok=False,
-            message=f"Неожиданная ошибка при проверке MCN Telecom API: {exc}",
+            message=f"Неожиданная ошибка при проверке MCN Telecom API: {safe_exc}",
         )

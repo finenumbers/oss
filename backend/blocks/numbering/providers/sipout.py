@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
-import re
-import socket
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Mapping
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 import httpx
 
@@ -18,8 +15,12 @@ from blocks.numbering.providers.base import (
     ProgressCallback,
     ProviderFetchResult,
     RawNumberItem,
+    make_request_timeout,
     normalize_ru_phone,
+    redact_secrets,
     to_decimal_price,
+    validate_https_public_url,
+    validate_url_ssrf,
 )
 
 logger = logging.getLogger("oss.numbering.sipout")
@@ -43,29 +44,6 @@ _ALLOWED_GET_ACTIONS: frozenset[tuple[str, str]] = frozenset(
 _DEFAULT_PURCHASE_PRICE = Decimal("0.00")
 _FREE_FALLBACK_CONCURRENCY = 6
 _MAX_MASK_DEPTH = 2
-_KEY_PARAM_RE = re.compile(r"(?i)([?&]key=)[^&\s'\"<>]+")
-
-_FORBIDDEN_SSRF_HOSTNAMES: frozenset[str] = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "host.docker.internal",
-        "gateway.docker.internal",
-        "db",
-        "backend",
-        "web",
-        "worker",
-        "ftp",
-    }
-)
-_ZERO_NETWORK_V4 = ipaddress.ip_network("0.0.0.0/8")
-_CGNAT_NETWORK_V4 = ipaddress.ip_network("100.64.0.0/10")
-_NAT64_NETWORK_V6 = ipaddress.ip_network("64:ff9b::/96")
-_SITE_LOCAL_NETWORK_V6 = ipaddress.ip_network("fec0::/10")
 
 
 class SipoutConfigError(RuntimeError):
@@ -102,86 +80,19 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 def _redact_secret(text: str, secret: str) -> str:
     """Strip any occurrence of the SipOut API key from URLs, logs, or error strings."""
-    cleaned = _KEY_PARAM_RE.sub(r"\1***", text)
-    if secret:
-        cleaned = cleaned.replace(secret, "***")
-        encoded = quote(secret, safe="")
-        if encoded and encoded != secret:
-            cleaned = cleaned.replace(encoded, "***")
-    return cleaned
-
-
-def _assert_allowed_ip(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    host_label: str,
-) -> None:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-
-    if (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-        or (
-            isinstance(ip, ipaddress.IPv4Address)
-            and (ip in _ZERO_NETWORK_V4 or ip in _CGNAT_NETWORK_V4)
-        )
-        or (
-            isinstance(ip, ipaddress.IPv6Address)
-            and (ip in _NAT64_NETWORK_V6 or ip in _SITE_LOCAL_NETWORK_V6)
-        )
-    ):
-        raise SipoutConfigError(
-            f"Адрес SipOut API ({host_label}) указывает на запрещённый сетевой диапазон "
-            "(loopback / link-local / metadata / служебный адрес)."
-        )
+    return redact_secrets(text, secret)
 
 
 def normalize_sipout_api_url(raw_url: str | None) -> str:
     """Normalize SipOut API endpoint into `https://{host[:port]}/userapi/` without query params."""
-    cleaned = (raw_url or "").strip() or SIPOUT_DEFAULT_URL
-    if "://" not in cleaned:
-        cleaned = f"https://{cleaned}"
-
-    parsed = urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise SipoutConfigError(
-            f"Некорректный URL SipOut API: ожидается адрес вида {SIPOUT_DEFAULT_URL}"
-        )
-    if parsed.username or parsed.password:
-        raise SipoutConfigError(
-            "Укажите API-ключ SipOut в отдельном поле настроек, а не внутри URL."
-        )
-    if parsed.query and "key=" in parsed.query.lower():
-        raise SipoutConfigError(
-            "Не передавайте параметр key= внутри URL SipOut API — укажите его в поле «API-ключ»."
-        )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise SipoutConfigError("Некорректный порт в URL SipOut API.") from exc
-
-    host_lower = parsed.hostname.lower().rstrip(".")
-    if not host_lower or host_lower in _FORBIDDEN_SSRF_HOSTNAMES:
-        raise SipoutConfigError(
-            f"Недопустимый хост SipOut API ({parsed.hostname}): локальные и служебные адреса запрещены."
-        )
-    try:
-        ip_obj = ipaddress.ip_address(host_lower)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, parsed.hostname)
-
-    netloc = parsed.hostname
-    if ":" in netloc and not netloc.startswith("["):
-        netloc = f"[{netloc}]"
-    if port is not None:
-        netloc = f"{netloc}:{port}"
+    parsed, netloc = validate_https_public_url(
+        raw_url,
+        default_url=SIPOUT_DEFAULT_URL,
+        label="SipOut API",
+        credentials_hint="Укажите API-ключ SipOut в отдельном поле настроек, а не внутри URL.",
+        forbid_query_key=True,
+        error_cls=SipoutConfigError,
+    )
 
     path = parsed.path.rstrip("/")
     path_lower = path.lower()
@@ -194,39 +105,11 @@ def normalize_sipout_api_url(raw_url: str | None) -> str:
     else:
         path = f"{path}/"
 
-    return urlunsplit((scheme, netloc, path, "", ""))
+    return urlunsplit(("https", netloc, path, "", ""))
 
 
 async def _validate_resolved_host_ssrf(api_url: str) -> None:
-    parsed = urlsplit(api_url)
-    host = parsed.hostname
-    if not host:
-        raise SipoutConfigError("Не указан хост SipOut API.")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, host)
-        return
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    loop = asyncio.get_running_loop()
-    try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
-
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        _assert_allowed_ip(resolved_ip, f"{host} -> {raw_ip}")
+    await validate_url_ssrf(api_url, label="SipOut API", error_cls=SipoutConfigError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,7 +273,7 @@ class SipoutApiClient:
                 resp = await client.get(
                     self.config.api_url,
                     params=query,
-                    timeout=timeout or self._timeout,
+                    timeout=make_request_timeout(timeout),
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
@@ -400,7 +283,12 @@ class SipoutApiClient:
                 safe_exc = _redact_secret(str(exc), self.config.api_key)
                 raise SipoutApiError(
                     f"Сетевая ошибка SipOut ({clean_method}->{clean_action}): {safe_exc}"
-                ) from exc
+                ) from None
+            except httpx.HTTPError as exc:
+                safe_exc = _redact_secret(str(exc), self.config.api_key)
+                raise SipoutApiError(
+                    f"Ошибка HTTP SipOut ({clean_method}->{clean_action}): {safe_exc}"
+                ) from None
 
             if resp.status_code in (429, 502, 503, 504) and attempt < 3:
                 if resp.status_code == 429:
@@ -413,6 +301,12 @@ class SipoutApiClient:
                     await asyncio.sleep(wait_sec)
                 continue
 
+            if 300 <= resp.status_code < 400:
+                raise SipoutApiError(
+                    f"SipOut ({clean_method}->{clean_action}) вернул HTTP {resp.status_code}: редиректы запрещены.",
+                    status_code=resp.status_code,
+                )
+
             if resp.status_code >= 400:
                 raise SipoutApiError(
                     _format_http_error(clean_method, clean_action, resp, self.config.api_key),
@@ -421,11 +315,11 @@ class SipoutApiClient:
 
             try:
                 payload = resp.json()
-            except ValueError as exc:
+            except ValueError:
                 raise SipoutApiError(
                     f"Некорректный JSON-ответ от SipOut ({clean_method}->{clean_action}).",
                     status_code=resp.status_code,
-                ) from exc
+                ) from None
 
             if not isinstance(payload, Mapping):
                 raise SipoutApiError(
@@ -452,7 +346,9 @@ class SipoutApiClient:
             return payload.get("data")
 
         safe_last = _redact_secret(str(last_exc), self.config.api_key)
-        raise SipoutApiError(f"Не удалось выполнить GET {clean_method}->{clean_action}: {safe_last}")
+        raise SipoutApiError(
+            f"Не удалось выполнить GET {clean_method}->{clean_action}: {safe_last}"
+        ) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,7 +559,7 @@ class SipoutProvider:
                 ),
                 details,
             )
-        except Exception:
+        except BaseException:
             await client.close()
             raise
 
@@ -745,7 +641,7 @@ class SipoutProvider:
                 child_tasks = [asyncio.create_task(_fetch_child(cs)) for cs in child_suffixes]
                 try:
                     await asyncio.gather(*child_tasks)
-                except Exception:
+                except BaseException:
                     for t in child_tasks:
                         if not t.done():
                             t.cancel()
@@ -774,7 +670,7 @@ class SipoutProvider:
             tasks = [asyncio.create_task(_process_city(city)) for city in ru_cities]
             try:
                 await asyncio.gather(*tasks)
-            except Exception:
+            except BaseException:
                 for t in tasks:
                     if not t.done():
                         t.cancel()
@@ -918,8 +814,8 @@ async def check_sipout_connection(
     except (SipoutConfigError, SipoutApiError) as exc:
         return ConnectionTestResult(ok=False, message=str(exc))
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Unexpected error during SipOut connection check")
         safe_exc = _redact_secret(str(exc), config.api_key)
+        logger.error("Unexpected error during SipOut connection check: %s", safe_exc)
         return ConnectionTestResult(
             ok=False,
             message=f"Неожиданная ошибка при проверке SipOut API: {safe_exc}",

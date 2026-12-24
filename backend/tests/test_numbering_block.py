@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import logging
+import socket
 from decimal import Decimal
 from typing import Any
 
@@ -13,12 +16,15 @@ from httpx import ASGITransport, AsyncClient
 
 from app.core.settings_store import save_group_settings
 from app.main import create_app
+from app.worker import CANCELLED_SYNC_ERROR, STALE_SYNC_ERROR
 from blocks.numbering.config import (
     NUMBERING_FREE_BLOCK_ID,
     NUMBERING_GROUP_ID,
     NUMBERING_PURCHASED_BLOCK_ID,
     NUMBERING_SYNC_BLOCK_ID,
     STAGE_STATUS_DONE,
+    STAGE_STATUS_ERROR,
+    STAGE_STATUS_RUNNING,
     STAGE_STATUS_SKIPPED,
     VIEW_SYNC_HISTORY,
     VIEW_SYNC_STAGES,
@@ -30,7 +36,16 @@ from blocks.numbering.enrichment import (
     refresh_purchased_clients_from_rtu,
     replace_provider_numbers_in_db,
 )
-from blocks.numbering.providers.base import RawNumberItem, normalize_ru_phone, to_decimal_price
+from blocks.numbering.providers.base import (
+    ProviderFetchResult,
+    RawNumberItem,
+    first_non_none,
+    make_request_timeout,
+    normalize_ru_phone,
+    redact_secrets,
+    to_decimal_price,
+    validate_resolved_host_ssrf,
+)
 from blocks.numbering.providers.exolve import (
     EXOLVE_DEFAULT_URL,
     EXOLVE_PROVIDER_ID,
@@ -67,6 +82,7 @@ from blocks.numbering.providers.runexis import (
     RunexisConfigError,
     RunexisProvider,
     TariffPriceMatrix,
+    _parse_management_json_item,
     check_runexis_connection,
     normalize_runexis_base_url,
 )
@@ -97,10 +113,12 @@ from blocks.numbering.providers.uis import (
 )
 from blocks.numbering.sync_service import (
     enqueue_numbering_reenrich_if_nonempty,
+    recover_stale_numbering_sync_stages,
     reenrich_all_numbering_tables,
     refresh_purchased_clients_and_notify,
     run_numbering_sync,
     startup_refresh_purchased_clients,
+    startup_seed_numbering_sync_stages,
 )
 from blocks.rtu.equipment_collector import load_rtu_equipment_into_db_with_status
 from tests.conftest import bypass_auth_for_test
@@ -3324,3 +3342,563 @@ async def test_numbering_purchased_client_from_rtu_and_critical_highlight(
                         records=[tuple(r[c] for c in cols) for r in saved_eq],
                         columns=cols,
                     )
+
+
+# ---------------------------------------------------------------------------
+# Queue 1 Hardening Tests (Wave 1 + Wave 2)
+# ---------------------------------------------------------------------------
+
+
+def test_base_normalize_ru_phone_and_price_edge_cases() -> None:
+    # 4-digit Russian city codes starting with 8 must NOT lose their leading '8'
+    assert normalize_ru_phone("8612", "123456") == "78612123456"
+    assert normalize_ru_phone("8312", "654321") == "78312654321"
+    # 7/8-prefixed code with full 10-digit local number must NOT double-concatenate
+    assert normalize_ru_phone("7495", "4951234567") == "74951234567"
+    assert normalize_ru_phone("8495", "4951234567") == "74951234567"
+    # Explicit non-Russian international '+' numbers must NOT be coerced into '7...'
+    assert normalize_ru_phone(None, "+4930123456") == "4930123456"
+    assert normalize_ru_phone(None, "+81312345678") == "81312345678"
+    assert normalize_ru_phone("+49", "30123456") == "4930123456"
+    assert normalize_ru_phone(None, "+7 (495) 123-45-67") == "74951234567"
+    # 10-digit number without Russian prefix (3/4/8/9) is not prepended with '7'
+    assert normalize_ru_phone(None, "2012345678") == "2012345678"
+
+    # Price parsing: thousands separators, narrow NBSP, scientific notation, negatives
+    assert to_decimal_price("1,200.50") == Decimal("1200.50")
+    assert to_decimal_price("1.200,50") == Decimal("1200.50")
+    assert to_decimal_price("1\u202f500 ₽") == Decimal("1500.00")
+    assert to_decimal_price("1e3") == Decimal("1000.00")
+    assert to_decimal_price("100 eur") == Decimal("100.00")
+    assert to_decimal_price(0) == Decimal("0.00")
+    assert to_decimal_price(Decimal("0.00")) == Decimal("0.00")
+    assert to_decimal_price("-500") is None
+    assert to_decimal_price(-10) is None
+    assert to_decimal_price(Decimal("-0.01")) is None
+
+    # first_non_none preserves Decimal("0.00")
+    assert first_non_none(None, Decimal("0.00"), Decimal("500.00")) == Decimal("0.00")
+
+    # redact_secrets masks raw, percent-encoded, quote_plus, and query params
+    secret = "abc def/123=456"
+    sample = (
+        f"GET https://api.example.com/?key=abc%20def%2F123%3D456 "
+        "url1=abc%20def%2F123%3D456 url2=abc+def%2F123%3D456 raw=" + secret
+    )
+    cleaned = redact_secrets(sample, secret)
+    assert secret not in cleaned
+    assert "abc%20def" not in cleaned
+    assert "abc+def" not in cleaned
+    assert "def%2F123" not in cleaned
+
+
+@pytest.mark.asyncio
+async def test_unified_ssrf_guards_strict_https_private_ips_and_fail_closed_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    forbidden_urls = [
+        "http://api.example.com",
+        "https://10.0.0.1",
+        "https://172.17.0.1",
+        "https://192.168.1.1",
+        "https://100.64.0.1",
+        "https://[fc00::1]",
+        "https://[2002:7f00:0001::]",
+        "https://224.0.0.1",
+    ]
+    for bad in forbidden_urls:
+        with pytest.raises(RunexisConfigError):
+            normalize_runexis_base_url(bad)
+        with pytest.raises(UisConfigError):
+            normalize_uis_api_url(bad)
+        with pytest.raises(McnConfigError):
+            normalize_mcn_base_url(bad, default_url=MCN_SHOP_DEFAULT_URL)
+        with pytest.raises(ExolveConfigError):
+            normalize_exolve_base_url(bad)
+        with pytest.raises(SipoutConfigError):
+            normalize_sipout_api_url(bad)
+
+    # DNS lookup fail-closed on gaierror
+    loop = asyncio.get_running_loop()
+
+    async def _fail_dns(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise socket.gaierror("NXDOMAIN")
+
+    monkeypatch.setattr(loop, "getaddrinfo", _fail_dns)
+    with pytest.raises(SipoutConfigError, match="DNS"):
+        await validate_resolved_host_ssrf("nonexistent.example", 443, label="SipOut", error_cls=SipoutConfigError)
+
+    # DNS resolving to Docker private IP 172.17.0.2 must be blocked
+    async def _private_dns(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.17.0.2", 443))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", _private_dns)
+    with pytest.raises(ExolveConfigError):
+        await validate_resolved_host_ssrf("rebind.example", 443, label="Exolve", error_cls=ExolveConfigError)
+
+    # DNS resolving to global public IP succeeds
+    async def _public_dns(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", _public_dns)
+    await validate_resolved_host_ssrf("public.example", 443, label="Exolve", error_cls=ExolveConfigError)
+
+
+@pytest.mark.asyncio
+async def test_sipout_redaction_no_cause_http_error_3xx_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "sipout+secret/key=999"
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
+
+    # 1. TransportError: no __cause__, secret masked in error message
+    def _transport_err(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"Connect failed for {request.url}", request=request)
+
+    cfg = SipoutConfig(api_url="https://lk.sipout.example/userapi/", api_key=secret)
+    async with SipoutApiClient(cfg, transport=httpx.MockTransport(_transport_err)) as client:
+        with pytest.raises(SipoutApiError) as exc_info:
+            await client.get_readonly("did", "get_cities")
+        assert exc_info.value.__cause__ is None
+        assert secret not in str(exc_info.value)
+        assert "sipout%2Bsecret" not in str(exc_info.value)
+
+    # 2. Non-transport httpx.HTTPError (e.g. DecodingError): caught, masked, no __cause__
+    def _decode_err(request: httpx.Request) -> httpx.Response:
+        raise httpx.DecodingError(f"Bad gzip at {request.url}")
+
+    async with SipoutApiClient(cfg, transport=httpx.MockTransport(_decode_err)) as client:
+        with pytest.raises(SipoutApiError) as exc_info2:
+            await client.get_readonly("did", "get_cities")
+        assert exc_info2.value.__cause__ is None
+        assert secret not in str(exc_info2.value)
+
+    # 3. HTTP 302 redirect is explicitly rejected
+    def _redirect(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.example/"})
+
+    async with SipoutApiClient(cfg, transport=httpx.MockTransport(_redirect)) as client:
+        with pytest.raises(SipoutApiError, match="редирект") as exc_info3:
+            await client.get_readonly("did", "get_cities")
+        assert exc_info3.value.status_code == 302
+
+    # 4. check_sipout_connection masks secret in both returned message and logs
+    def _boom(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"Unexpected crash for {request.url} key={secret}")
+
+    with caplog.at_level(logging.ERROR, logger="oss.numbering.sipout"):
+        res = await check_sipout_connection(
+            {"sipout_api_url": "https://lk.sipout.example/userapi/", "sipout_api_key": secret},
+            transport=httpx.MockTransport(_boom),
+        )
+    assert res.ok is False
+    assert secret not in res.message
+    assert secret not in caplog.text
+
+    # 5. Timeout helper preserves connect timeout cap
+    assert make_request_timeout(None) is httpx.USE_CLIENT_DEFAULT
+    t120 = make_request_timeout(120.0)
+    assert isinstance(t120, httpx.Timeout)
+    assert t120.connect == 15.0
+    assert t120.read == 120.0
+
+
+@pytest.mark.asyncio
+async def test_runexis_zero_prices_401_last_attempt_path_allowlist_and_login_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
+
+    # 1. Zero prices (Decimal("0.00")) must NOT be overwritten by fallback tariff matrix or None
+    matrix = TariffPriceMatrix()
+    matrix.add_entry({"city_id": 1, "class_id": 0, "purchase_price": "999.00", "rent_price": "888.00"})
+    item = _parse_management_json_item(
+        {
+            "code": "495",
+            "number": "1234567",
+            "installationCost": 0,
+            "subscriptionFee": "0.00",
+            "city": {"id": 1, "name": "Москва"},
+            "class": {"id": 0},
+        },
+        matrix,
+    )
+    assert item is not None
+    assert item.purchase_price == Decimal("0.00")
+    assert item.monthly_fee == Decimal("0.00")
+
+    item_mera_zero = _parse_management_json_item(
+        {
+            "code": "495",
+            "number": "7654321",
+            "meraPrice": "0",
+        },
+        TariffPriceMatrix(),
+    )
+    assert item_mera_zero is not None
+    assert item_mera_zero.purchase_price == Decimal("0.00")
+
+    # 2. Login retries 503 + 401 on 3rd attempt of GET /me still re-authenticates and succeeds
+    state: dict[str, Any] = {"login_calls": 0, "me_calls": 0, "raw_paths": []}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        raw_path = request.url.raw_path.decode("ascii").removeprefix("/api/v1")
+        path = request.url.path.removeprefix("/api/v1")
+        state["raw_paths"].append(raw_path)
+        if path == "/login":
+            state["login_calls"] += 1
+            if state["login_calls"] == 1:
+                return httpx.Response(503, text="temporary outage")
+            return httpx.Response(
+                200,
+                json={"data": {"token": f"tok-{state['login_calls']}", "refresh_token": ""}},
+            )
+        if path == "/me":
+            state["me_calls"] += 1
+            if state["me_calls"] in (1, 2):
+                return httpx.Response(503, text="busy")
+            if state["me_calls"] == 3:
+                return httpx.Response(401, json={"message": "expired"})
+            return httpx.Response(200, json={"data": {"email": "ok@example.com"}})
+        if path.startswith("/tariffs/"):
+            assert request.url.query == b""
+            return httpx.Response(200, json={"data": {"id": raw_path}})
+        return httpx.Response(404)
+
+    cfg = RunexisConfig(
+        base_url="https://didapi.example.com",
+        email="user@example.com",
+        password="super-secret-password",
+    )
+    async with RunexisApiClient(cfg, transport=httpx.MockTransport(_handler)) as client:
+        await client.login()
+        assert state["login_calls"] == 2
+        me = await client.get_me()
+        assert me["email"] == "ok@example.com"
+        assert state["me_calls"] == 4
+        assert state["login_calls"] == 3
+
+        # URL-encodes tariff_id and enforces GET path allowlist
+        await client.get_tariff_detail("abc/def?x=1")
+        assert "/tariffs/abc%2Fdef%3Fx%3D1" in state["raw_paths"]
+
+        with pytest.raises(RunexisApiError, match="Запрещённый путь"):
+            await client.request_json("GET", "/orders/create")
+
+        with pytest.raises(RunexisApiError):
+            await client.get_tariff_detail("..")
+
+    # 3. Login rejects 302 redirect and invalid JSON cleanly without raw password leak
+    def _login_302(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://other.example/"})
+
+    async with RunexisApiClient(cfg, transport=httpx.MockTransport(_login_302)) as client:
+        with pytest.raises(RunexisApiError, match="редирект"):
+            await client.login()
+
+    def _login_bad_json(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>not json</html>")
+
+    async with RunexisApiClient(cfg, transport=httpx.MockTransport(_login_bad_json)) as client:
+        with pytest.raises(RunexisApiError, match="JSON"):
+            await client.login()
+
+
+@pytest.mark.asyncio
+async def test_uis_no_double_sleep_on_rate_limit_and_3xx_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def _record_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr(asyncio, "sleep", _record_sleep)
+
+    calls = 0
+
+    def _uis_rate_limit(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "error": {
+                        "code": -32029,
+                        "message": "Too many requests",
+                        "data": {
+                            "mnemonic": "limit_exceeded",
+                            "metadata": {
+                                "limits": {
+                                    "minute_limit": 60,
+                                    "minute_remaining": 0,
+                                    "minute_reset": 5,
+                                    "day_remaining": 500,
+                                }
+                            },
+                        },
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": "2", "result": {"data": [{"name": "Test UIS"}]}},
+        )
+
+    secret_tok = "uis-secret-token-xyz"
+    cfg = UisConfig(api_url="https://dataapi.example.com/v2.0", access_token=secret_tok)
+    async with UisApiClient(cfg, transport=httpx.MockTransport(_uis_rate_limit)) as client:
+        acct = await client.get_account()
+        assert acct["name"] == "Test UIS"
+    # Exactly ONE sleep for -32029 (not doubled by _sleep_if_minute_exhausted)
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(6.0)
+
+    # HTTP 302 rejected and access_token redacted in HTTP 500 reflected text
+    def _uis_302(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.example/"})
+
+    async with UisApiClient(cfg, transport=httpx.MockTransport(_uis_302)) as client:
+        with pytest.raises(UisApiError, match="редирект"):
+            await client.get_account()
+
+    def _uis_reflect(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text=f"upstream failed for token={secret_tok}")
+
+    async with UisApiClient(cfg, transport=httpx.MockTransport(_uis_reflect)) as client:
+        with pytest.raises(UisApiError) as exc_info:
+            await client.get_account()
+        assert secret_tok not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_mcn_and_exolve_3xx_redaction_and_broken_page2() -> None:
+    mcn_tok = "mcn-secret-bearer-token"
+    mcn_cfg = McnConfig(
+        shop_api_url="https://shop.example.com",
+        vpbx_api_url="https://vpbx.example.com",
+        api_token=mcn_tok,
+    )
+    async with McnApiClient(
+        mcn_cfg,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(302)),
+    ) as mcn_client:
+        with pytest.raises(McnApiError, match="редирект"):
+            await mcn_client.shop_get("/api/protected/showcase/countries")
+
+    async with McnApiClient(
+        mcn_cfg,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(500, text=f"err {mcn_tok}")),
+    ) as mcn_client:
+        with pytest.raises(McnApiError) as exc_mcn:
+            await mcn_client.shop_get("/api/protected/showcase/countries")
+        assert mcn_tok not in str(exc_mcn.value)
+
+    # Exolve: 302 rejected, token redacted, and non-Mapping JSON on page 2 raises ExolveApiError
+    exolve_tok = "exolve-secret-bearer-token"
+    exolve_cfg = ExolveConfig(api_url="https://api.exolve.example", api_token=exolve_tok)
+    async with ExolveApiClient(
+        exolve_cfg,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(302)),
+    ) as ex_client:
+        with pytest.raises(ExolveApiError, match="редирект"):
+            await ex_client.post_readonly("/number/reference/v1/GetList", {})
+
+    def _exolve_broken_page2(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/number/reference/v1/GetList":
+            return httpx.Response(200, json={"types": [], "categories": [], "regions": []})
+        if path == "/number/customer/v1/GetList":
+            body = json.loads(request.content.decode("utf-8"))
+            if int(body.get("offset", 0)) == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "total": 2,
+                        "numbers": [{"number_name": "74951112233"}],
+                    },
+                )
+            return httpx.Response(200, json=["unexpected-list-on-page-2"])
+        return httpx.Response(404)
+
+    provider = ExolveProvider(transport=httpx.MockTransport(_exolve_broken_page2))
+
+    async def _noop_progress(_p: str, _r: int | None, _d: str | None) -> None:
+        return None
+
+    session, _ = await provider.open_session(
+        {"exolve_api_url": "https://api.exolve.example", "exolve_api_token": exolve_tok},
+        _noop_progress,
+    )
+    try:
+        with pytest.raises(ExolveApiError, match="стр. 2"):
+            await provider.fetch_purchased_numbers(session, _noop_progress)
+    finally:
+        await provider.close_session(session)
+
+
+@pytest.mark.asyncio
+async def test_numbering_sync_lock_stale_recovery_and_cancellation(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    _client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    # 1. Stale `Выполняется` recovery in sync_stages and sync_history via startup hook
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO block_numbering.sync_stages (
+                stage_id, source, target, stage_order, stage, status, progress, started_at, details
+            )
+            VALUES ('runexis:01_auth', 'Runexis', 'Авторизация', 1, 'Авторизация', $1, '10%', NOW() - INTERVAL '5 minutes', 'В работе')
+            ON CONFLICT (stage_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                progress = EXCLUDED.progress,
+                started_at = EXCLUDED.started_at,
+                finished_at = NULL,
+                details = EXCLUDED.details
+            """,
+            STAGE_STATUS_RUNNING,
+        )
+        hist_id: int = await conn.fetchval(
+            """
+            INSERT INTO block_numbering.sync_history (
+                run_id, source, target, stage_order, stage, status, progress, started_at, details
+            )
+            VALUES ('stale-run-1', 'Runexis', 'Авторизация', 1, 'Авторизация', $1, '10%', NOW() - INTERVAL '5 minutes', 'В работе')
+            RETURNING id
+            """,
+            STAGE_STATUS_RUNNING,
+        )
+
+    await startup_seed_numbering_sync_stages(pool)
+    async with pool.acquire() as conn:
+        stage_row = await conn.fetchrow(
+            "SELECT status, finished_at, details FROM block_numbering.sync_stages WHERE stage_id = 'runexis:01_auth'"
+        )
+        hist_row = await conn.fetchrow(
+            "SELECT status, finished_at, details FROM block_numbering.sync_history WHERE id = $1",
+            hist_id,
+        )
+    assert stage_row["status"] == STAGE_STATUS_ERROR
+    assert stage_row["finished_at"] is not None
+    assert stage_row["details"] == STALE_SYNC_ERROR
+    assert hist_row["status"] == STAGE_STATUS_ERROR
+    assert hist_row["finished_at"] is not None
+    assert hist_row["details"] == STALE_SYNC_ERROR
+    assert await recover_stale_numbering_sync_stages(pool) == (0, 0)
+
+    # 2. Group lock serializes concurrent run_numbering_sync + reenrich_all_numbering_tables
+    entered_sync = asyncio.Event()
+    release_sync = asyncio.Event()
+    timeline: list[str] = []
+
+    class _SlowProvider:
+        id = "slowtest"
+        label = "SlowTest"
+
+        def is_configured(self, _raw: Any) -> tuple[bool, str]:
+            return True, "OK"
+
+        async def open_session(self, _raw: Any, _cb: Any) -> tuple[dict[str, bool], str]:
+            timeline.append("sync_start")
+            entered_sync.set()
+            await release_sync.wait()
+            return {"closed": False}, "ok"
+
+        async def fetch_free_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            timeline.append("sync_fetch_free")
+            return ProviderFetchResult(
+                items=[RawNumberItem(full_number="74951112233", purchase_price=Decimal("100.00"))],
+                details="ok",
+            )
+
+        async def fetch_purchased_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            return ProviderFetchResult(items=[], details="ok")
+
+        async def close_session(self, s: Any) -> None:
+            s["closed"] = True
+            timeline.append("sync_end")
+
+    slow_provider = _SlowProvider()
+    sync_task = asyncio.create_task(
+        run_numbering_sync(pool, scope="free", providers=(slow_provider,))
+    )
+    await entered_sync.wait()
+
+    async def _run_reenrich() -> dict[str, int]:
+        res = await reenrich_all_numbering_tables(pool, providers=(slow_provider,))
+        timeline.append("reenrich_done")
+        return res
+
+    reenrich_task = asyncio.create_task(_run_reenrich())
+    await asyncio.sleep(0.1)
+    assert not reenrich_task.done(), "reenrich must wait on numbering_sync_lock while sync is active"
+
+    release_sync.set()
+    sync_res, reenrich_res = await asyncio.gather(sync_task, reenrich_task)
+    assert sync_res["errors"] == []
+    assert timeline.index("sync_end") < timeline.index("reenrich_done")
+    assert reenrich_res["free_total"] >= 1
+
+    # 3. Cancelling an active run_numbering_sync marks active stage as error, closes session, and releases lock
+    cancel_entered = asyncio.Event()
+    session_state = {"closed": False}
+
+    class _CancelProvider:
+        id = "canceltest"
+        label = "CancelTest"
+
+        def is_configured(self, _raw: Any) -> tuple[bool, str]:
+            return True, "OK"
+
+        async def open_session(self, _raw: Any, _cb: Any) -> tuple[dict[str, bool], str]:
+            return session_state, "ok"
+
+        async def fetch_free_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            cancel_entered.set()
+            await asyncio.sleep(60.0)
+            return ProviderFetchResult(items=[], details="unreachable")
+
+        async def fetch_purchased_numbers(self, _s: Any, _cb: Any) -> ProviderFetchResult:
+            return ProviderFetchResult(items=[], details="ok")
+
+        async def close_session(self, s: Any) -> None:
+            s["closed"] = True
+
+    cancel_provider = _CancelProvider()
+    cancel_task = asyncio.create_task(
+        run_numbering_sync(pool, scope="free", providers=(cancel_provider,))
+    )
+    await cancel_entered.wait()
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    assert session_state["closed"] is True
+    async with pool.acquire() as conn:
+        cancelled_stage = await conn.fetchrow(
+            "SELECT status, details FROM block_numbering.sync_stages WHERE stage_id = 'canceltest:02_free_fetch'"
+        )
+    assert cancelled_stage["status"] == STAGE_STATUS_ERROR
+    assert cancelled_stage["details"] == CANCELLED_SYNC_ERROR
+
+    # Advisory lock was released cleanly -> subsequent reenrich completes without hanging
+    after_cancel = await asyncio.wait_for(
+        reenrich_all_numbering_tables(pool, providers=(slow_provider,)),
+        timeout=10.0,
+    )
+    assert after_cancel["free_total"] >= 1
+

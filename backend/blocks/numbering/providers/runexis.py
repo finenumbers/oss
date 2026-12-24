@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import math
-import socket
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlunsplit
 
 import httpx
 
@@ -20,8 +19,13 @@ from blocks.numbering.providers.base import (
     ProgressCallback,
     ProviderFetchResult,
     RawNumberItem,
+    first_non_none,
+    make_request_timeout,
     normalize_ru_phone,
+    redact_secrets,
     to_decimal_price,
+    validate_https_public_url,
+    validate_url_ssrf,
 )
 
 logger = logging.getLogger("oss.numbering.runexis")
@@ -52,27 +56,25 @@ _EXCLUDED_PURCHASED_STATUSES: frozenset[str] = frozenset(
     }
 )
 
-_FORBIDDEN_SSRF_HOSTNAMES: frozenset[str] = frozenset(
+# Strict runtime allowlist of read-only Runexis DID API GET endpoints.
+_ALLOWED_GET_PATHS: frozenset[str] = frozenset(
     {
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "host.docker.internal",
-        "gateway.docker.internal",
-        "db",
-        "backend",
-        "web",
-        "worker",
-        "ftp",
+        "/me",
+        "/tariffs",
+        "/numbers/showcase",
+        "/numbers/management",
+        "/numbers",
     }
 )
-_ZERO_NETWORK_V4 = ipaddress.ip_network("0.0.0.0/8")
-_CGNAT_NETWORK_V4 = ipaddress.ip_network("100.64.0.0/10")
-_NAT64_NETWORK_V6 = ipaddress.ip_network("64:ff9b::/96")
-_SITE_LOCAL_NETWORK_V6 = ipaddress.ip_network("fec0::/10")
+_TARIFF_DETAIL_PATH_RE = re.compile(r"^/tariffs/[^/?#]+$")
+
+
+def _is_allowed_get_path(path: str) -> bool:
+    if path in _ALLOWED_GET_PATHS:
+        return True
+    if _TARIFF_DETAIL_PATH_RE.fullmatch(path) and not path.endswith(("/.", "/..")):
+        return True
+    return False
 
 
 class RunexisConfigError(RuntimeError):
@@ -93,112 +95,26 @@ def _parse_bool(raw: str | None, *, default: bool = True) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _assert_allowed_ip(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    host_label: str,
-) -> None:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-
-    if (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-        or (
-            isinstance(ip, ipaddress.IPv4Address)
-            and (ip in _ZERO_NETWORK_V4 or ip in _CGNAT_NETWORK_V4)
-        )
-        or (
-            isinstance(ip, ipaddress.IPv6Address)
-            and (ip in _NAT64_NETWORK_V6 or ip in _SITE_LOCAL_NETWORK_V6)
-        )
-    ):
-        raise RunexisConfigError(
-            f"Адрес Runexis API ({host_label}) указывает на запрещённый сетевой диапазон "
-            "(loopback / link-local / metadata / служебный адрес)."
-        )
-
-
 def normalize_runexis_base_url(raw_url: str | None) -> str:
     """Normalize Runexis API URL into `https://{host[:port]}` without trailing `/api/v1`."""
-    cleaned = (raw_url or "").strip() or RUNEXIS_DEFAULT_URL
-    if "://" not in cleaned:
-        cleaned = f"https://{cleaned}"
-
-    parsed = urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise RunexisConfigError(
-            "Некорректный URL Runexis API: ожидается адрес вида https://didapi.runexis.ru"
-        )
-    if parsed.username or parsed.password:
-        raise RunexisConfigError(
-            "Укажите email и пароль Runexis в отдельных полях настроек, а не внутри URL."
-        )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise RunexisConfigError("Некорректный порт в URL Runexis API.") from exc
-
-    host_lower = parsed.hostname.lower().rstrip(".")
-    if not host_lower or host_lower in _FORBIDDEN_SSRF_HOSTNAMES:
-        raise RunexisConfigError(
-            f"Недопустимый хост Runexis API ({parsed.hostname}): локальные и служебные адреса запрещены."
-        )
-    try:
-        ip_obj = ipaddress.ip_address(host_lower)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, parsed.hostname)
-
-    netloc = parsed.hostname
-    if ":" in netloc and not netloc.startswith("["):
-        netloc = f"[{netloc}]"
-    if port is not None:
-        netloc = f"{netloc}:{port}"
+    parsed, netloc = validate_https_public_url(
+        raw_url,
+        default_url=RUNEXIS_DEFAULT_URL,
+        label="Runexis API",
+        credentials_hint="Укажите email и пароль Runexis в отдельных полях настроек, а не внутри URL.",
+        error_cls=RunexisConfigError,
+    )
 
     path = parsed.path.rstrip("/")
     for suffix in ("/docs/index.html", "/docs", RUNEXIS_API_PREFIX):
         if path.lower().endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
 
-    return urlunsplit((scheme, netloc, path, "", "")).rstrip("/")
+    return urlunsplit(("https", netloc, path, "", "")).rstrip("/")
 
 
 async def _validate_resolved_host_ssrf(base_url: str) -> None:
-    parsed = urlsplit(base_url)
-    host = parsed.hostname
-    if not host:
-        raise RunexisConfigError("Не указан хост Runexis API.")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, host)
-        return
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    loop = asyncio.get_running_loop()
-    try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
-
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        _assert_allowed_ip(resolved_ip, f"{host} -> {raw_ip}")
+    await validate_url_ssrf(base_url, label="Runexis API", error_cls=RunexisConfigError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,19 +164,19 @@ def _parse_iso_ts(raw: Any) -> float | None:
     return dt.timestamp()
 
 
-def _extract_error_message(resp: httpx.Response) -> str:
+def _extract_error_message(resp: httpx.Response, *secrets: str) -> str:
     try:
         body = resp.json()
         if isinstance(body, dict):
             msg = body.get("message") or body.get("error") or body.get("detail")
             if isinstance(msg, str) and msg.strip():
-                return msg.strip()
+                return redact_secrets(msg.strip(), *secrets)
     except Exception:  # noqa: BLE001
         pass
     snippet = (resp.text or "").strip().replace("\n", " ")
     if len(snippet) > 200:
         snippet = snippet[:200] + "…"
-    return snippet or f"HTTP {resp.status_code}"
+    return redact_secrets(snippet, *secrets) if snippet else f"HTTP {resp.status_code}"
 
 
 @dataclass(slots=True)
@@ -415,37 +331,77 @@ class RunexisApiClient:
 
     async def login(self) -> dict[str, Any]:
         client = self._require_client()
-        try:
-            resp = await client.post(
-                "/login",
-                json={"email": self.config.email, "password": self.config.password},
-            )
-        except httpx.TimeoutException as exc:
-            raise RunexisApiError(
-                "Превышено время ожидания ответа от Runexis API при авторизации."
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise RunexisApiError(f"Сетевая ошибка при подключении к Runexis API: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                resp = await client.post(
+                    "/login",
+                    json={"email": self.config.email, "password": self.config.password},
+                )
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.75 * (attempt + 1))
+                    continue
+                raise RunexisApiError(
+                    "Превышено время ожидания ответа от Runexis API при авторизации."
+                ) from None
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.75 * (attempt + 1))
+                    continue
+                safe_exc = redact_secrets(str(exc), self.config.password)
+                raise RunexisApiError(
+                    f"Сетевая ошибка при подключении к Runexis API: {safe_exc}"
+                ) from None
+            except httpx.HTTPError as exc:
+                safe_exc = redact_secrets(str(exc), self.config.password)
+                raise RunexisApiError(
+                    f"Сетевая ошибка при подключении к Runexis API: {safe_exc}"
+                ) from None
 
-        if resp.status_code in (400, 401, 403):
-            msg = _extract_error_message(resp)
-            raise RunexisApiError(
-                f"Ошибка авторизации в Runexis API (HTTP {resp.status_code}): {msg}",
-                status_code=resp.status_code,
-            )
-        if resp.status_code >= 400:
-            msg = _extract_error_message(resp)
-            raise RunexisApiError(
-                f"Runexis API вернул ошибку при входе (HTTP {resp.status_code}): {msg}",
-                status_code=resp.status_code,
-            )
+            if resp.status_code in (502, 503, 504) and attempt < 2:
+                await asyncio.sleep(1.0 * (attempt + 1))
+                continue
 
-        body = resp.json()
-        data = body.get("data") if isinstance(body, dict) else None
-        if not isinstance(data, Mapping):
-            raise RunexisApiError("Некорректный формат ответа /api/v1/login от Runexis API.")
-        self._store_token_payload(data)
-        return dict(data)
+            if 300 <= resp.status_code < 400:
+                raise RunexisApiError(
+                    f"Runexis API вернул HTTP {resp.status_code} при входе: редиректы запрещены.",
+                    status_code=resp.status_code,
+                )
+
+            if resp.status_code in (400, 401, 403):
+                msg = _extract_error_message(resp, self.config.password)
+                raise RunexisApiError(
+                    f"Ошибка авторизации в Runexis API (HTTP {resp.status_code}): {msg}",
+                    status_code=resp.status_code,
+                )
+            if resp.status_code >= 400:
+                msg = _extract_error_message(resp, self.config.password)
+                raise RunexisApiError(
+                    f"Runexis API вернул ошибку при входе (HTTP {resp.status_code}): {msg}",
+                    status_code=resp.status_code,
+                )
+
+            try:
+                body = resp.json()
+            except ValueError:
+                raise RunexisApiError(
+                    "Некорректный JSON-ответ от /api/v1/login Runexis API.",
+                    status_code=resp.status_code,
+                ) from None
+
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, Mapping):
+                raise RunexisApiError("Некорректный формат ответа /api/v1/login от Runexis API.")
+            self._store_token_payload(data)
+            return dict(data)
+
+        safe_last = redact_secrets(str(last_exc), self.config.password)
+        raise RunexisApiError(
+            f"Не удалось выполнить авторизацию в Runexis API: {safe_last}"
+        ) from None
 
     async def refresh_access_token(self) -> bool:
         if not self._refresh_token:
@@ -512,36 +468,52 @@ class RunexisApiClient:
         json_body: Mapping[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Strictly read-only JSON request helper (enforces HTTP GET for all data endpoints)."""
+        """Strictly read-only JSON request helper (enforces HTTP GET and path allowlist)."""
         method_upper = method.strip().upper()
+        clean_path = (path or "").strip()
         if method_upper != "GET":
             raise RunexisApiError(
-                f"Запрещённый HTTP-метод {method_upper} для Runexis API ({path}): "
+                f"Запрещённый HTTP-метод {method_upper} для Runexis API ({clean_path}): "
                 "взаимодействие с API источников нумерации разрешено строго в режиме чтения (GET)."
+            )
+        if not _is_allowed_get_path(clean_path):
+            raise RunexisApiError(
+                f"Запрещённый путь Runexis API ({clean_path!r}): "
+                "взаимодействие с API источников нумерации разрешено строго в режиме чтения (GET по белому списку)."
             )
 
         client = self._require_client()
         auth_retried = False
         last_exc: Exception | None = None
+        attempt = 0
 
-        for attempt in range(3):
+        while attempt < 3:
             token = await self._ensure_token()
             headers = {"Authorization": f"Bearer {token}"}
             try:
                 resp = await client.request(
                     method_upper,
-                    path,
+                    clean_path,
                     params=params,
                     json=json_body,
                     headers=headers,
-                    timeout=timeout or self._timeout,
+                    timeout=make_request_timeout(timeout),
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < 2:
-                    await asyncio.sleep(0.75 * (attempt + 1))
+                    attempt += 1
+                    await asyncio.sleep(0.75 * attempt)
                     continue
-                raise RunexisApiError(f"Сетевая ошибка Runexis API ({method_upper} {path}): {exc}") from exc
+                safe_exc = redact_secrets(str(exc), self.config.password, token)
+                raise RunexisApiError(
+                    f"Сетевая ошибка Runexis API ({method_upper} {clean_path}): {safe_exc}"
+                ) from None
+            except httpx.HTTPError as exc:
+                safe_exc = redact_secrets(str(exc), self.config.password, token)
+                raise RunexisApiError(
+                    f"Ошибка HTTP Runexis API ({method_upper} {clean_path}): {safe_exc}"
+                ) from None
 
             if resp.status_code == 401 and not auth_retried:
                 auth_retried = True
@@ -549,33 +521,43 @@ class RunexisApiClient:
                 continue
 
             if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                delay = 2.0 * (attempt + 1) if resp.status_code == 429 else 1.0 * (attempt + 1)
+                attempt += 1
+                delay = 2.0 * attempt if resp.status_code == 429 else 1.0 * attempt
                 await asyncio.sleep(delay)
                 continue
 
-            if resp.status_code >= 400:
-                msg = _extract_error_message(resp)
+            if 300 <= resp.status_code < 400:
                 raise RunexisApiError(
-                    f"Runexis API ({method_upper} {path}) вернул HTTP {resp.status_code}: {msg}",
+                    f"Runexis API ({method_upper} {clean_path}) вернул HTTP {resp.status_code}: редиректы запрещены.",
+                    status_code=resp.status_code,
+                )
+
+            if resp.status_code >= 400:
+                msg = _extract_error_message(resp, self.config.password, token)
+                raise RunexisApiError(
+                    f"Runexis API ({method_upper} {clean_path}) вернул HTTP {resp.status_code}: {msg}",
                     status_code=resp.status_code,
                 )
 
             try:
                 body = resp.json()
-            except ValueError as exc:
+            except ValueError:
                 raise RunexisApiError(
-                    f"Некорректный JSON-ответ от Runexis API ({method_upper} {path}).",
+                    f"Некорректный JSON-ответ от Runexis API ({method_upper} {clean_path}).",
                     status_code=resp.status_code,
-                ) from exc
+                ) from None
 
             if not isinstance(body, dict):
                 raise RunexisApiError(
-                    f"Неожиданный формат ответа от Runexis API ({method_upper} {path}).",
+                    f"Неожиданный формат ответа от Runexis API ({method_upper} {clean_path}).",
                     status_code=resp.status_code,
                 )
             return body
 
-        raise RunexisApiError(f"Не удалось выполнить запрос {method_upper} {path}: {last_exc}")
+        safe_last = redact_secrets(str(last_exc), self.config.password)
+        raise RunexisApiError(
+            f"Не удалось выполнить запрос {method_upper} {clean_path}: {safe_last}"
+        ) from None
 
     async def get_me(self) -> dict[str, Any]:
         body = await self.request_json("GET", "/me")
@@ -600,7 +582,11 @@ class RunexisApiClient:
         return all_tariffs
 
     async def get_tariff_detail(self, tariff_id: str) -> dict[str, Any]:
-        body = await self.request_json("GET", f"/tariffs/{tariff_id}")
+        clean_tid = str(tariff_id or "").strip()
+        if not clean_tid or clean_tid in (".", ".."):
+            raise RunexisApiError(f"Некорректный идентификатор тарифа Runexis: {tariff_id!r}")
+        encoded_tid = quote(clean_tid, safe="")
+        body = await self.request_json("GET", f"/tariffs/{encoded_tid}")
         data = body.get("data")
         return dict(data) if isinstance(data, Mapping) else {}
 
@@ -724,7 +710,7 @@ class RunexisApiClient:
             tasks = [asyncio.create_task(_fetch_one(p)) for p in range(2, total_pages + 1)]
             try:
                 await asyncio.gather(*tasks)
-            except Exception:
+            except BaseException:
                 for t in tasks:
                     if not t.done():
                         t.cancel()
@@ -860,15 +846,15 @@ def _parse_management_json_item(
         return None
 
     tariff = row.get("tariff") if isinstance(row.get("tariff"), Mapping) else {}
-    purchase = (
-        to_decimal_price(row.get("installationCost"))
-        or to_decimal_price(row.get("installation_cost"))
-        or to_decimal_price(tariff.get("purchase_price"))
+    purchase = first_non_none(
+        to_decimal_price(row.get("installationCost")),
+        to_decimal_price(row.get("installation_cost")),
+        to_decimal_price(tariff.get("purchase_price")),
     )
-    rent = (
-        to_decimal_price(row.get("subscriptionFee"))
-        or to_decimal_price(row.get("subscription_fee"))
-        or to_decimal_price(tariff.get("rent_price"))
+    rent = first_non_none(
+        to_decimal_price(row.get("subscriptionFee")),
+        to_decimal_price(row.get("subscription_fee")),
+        to_decimal_price(tariff.get("rent_price")),
     )
 
     if purchase is None or rent is None:
@@ -895,7 +881,10 @@ def _parse_management_json_item(
             rent = fb_rent
 
     if purchase is None:
-        purchase = to_decimal_price(row.get("meraPrice")) or to_decimal_price(row.get("mera_price"))
+        purchase = first_non_none(
+            to_decimal_price(row.get("meraPrice")),
+            to_decimal_price(row.get("mera_price")),
+        )
 
     return RawNumberItem(
         full_number=full_number,
@@ -1018,7 +1007,7 @@ class RunexisProvider:
                 price_matrix=price_matrix,
             )
             return session, details
-        except Exception:
+        except BaseException:
             await client.close()
             raise
 
@@ -1229,8 +1218,9 @@ async def check_runexis_connection(
     except (RunexisConfigError, RunexisApiError) as exc:
         return ConnectionTestResult(ok=False, message=str(exc))
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Unexpected error during Runexis connection check")
+        safe_exc = redact_secrets(str(exc), config.password)
+        logger.error("Unexpected error during Runexis connection check: %s", safe_exc)
         return ConnectionTestResult(
             ok=False,
-            message=f"Неожиданная ошибка при проверке Runexis API: {exc}",
+            message=f"Неожиданная ошибка при проверке Runexis API: {safe_exc}",
         )

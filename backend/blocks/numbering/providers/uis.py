@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import math
-import socket
+import time
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 import httpx
 
@@ -17,8 +16,12 @@ from blocks.numbering.providers.base import (
     ProgressCallback,
     ProviderFetchResult,
     RawNumberItem,
+    make_request_timeout,
     normalize_ru_phone,
+    redact_secrets,
     to_decimal_price,
+    validate_https_public_url,
+    validate_url_ssrf,
 )
 
 logger = logging.getLogger("oss.numbering.uis")
@@ -46,28 +49,6 @@ _AVAILABLE_CATEGORIES: tuple[str, ...] = ("usual", "bronze", "silver", "gold")
 
 # Owned/purchased numbers in `cleaning` (post-disconnect quarantine) are excluded.
 _EXCLUDED_PURCHASED_STATUSES: frozenset[str] = frozenset({"cleaning"})
-
-_FORBIDDEN_SSRF_HOSTNAMES: frozenset[str] = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "host.docker.internal",
-        "gateway.docker.internal",
-        "db",
-        "backend",
-        "web",
-        "worker",
-        "ftp",
-    }
-)
-_ZERO_NETWORK_V4 = ipaddress.ip_network("0.0.0.0/8")
-_CGNAT_NETWORK_V4 = ipaddress.ip_network("100.64.0.0/10")
-_NAT64_NETWORK_V6 = ipaddress.ip_network("64:ff9b::/96")
-_SITE_LOCAL_NETWORK_V6 = ipaddress.ip_network("fec0::/10")
 
 
 class UisConfigError(RuntimeError):
@@ -99,111 +80,25 @@ def _parse_bool(raw: str | None, *, default: bool = True) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _assert_allowed_ip(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    host_label: str,
-) -> None:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-
-    if (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-        or (
-            isinstance(ip, ipaddress.IPv4Address)
-            and (ip in _ZERO_NETWORK_V4 or ip in _CGNAT_NETWORK_V4)
-        )
-        or (
-            isinstance(ip, ipaddress.IPv6Address)
-            and (ip in _NAT64_NETWORK_V6 or ip in _SITE_LOCAL_NETWORK_V6)
-        )
-    ):
-        raise UisConfigError(
-            f"Адрес UIS Data API ({host_label}) указывает на запрещённый сетевой диапазон "
-            "(loopback / link-local / metadata / служебный адрес)."
-        )
-
-
 def normalize_uis_api_url(raw_url: str | None) -> str:
     """Normalize UIS Data API URL into `https://{host[:port]}/v2.0` (preserving explicit version path)."""
-    cleaned = (raw_url or "").strip() or UIS_DEFAULT_URL
-    if "://" not in cleaned:
-        cleaned = f"https://{cleaned}"
-
-    parsed = urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise UisConfigError(
-            "Некорректный URL UIS Data API: ожидается адрес вида https://dataapi.uiscom.ru/v2.0"
-        )
-    if parsed.username or parsed.password:
-        raise UisConfigError(
-            "Укажите API-ключ UIS (access_token) в отдельном поле настроек, а не внутри URL."
-        )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise UisConfigError("Некорректный порт в URL UIS Data API.") from exc
-
-    host_lower = parsed.hostname.lower().rstrip(".")
-    if not host_lower or host_lower in _FORBIDDEN_SSRF_HOSTNAMES:
-        raise UisConfigError(
-            f"Недопустимый хост UIS Data API ({parsed.hostname}): локальные и служебные адреса запрещены."
-        )
-    try:
-        ip_obj = ipaddress.ip_address(host_lower)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, parsed.hostname)
-
-    netloc = parsed.hostname
-    if ":" in netloc and not netloc.startswith("["):
-        netloc = f"[{netloc}]"
-    if port is not None:
-        netloc = f"{netloc}:{port}"
+    parsed, netloc = validate_https_public_url(
+        raw_url,
+        default_url=UIS_DEFAULT_URL,
+        label="UIS Data API",
+        credentials_hint="Укажите API-ключ UIS (access_token) в отдельном поле настроек, а не внутри URL.",
+        error_cls=UisConfigError,
+    )
 
     path = parsed.path.rstrip("/")
     if not path:
         path = "/v2.0"
 
-    return urlunsplit((scheme, netloc, path, "", ""))
+    return urlunsplit(("https", netloc, path, "", ""))
 
 
 async def _validate_resolved_host_ssrf(api_url: str) -> None:
-    parsed = urlsplit(api_url)
-    host = parsed.hostname
-    if not host:
-        raise UisConfigError("Не указан хост UIS Data API.")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None:
-        _assert_allowed_ip(ip_obj, host)
-        return
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    loop = asyncio.get_running_loop()
-    try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
-
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        _assert_allowed_ip(resolved_ip, f"{host} -> {raw_ip}")
+    await validate_url_ssrf(api_url, label="UIS Data API", error_cls=UisConfigError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +202,7 @@ class UisApiClient:
         self._client: httpx.AsyncClient | None = None
         self._req_seq = 0
         self.last_limits: dict[str, Any] | None = None
+        self._limits_recorded_at: float | None = None
 
     async def __aenter__(self) -> UisApiClient:
         await self.start()
@@ -343,6 +239,17 @@ class UisApiClient:
     def _update_limits(self, limits: Any) -> None:
         if isinstance(limits, Mapping) and limits:
             self.last_limits = dict(limits)
+            self._limits_recorded_at = time.monotonic()
+
+    def _mark_minute_window_waited(self) -> None:
+        if self.last_limits is None:
+            return
+        updated = dict(self.last_limits)
+        min_limit = _safe_int(updated.get("minute_limit"), 0)
+        updated["minute_remaining"] = min_limit if min_limit > 1 else 2
+        updated["minute_reset"] = 0
+        self.last_limits = updated
+        self._limits_recorded_at = time.monotonic()
 
     async def _sleep_if_minute_exhausted(self) -> None:
         if not self.last_limits or self._rate_limit_wait_cap <= 0:
@@ -350,9 +257,21 @@ class UisApiClient:
         min_rem = self.last_limits.get("minute_remaining")
         min_reset = self.last_limits.get("minute_reset")
         if min_rem is not None and _safe_int(min_rem, 10) <= 1:
-            wait_sec = min(max(0.5, float(_safe_int(min_reset, 5)) + 0.5), self._rate_limit_wait_cap)
-            logger.info("UIS minute limit nearly exhausted (%s left); waiting %.1fs", min_rem, wait_sec)
-            await asyncio.sleep(wait_sec)
+            elapsed = (
+                max(0.0, time.monotonic() - self._limits_recorded_at)
+                if self._limits_recorded_at is not None
+                else 0.0
+            )
+            raw_wait = float(_safe_int(min_reset, 5)) + 0.5 - elapsed
+            if raw_wait > 0:
+                wait_sec = min(raw_wait, self._rate_limit_wait_cap)
+                logger.info(
+                    "UIS minute limit nearly exhausted (%s left); waiting %.1fs",
+                    min_rem,
+                    wait_sec,
+                )
+                await asyncio.sleep(wait_sec)
+            self._mark_minute_window_waited()
 
     async def rpc_call(
         self,
@@ -393,22 +312,39 @@ class UisApiClient:
                 resp = await client.post(
                     self.config.api_url,
                     json=payload,
-                    timeout=timeout or self._timeout,
+                    timeout=make_request_timeout(timeout),
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < 2:
                     await asyncio.sleep(0.75 * (attempt + 1))
                     continue
-                raise UisApiError(f"Сетевая ошибка UIS Data API ({method_clean}): {exc}") from exc
+                safe_exc = redact_secrets(str(exc), self.config.access_token)
+                raise UisApiError(
+                    f"Сетевая ошибка UIS Data API ({method_clean}): {safe_exc}"
+                ) from None
+            except httpx.HTTPError as exc:
+                safe_exc = redact_secrets(str(exc), self.config.access_token)
+                raise UisApiError(
+                    f"Ошибка HTTP UIS Data API ({method_clean}): {safe_exc}"
+                ) from None
 
             if resp.status_code in (429, 502, 503, 504) and attempt < 2:
                 delay = 2.0 * (attempt + 1) if resp.status_code == 429 else 1.0 * (attempt + 1)
                 await asyncio.sleep(delay)
                 continue
 
+            if 300 <= resp.status_code < 400:
+                raise UisApiError(
+                    f"UIS Data API ({method_clean}) вернул HTTP {resp.status_code}: редиректы запрещены.",
+                    status_code=resp.status_code,
+                )
+
             if resp.status_code >= 400:
-                snippet = (resp.text or "").strip().replace("\n", " ")[:200]
+                snippet = redact_secrets(
+                    (resp.text or "").strip().replace("\n", " ")[:200],
+                    self.config.access_token,
+                )
                 raise UisApiError(
                     f"UIS Data API ({method_clean}) вернул HTTP {resp.status_code}: {snippet or 'ошибка сервера'}",
                     status_code=resp.status_code,
@@ -416,11 +352,11 @@ class UisApiClient:
 
             try:
                 body = resp.json()
-            except ValueError as exc:
+            except ValueError:
                 raise UisApiError(
                     f"Некорректный JSON-ответ от UIS Data API ({method_clean}).",
                     status_code=resp.status_code,
-                ) from exc
+                ) from None
 
             if not isinstance(body, Mapping):
                 raise UisApiError(
@@ -431,7 +367,10 @@ class UisApiClient:
             err_obj = body.get("error")
             if isinstance(err_obj, Mapping):
                 err_code = _safe_int(err_obj.get("code"), 0) or None
-                err_msg = str(err_obj.get("message") or "").strip()
+                err_msg = redact_secrets(
+                    str(err_obj.get("message") or "").strip(),
+                    self.config.access_token,
+                )
                 err_data = err_obj.get("data") if isinstance(err_obj.get("data"), Mapping) else {}
                 mnemonic = str(err_data.get("mnemonic") or "").strip() or None
                 field = str(err_data.get("field") or "").strip() or None
@@ -451,11 +390,16 @@ class UisApiClient:
                     reset_sec = _safe_int(err_limits.get("minute_reset") if err_limits else None, 5)
                     wait_sec = min(max(1.0, float(reset_sec) + 1.0), self._rate_limit_wait_cap)
                     logger.warning("UIS rate limit hit (-32029) on %s; waiting %.1fs", method_clean, wait_sec)
-                    await asyncio.sleep(wait_sec)
+                    if wait_sec > 0:
+                        await asyncio.sleep(wait_sec)
+                    self._mark_minute_window_waited()
                     continue
 
                 raise UisApiError(
-                    _format_uis_rpc_error(method_clean, err_code, err_msg, mnemonic, field),
+                    redact_secrets(
+                        _format_uis_rpc_error(method_clean, err_code, err_msg, mnemonic, field),
+                        self.config.access_token,
+                    ),
                     code=err_code,
                     mnemonic=mnemonic,
                     limits=err_limits,
@@ -478,7 +422,8 @@ class UisApiClient:
 
             return dict(result)
 
-        raise UisApiError(f"Не удалось выполнить запрос {method_clean}: {last_exc}")
+        safe_last = redact_secrets(str(last_exc), self.config.access_token)
+        raise UisApiError(f"Не удалось выполнить запрос {method_clean}: {safe_last}") from None
 
     async def get_account(self) -> dict[str, Any]:
         result = await self.rpc_call("get.account")
@@ -696,7 +641,7 @@ class UisProvider:
                 ),
                 "; ".join(parts),
             )
-        except Exception:
+        except BaseException:
             await client.close()
             raise
 
@@ -980,8 +925,9 @@ async def check_uis_connection(
     except (UisConfigError, UisApiError) as exc:
         return ConnectionTestResult(ok=False, message=str(exc))
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Unexpected error during UIS connection check")
+        safe_exc = redact_secrets(str(exc), config.access_token)
+        logger.error("Unexpected error during UIS connection check: %s", safe_exc)
         return ConnectionTestResult(
             ok=False,
-            message=f"Неожиданная ошибка при проверке UIS Data API: {exc}",
+            message=f"Неожиданная ошибка при проверке UIS Data API: {safe_exc}",
         )
