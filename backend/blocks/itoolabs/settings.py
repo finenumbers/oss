@@ -12,7 +12,7 @@ ITOOLABS_SETTINGS = GroupSettingsSpec(
         "Параметры подключения и авторизации системного оператора к OPERATOR's REST API "
         "платформы ВАТС iTooLabs (/sys/boss/v1/*, используется строго в режиме чтения)."
     ),
-    group_order=25,
+    group_order=28,
     fields=(
         SettingFieldSpec(
             key="itoolabs_api_url",

@@ -78,6 +78,18 @@ export const CollapseIcon: React.FC<IconProps & { collapsed: boolean }> = ({
   </svg>
 );
 
+export const ChevronDownIcon: React.FC<IconProps> = ({ size = 11, className }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M4 6l4 4 4-4"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 export const GearIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
     <path

@@ -528,7 +528,7 @@ async def test_itoolabs_discovery_settings_collectors_query_and_xlsx(itoolabs_cl
     catalog = (await client.get("/api/blocks")).json()
     group_ids = [g["id"] for g in catalog["groups"]]
     assert group_ids.index("smg_cdr") == group_ids.index("rtu_cdr") + 1
-    assert group_ids.index("itoolabs") == group_ids.index("smg_cdr") + 1
+    assert group_ids.index("itoolabs") == group_ids.index("numbering") + 1
     itoolabs_blocks = [b for b in catalog["blocks"] if b["group_id"] == "itoolabs"]
     assert [b["id"] for b in itoolabs_blocks] == ["itoolabs_domains", "itoolabs_numbers"]
     assert [b["title"] for b in itoolabs_blocks] == ["Домены ВАТС", "Номера ВАТС"]

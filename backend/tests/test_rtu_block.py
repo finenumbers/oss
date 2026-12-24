@@ -323,8 +323,8 @@ async def test_rtu_group_listed_in_catalog_and_exposes_mtt_22_settings(
         "rtu",
         "rtu_cdr",
         "smg_cdr",
-        "itoolabs",
         "numbering",
+        "itoolabs",
         "directories",
         "variables",
     ]

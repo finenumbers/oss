@@ -702,9 +702,11 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
 
     groups = payload["groups"]
     group_ids = [g["id"] for g in groups]
+    assert "smg_cdr" in group_ids
     assert "itoolabs" in group_ids
     assert NUMBERING_GROUP_ID in group_ids
-    assert group_ids.index(NUMBERING_GROUP_ID) == group_ids.index("itoolabs") + 1
+    assert group_ids.index(NUMBERING_GROUP_ID) == group_ids.index("smg_cdr") + 1
+    assert group_ids.index("itoolabs") == group_ids.index(NUMBERING_GROUP_ID) + 1
 
     expected_free_labels = [
         "Источник",

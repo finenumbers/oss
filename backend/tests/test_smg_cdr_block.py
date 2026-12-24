@@ -545,11 +545,11 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
             )
             assert relkind == "p"
 
-    # 1. Catalog placement: Трафик SMG right after Трафик РТУ and before iTooLabs
+    # 1. Catalog placement: Трафик SMG right after Трафик РТУ and before Нумерация
     catalog = (await client.get("/api/blocks")).json()
     group_ids = [g["id"] for g in catalog["groups"]]
     assert group_ids.index("smg_cdr") == group_ids.index("rtu_cdr") + 1
-    assert group_ids.index("itoolabs") == group_ids.index("smg_cdr") + 1
+    assert group_ids.index("numbering") == group_ids.index("smg_cdr") + 1
     smg_blocks = [b for b in catalog["blocks"] if b["group_id"] == "smg_cdr"]
     assert [b["id"] for b in smg_blocks] == [SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID]
     assert [b["title"] for b in smg_blocks] == ["Детализация", "Сырые данные"]

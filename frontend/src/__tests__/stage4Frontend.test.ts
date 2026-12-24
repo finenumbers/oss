@@ -9,6 +9,12 @@ import {
 } from '../components/DataTable';
 import { normalizeIpOrCidr } from '../components/IpLookupInput';
 import { applyPhoneMaskPaste, normalizePhoneMask } from '../components/PhoneMaskInput';
+import {
+  DEFAULT_COLLAPSED_GROUPS,
+  parseCollapsedGroups,
+  serializeCollapsedGroups,
+  toggleCollapsedGroup,
+} from '../components/Sidebar';
 import { findHighlightRanges, renderHighlightedText } from '../utils/highlightSearch';
 
 describe('DataTable fixed-20px virtualization', () => {
@@ -296,6 +302,51 @@ describe('CSS tokens and Stage 4 styling invariants', () => {
     expect(appCss).toContain('.oss-toolbar-toggle.tone-warning.is-active');
     expect(appCss).toContain('.oss-toggle-badge.tone-warning');
     expect(appCss).toContain('.oss-chip-text');
+    expect(appCss).toContain('.oss-nav-group-toggle');
+    expect(appCss).toContain('.oss-nav-group-items.is-collapsed');
     expect(appCss).not.toContain('var(--danger)');
+  });
+});
+
+describe('Sidebar collapsible group state helpers', () => {
+  it('defaults to collapsing iTooLabs, directories, and variables, and preserves explicit overrides', () => {
+    expect(Array.from(DEFAULT_COLLAPSED_GROUPS)).toEqual([
+      'itoolabs',
+      'directories',
+      'variables',
+    ]);
+    expect(Array.from(parseCollapsedGroups(null))).toEqual([
+      'itoolabs',
+      'directories',
+      'variables',
+    ]);
+    expect(Array.from(parseCollapsedGroups('not-json'))).toEqual([
+      'itoolabs',
+      'directories',
+      'variables',
+    ]);
+    expect(Array.from(parseCollapsedGroups('{"a":1}'))).toEqual([
+      'itoolabs',
+      'directories',
+      'variables',
+    ]);
+    // Explicit empty array means user expanded all groups
+    expect(Array.from(parseCollapsedGroups('[]'))).toEqual([]);
+    expect(Array.from(parseCollapsedGroups('["numbering", "", 42, "rtu"]'))).toEqual([
+      'numbering',
+      'rtu',
+    ]);
+
+    const initial = new Set<string>();
+    const afterCollapse = toggleCollapsedGroup(initial, 'numbering');
+    expect(initial.size).toBe(0);
+    expect(afterCollapse.has('numbering')).toBe(true);
+
+    const afterSecond = toggleCollapsedGroup(afterCollapse, 'directories');
+    expect(serializeCollapsedGroups(afterSecond)).toBe('["directories","numbering"]');
+
+    const afterExpand = toggleCollapsedGroup(afterSecond, 'numbering');
+    expect(afterExpand.has('numbering')).toBe(false);
+    expect(afterExpand.has('directories')).toBe(true);
   });
 });
