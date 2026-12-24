@@ -490,17 +490,17 @@ class UisApiClient:
         return {}
 
 
-def _parse_available_item(row: Mapping[str, Any]) -> tuple[str | None, RawNumberItem | None]:
+def _parse_available_item(row: Mapping[str, Any]) -> RawNumberItem | None:
     raw_phone = str(row.get("phone_number") or "").strip()
     if not raw_phone:
-        return None, None
+        return None
     full_number = normalize_ru_phone(None, raw_phone)
     if not full_number:
-        return raw_phone, None
+        return None
     purchase_price = to_decimal_price(row.get("onetime_payment"))
     # Strictly use monthly_charge as recurring monthly fee (do not substitute min_charge).
     monthly_fee = to_decimal_price(row.get("monthly_charge"))
-    return raw_phone, RawNumberItem(
+    return RawNumberItem(
         full_number=full_number,
         purchase_price=purchase_price,
         monthly_fee=monthly_fee,
@@ -706,18 +706,16 @@ class UisProvider:
         on_progress: ProgressCallback,
     ) -> ProviderFetchResult:
         items_by_number: dict[str, RawNumberItem] = {}
-        last_raw_phone: str | None = None
 
         def _collect(rows: list[Mapping[str, Any]]) -> None:
-            nonlocal last_raw_phone
             for r in rows:
-                raw_phone, item = _parse_available_item(r)
-                if raw_phone:
-                    last_raw_phone = raw_phone
+                item = _parse_available_item(r)
                 if item is not None:
                     items_by_number[item.full_number] = item
 
-        # Step 1: Fetch page 1 sorted by phone_number ASC so we can keyset-paginate past offset=100,000
+        # Step 1: Fetch page 1 sorted by phone_number ASC for deterministic offset pagination.
+        # Note: live UIS Data API v2.0 rejects `phone_number > cursor` filters with -32602,
+        # so we paginate directly by offset (and shard by category if total exceeds _MAX_OFFSET).
         sort_spec = [{"field": "phone_number", "order": "asc"}]
         sort_supported = True
         try:
@@ -759,77 +757,18 @@ class UisProvider:
                     f"Свободные UIS: получено {loaded_raw}",
                 )
 
-        strategy = "keyset"
+        strategy = "offset"
         need_more = bool(first_rows) and (
             (total_items > 0 and loaded_raw < total_items)
             or (total_items <= 0 and len(first_rows) >= eff_limit)
         )
 
-        # Step 2: Primary strategy — keyset pagination (`phone_number > last_raw_phone`, offset=0)
-        keyset_fallback = not sort_supported or not last_raw_phone
-        if need_more and not keyset_fallback:
-            page_num = 2
-            prev_cursor: str | None = None
-            while page_num <= _MAX_PAGES_SAFETY:
-                if not last_raw_phone or last_raw_phone == prev_cursor:
-                    break
-                prev_cursor = last_raw_phone
-                params = {
-                    "limit": eff_limit,
-                    "offset": 0,
-                    "sort": sort_spec,
-                    "filter": {
-                        "field": "phone_number",
-                        "operator": ">",
-                        "value": last_raw_phone,
-                    },
-                }
-                try:
-                    result = await session.client.rpc_call("get.available_virtual_numbers", params)
-                except UisApiError as exc:
-                    if exc.code == -32602:
-                        logger.info(
-                            "UIS get.available_virtual_numbers rejected keyset filter (%s); falling back to offset pagination",
-                            exc.mnemonic or exc.code,
-                        )
-                        keyset_fallback = True
-                        break
-                    raise
-
-                raw_data = result.get("data")
-                rows = [r for r in raw_data if isinstance(r, Mapping)] if isinstance(raw_data, list) else []
-                if not rows:
-                    break
-
-                _collect(rows)
-                loaded_raw += len(rows)
-
-                if on_progress is not None:
-                    if total_items > 0:
-                        pct = min(99, int(round((loaded_raw / max(1, total_items)) * 100)))
-                        total_pages = max(1, math.ceil(total_items / max(1, eff_limit)))
-                        await on_progress(
-                            f"{pct}% (стр. {page_num}/{total_pages})",
-                            loaded_raw,
-                            f"Свободные UIS: получено {loaded_raw} из {total_items} (по {eff_limit}/стр.)",
-                        )
-                    else:
-                        await on_progress(
-                            f"стр. {page_num}",
-                            loaded_raw,
-                            f"Свободные UIS: получено {loaded_raw}",
-                        )
-
-                if len(rows) < eff_limit:
-                    break
-                page_num += 1
-
-        # Step 3: Fallback if keyset filter is unsupported by the server
-        if need_more and keyset_fallback:
+        # Step 2: Offset pagination (up to _MAX_OFFSET), or category sharding when showcase exceeds limit.
+        if need_more:
             base_params = {"sort": sort_spec} if sort_supported else None
-            if total_items <= 0 or total_items <= _MAX_OFFSET + eff_limit:
-                strategy = "offset"
-                await _fetch_offset_pages(
+            use_category_shards = total_items > _MAX_OFFSET + eff_limit
+            if not use_category_shards:
+                _, hit_cap = await _fetch_offset_pages(
                     session.client,
                     "get.available_virtual_numbers",
                     eff_limit=eff_limit,
@@ -841,7 +780,10 @@ class UisProvider:
                     stage_label="Свободные UIS",
                     initial_loaded=loaded_raw,
                 )
-            else:
+                if hit_cap:
+                    use_category_shards = True
+
+            if use_category_shards:
                 # Shard by category to stay under UIS offset<=100,000 limit
                 strategy = "category-shards"
                 for cat in _AVAILABLE_CATEGORIES:
@@ -850,21 +792,32 @@ class UisProvider:
                     }
                     if sort_supported:
                         shard_params["sort"] = sort_spec
-                    shard_first, shard_total, shard_limit = await _fetch_first_page_adaptive(
-                        session.client,
+                    shard_res = await session.client.rpc_call(
                         "get.available_virtual_numbers",
-                        base_params=shard_params,
+                        {**shard_params, "limit": eff_limit, "offset": 0},
                     )
+                    raw_shard_data = shard_res.get("data")
+                    shard_first = (
+                        [r for r in raw_shard_data if isinstance(r, Mapping)]
+                        if isinstance(raw_shard_data, list)
+                        else []
+                    )
+                    shard_meta = (
+                        shard_res.get("metadata")
+                        if isinstance(shard_res.get("metadata"), Mapping)
+                        else {}
+                    )
+                    shard_total = _safe_int(shard_meta.get("total_items"), 0)
                     _collect(shard_first)
                     if shard_first and (
                         (shard_total > 0 and len(shard_first) < shard_total)
-                        or (shard_total <= 0 and len(shard_first) >= shard_limit)
+                        or (shard_total <= 0 and len(shard_first) >= eff_limit)
                     ):
                         await _fetch_offset_pages(
                             session.client,
                             "get.available_virtual_numbers",
-                            eff_limit=shard_limit,
-                            start_offset=shard_limit,
+                            eff_limit=eff_limit,
+                            start_offset=eff_limit,
                             total_items=shard_total,
                             base_params=shard_params,
                             on_rows=_collect,

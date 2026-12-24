@@ -1100,11 +1100,11 @@ async def test_uis_connection_check_success_and_errors() -> None:
 
 
 @pytest.mark.asyncio
-async def test_uis_provider_keyset_pagination_rate_limit_and_status_filter() -> None:
+async def test_uis_provider_offset_pagination_rate_limit_and_status_filter() -> None:
     transport, seen = _make_mock_uis_transport(
         reject_limit_over=500,
         rate_limit_once=True,
-        extra_available_count=1100,  # total = 1102 -> 3 pages at limit=500 via keyset cursor
+        extra_available_count=1100,  # total = 1102 -> 3 pages at limit=500 via offset
     )
     provider = UisProvider(transport=transport, rate_limit_wait_cap=0.01)
 
@@ -1129,17 +1129,22 @@ async def test_uis_provider_keyset_pagination_rate_limit_and_status_filter() -> 
         # Strictly monthly_charge (0.00), must NOT substitute min_charge (900)
         assert by_num["79017770000"].purchase_price == Decimal("300.00")
         assert by_num["79017770000"].monthly_fee == Decimal("0.00")
-        assert "keyset" in free_res.details
+        assert "offset" in free_res.details
 
-        # Verify keyset pagination always kept offset=0 and used phone_number > cursor
+        # Verify direct offset pagination with NO wasted keyset (`phone_number >`) probe request
         avail_calls = [c for c in seen if c["method"] == "get.available_virtual_numbers"]
-        assert all(c["params"].get("offset", 0) == 0 for c in avail_calls)
-        assert any(
+        assert not any(
             isinstance(c["params"].get("filter"), dict)
             and c["params"]["filter"].get("field") == "phone_number"
             and c["params"]["filter"].get("operator") == ">"
             for c in avail_calls
         )
+        ok_offsets = [
+            c["params"].get("offset", 0)
+            for c in avail_calls
+            if c["params"].get("limit") == 500
+        ]
+        assert ok_offsets == [0, 500, 1000]
 
         purch_res = await provider.fetch_purchased_numbers(session, _noop_progress)
         p_by_num = {it.full_number: it for it in purch_res.items}
@@ -1156,11 +1161,13 @@ async def test_uis_provider_keyset_pagination_rate_limit_and_status_filter() -> 
 
 
 @pytest.mark.asyncio
-async def test_uis_provider_offset_fallback_when_keyset_filter_rejected() -> None:
-    transport, _seen = _make_mock_uis_transport(
+async def test_uis_provider_category_shards_when_total_exceeds_offset_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("blocks.numbering.providers.uis._MAX_OFFSET", 500)
+    transport, seen = _make_mock_uis_transport(
         reject_limit_over=500,
-        reject_keyset_filter=True,
-        extra_available_count=650,  # total = 652 -> 2 pages via offset fallback
+        extra_available_count=1100,  # total = 1102 > _MAX_OFFSET (500) + eff_limit (500)
     )
     provider = UisProvider(transport=transport, rate_limit_wait_cap=0.01)
 
@@ -1176,8 +1183,19 @@ async def test_uis_provider_offset_fallback_when_keyset_filter_rejected() -> Non
     )
     try:
         free_res = await provider.fetch_free_numbers(session, _noop_progress)
-        assert len(free_res.items) == 652
-        assert "offset" in free_res.details
+        assert "category-shards" in free_res.details
+        # In the synthetic dataset, 1 item is 'gold' and 1101 are 'usual' (1000 reachable at _MAX_OFFSET=500, limit=500).
+        # Verify shards were queried cleanly with category filters and never exceeded _MAX_OFFSET.
+        avail_calls = [c for c in seen if c["method"] == "get.available_virtual_numbers"]
+        assert all(int(c["params"].get("offset", 0)) <= 500 for c in avail_calls)
+        shard_cats = {
+            c["params"]["filter"]["value"]
+            for c in avail_calls
+            if isinstance(c["params"].get("filter"), dict)
+            and c["params"]["filter"].get("field") == "category"
+        }
+        assert shard_cats == {"usual", "bronze", "silver", "gold"}
+        assert "74951112233" in {it.full_number for it in free_res.items}
     finally:
         await provider.close_session(session)
 
