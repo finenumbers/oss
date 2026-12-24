@@ -24,8 +24,10 @@ from blocks.numbering.config import (
     VIEW_SYNC_STAGES,
 )
 from blocks.numbering.enrichment import (
+    MISSING_RTU_CLIENT_LABEL,
     match_mintsifry_ranges_sweep,
     reenrich_numbering_table,
+    refresh_purchased_clients_from_rtu,
     replace_provider_numbers_in_db,
 )
 from blocks.numbering.providers.base import RawNumberItem, normalize_ru_phone, to_decimal_price
@@ -96,8 +98,11 @@ from blocks.numbering.providers.uis import (
 from blocks.numbering.sync_service import (
     enqueue_numbering_reenrich_if_nonempty,
     reenrich_all_numbering_tables,
+    refresh_purchased_clients_and_notify,
     run_numbering_sync,
+    startup_refresh_purchased_clients,
 )
+from blocks.rtu.equipment_collector import load_rtu_equipment_into_db_with_status
 from tests.conftest import bypass_auth_for_test
 
 
@@ -669,7 +674,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
     assert NUMBERING_GROUP_ID in group_ids
     assert group_ids.index(NUMBERING_GROUP_ID) == group_ids.index("itoolabs") + 1
 
-    expected_labels = [
+    expected_free_labels = [
         "Источник",
         "Город",
         "Регион",
@@ -684,7 +689,26 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "Оператор связи",
         "География",
     ]
-    for bid in (NUMBERING_FREE_BLOCK_ID, NUMBERING_PURCHASED_BLOCK_ID):
+    expected_purchased_labels = [
+        "Источник",
+        "Город",
+        "Регион",
+        "ABC",
+        "Номер",
+        "Клиент",
+        "Покупка",
+        "Абонплата",
+        "Маска",
+        "Тип",
+        "Продажа",
+        "Премиум",
+        "Оператор связи",
+        "География",
+    ]
+    for bid, expected_labels in (
+        (NUMBERING_FREE_BLOCK_ID, expected_free_labels),
+        (NUMBERING_PURCHASED_BLOCK_ID, expected_purchased_labels),
+    ):
         meta_resp = await client.get(f"/api/blocks/{bid}/meta")
         assert meta_resp.status_code == 200
         meta_body = meta_resp.json()
@@ -698,6 +722,16 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
             "sync_provider_exolve",
             "sync_provider_sipout",
         ]
+        if bid == NUMBERING_PURCHASED_BLOCK_ID:
+            assert meta_body["row_highlights"] == [
+                {
+                    "column": "client",
+                    "equals": MISSING_RTU_CLIENT_LABEL,
+                    "tone": "critical",
+                }
+            ]
+        else:
+            assert meta_body["row_highlights"] == []
 
     sync_meta_resp = await client.get(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/meta")
     assert sync_meta_resp.status_code == 200
@@ -3064,3 +3098,229 @@ async def test_numbering_free_drops_unlisted_mintsifry_operators_and_sets_mobile
     )
     assert empty_nr_stats["saved"] == 1
     assert empty_nr_stats["dropped_no_operator"] == 0
+
+
+@pytest.mark.asyncio
+async def test_numbering_purchased_client_from_rtu_and_critical_highlight(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    """Verify `Клиент` enrichment in `purchased_numbers` from RTU `description`,
+    `"Отсутствует в РТУ"` fallback + `critical` highlight, and automatic RTU post-sync updates.
+    """
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    async with pool.acquire() as conn:
+        saved_eq = await conn.fetch("SELECT * FROM block_rtu.equipment ORDER BY id ASC")
+        saved_groups = await conn.fetch("SELECT * FROM block_rtu.incoming_groups ORDER BY id ASC")
+
+    def _make_eq_record(
+        eq_id: int,
+        *,
+        enabled: bool,
+        name: str,
+        description: str | None,
+        eq_type_code: int,
+        endpoint_number: str | None,
+    ) -> tuple[Any, ...]:
+        return (
+            eq_id,
+            enabled,
+            name,
+            description,
+            eq_type_code,
+            "Оконечное оборудование" if eq_type_code == 6 else "Шлюз",
+            endpoint_number,
+            True,
+            True,
+            1,
+            "SIP",
+            False,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+
+    try:
+        # 1. Empty block_rtu.equipment -> client stays NULL (do not falsely paint rows red)
+        async with pool.acquire() as conn:
+            await conn.execute("TRUNCATE block_rtu.equipment")
+            await conn.execute("TRUNCATE block_rtu.incoming_groups")
+
+        items = [
+            RawNumberItem("74951110001", Decimal("100.00"), Decimal("200.00")),
+            RawNumberItem("74951110002", Decimal("100.00"), Decimal("200.00")),
+            RawNumberItem("74951110003", Decimal("100.00"), Decimal("200.00")),
+            RawNumberItem("74951110004", Decimal("100.00"), Decimal("200.00")),
+            RawNumberItem("74951110005", Decimal("100.00"), Decimal("200.00")),
+            RawNumberItem("74951110006", Decimal("100.00"), Decimal("200.00")),
+        ]
+        await replace_provider_numbers_in_db(
+            pool,
+            table_name="purchased_numbers",
+            source_label="SipOut",
+            items=items,
+        )
+        empty_rtu_resp = await client.post(f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows", json={})
+        assert empty_rtu_resp.status_code == 200
+        assert all(row["client"] is None for row in empty_rtu_resp.json()["rows"])
+
+        # 2. Populate RTU equipment covering active, duplicate (active beats disabled),
+        # disabled-only, blank description, gateway (type=1 ignored), and missing number.
+        initial_eq = [
+            _make_eq_record(
+                101,
+                enabled=True,
+                name="term-active",
+                description="ООО Альфа Тест",
+                eq_type_code=6,
+                endpoint_number="74951110001",
+            ),
+            _make_eq_record(
+                102,
+                enabled=False,
+                name="term-dup-disabled",
+                description="Старый выключенный клиент",
+                eq_type_code=6,
+                endpoint_number="74951110002",
+            ),
+            _make_eq_record(
+                103,
+                enabled=True,
+                name="term-dup-active",
+                description="Актуальный активный клиент",
+                eq_type_code=6,
+                endpoint_number="74951110002",
+            ),
+            _make_eq_record(
+                104,
+                enabled=False,
+                name="term-only-disabled",
+                description="Выключенный клиент",
+                eq_type_code=6,
+                endpoint_number="74951110003",
+            ),
+            _make_eq_record(
+                105,
+                enabled=True,
+                name="term-blank-desc",
+                description="   ",
+                eq_type_code=6,
+                endpoint_number="74951110004",
+            ),
+            _make_eq_record(
+                106,
+                enabled=True,
+                name="gw-ignored",
+                description="Шлюз не должен подтягиваться",
+                eq_type_code=1,
+                endpoint_number="74951110005",
+            ),
+        ]
+        # Loading RTU equipment triggers post-sync update of purchased_numbers.client automatically
+        loaded_cnt, changed = await load_rtu_equipment_into_db_with_status(
+            pool,
+            incoming_group_records=[],
+            equipment_records=initial_eq,
+        )
+        assert loaded_cnt == 6
+        assert changed is True
+
+        resp = await client.post(f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows", json={})
+        assert resp.status_code == 200
+        by_full = {r["sort_key"].rsplit("|", 1)[-1]: r for r in resp.json()["rows"]}
+        assert by_full["74951110001"]["client"] == "ООО Альфа Тест"
+        assert by_full["74951110002"]["client"] == "Актуальный активный клиент"
+        assert by_full["74951110003"]["client"] == "Выключенный клиент"
+        assert by_full["74951110004"]["client"] == MISSING_RTU_CLIENT_LABEL
+        assert by_full["74951110005"]["client"] == MISSING_RTU_CLIENT_LABEL
+        assert by_full["74951110006"]["client"] == MISSING_RTU_CLIENT_LABEL
+
+        # Filter by `client == MISSING_RTU_CLIENT_LABEL` returns exact 3 rows
+        filtered = await client.post(
+            f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows",
+            json={"filters": {"client": {"values": [MISSING_RTU_CLIENT_LABEL]}}},
+        )
+        assert filtered.status_code == 200
+        assert {
+            r["sort_key"].rsplit("|", 1)[-1] for r in filtered.json()["rows"]
+        } == {"74951110004", "74951110005", "74951110006"}
+
+        # 3. Fresh replace_provider_numbers_in_db and reenrich_numbering_table keep identical client resolution
+        await replace_provider_numbers_in_db(
+            pool,
+            table_name="purchased_numbers",
+            source_label="SipOut",
+            items=items,
+        )
+        await reenrich_numbering_table(pool, table_name="purchased_numbers")
+        resp2 = await client.post(f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows", json={})
+        by_full2 = {r["sort_key"].rsplit("|", 1)[-1]: r for r in resp2.json()["rows"]}
+        assert by_full2["74951110001"]["client"] == "ООО Альфа Тест"
+        assert by_full2["74951110006"]["client"] == MISSING_RTU_CLIENT_LABEL
+
+        # 4. Startup hook is a no-op when already in sync, and backfills if stale
+        assert await startup_refresh_purchased_clients(pool) is None
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE block_numbering.purchased_numbers SET client = NULL")
+        assert await startup_refresh_purchased_clients(pool) == 6
+        assert await startup_refresh_purchased_clients(pool) is None
+
+        # 5. Updating RTU equipment adds client for 74951110006 and marks removed 74951110001 as missing
+        updated_eq = [
+            _make_eq_record(
+                106,
+                enabled=True,
+                name="term-new-client",
+                description="ООО Бета Тест",
+                eq_type_code=6,
+                endpoint_number="74951110006",
+            ),
+        ]
+        await load_rtu_equipment_into_db_with_status(
+            pool,
+            incoming_group_records=[],
+            equipment_records=updated_eq,
+        )
+        resp3 = await client.post(f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows", json={})
+        by_full3 = {r["sort_key"].rsplit("|", 1)[-1]: r for r in resp3.json()["rows"]}
+        assert by_full3["74951110006"]["client"] == "ООО Бета Тест"
+        assert by_full3["74951110001"]["client"] == MISSING_RTU_CLIENT_LABEL
+
+        # 6. Direct refresh helper reports 0 updates when already synced
+        stats_noop = await refresh_purchased_clients_from_rtu(pool)
+        assert stats_noop == {"total": 6, "updated": 0}
+        notify_noop = await refresh_purchased_clients_and_notify(pool)
+        assert notify_noop == {"total": 6, "updated": 0}
+    finally:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("TRUNCATE block_rtu.equipment")
+                await conn.execute("TRUNCATE block_rtu.incoming_groups")
+                if saved_groups:
+                    cols = list(saved_groups[0].keys())
+                    await conn.copy_records_to_table(
+                        "incoming_groups",
+                        schema_name="block_rtu",
+                        records=[tuple(r[c] for c in cols) for r in saved_groups],
+                        columns=cols,
+                    )
+                if saved_eq:
+                    cols = list(saved_eq[0].keys())
+                    await conn.copy_records_to_table(
+                        "equipment",
+                        schema_name="block_rtu",
+                        records=[tuple(r[c] for c in cols) for r in saved_eq],
+                        columns=cols,
+                    )

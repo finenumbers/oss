@@ -30,6 +30,8 @@ _COPY_BATCH_SIZE = 50_000
 
 _ALLOWED_TABLES: frozenset[str] = frozenset({"free_numbers", "purchased_numbers"})
 
+MISSING_RTU_CLIENT_LABEL = "Отсутствует в РТУ"
+
 _COPY_COLUMNS: tuple[str, ...] = (
     "sort_key",
     "source",
@@ -48,9 +50,12 @@ _COPY_COLUMNS: tuple[str, ...] = (
     "geography",
 )
 
+_PURCHASED_COPY_COLUMNS: tuple[str, ...] = _COPY_COLUMNS + ("client",)
+
 _OPERATOR_COL_IDX = _COPY_COLUMNS.index("operator")
 _SOURCE_COL_IDX = _COPY_COLUMNS.index("source")
 _COPY_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _COPY_COLUMNS)
+_PURCHASED_COPY_COLUMNS_SQL = ", ".join(f'"{c}"' for c in _PURCHASED_COPY_COLUMNS)
 
 
 def match_mintsifry_ranges_sweep(
@@ -202,6 +207,75 @@ async def _load_reference_indexes(
     return build_tariff_prefix_index(tariff_rows), build_masks_index(mask_rows), nr_by_n10, mintsifry_has_rows
 
 
+async def _load_rtu_clients_lookup(
+    conn: asyncpg.Connection,
+    full_numbers: Sequence[str],
+) -> tuple[dict[str, str], bool]:
+    """Load `{endpoint_number: description}` from `block_rtu.equipment` (type=6) and whether RTU has terminal rows."""
+    has_rtu = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
+    if not has_rtu:
+        return {}, False
+
+    rtu_has_rows = bool(
+        await conn.fetchval(
+            """
+            SELECT EXISTS(
+                SELECT 1
+                FROM block_rtu.equipment
+                WHERE equipment_type_code = 6
+                  AND endpoint_number IS NOT NULL
+                  AND BTRIM(endpoint_number) <> ''
+                LIMIT 1
+            )
+            """
+        )
+    )
+    if not rtu_has_rows or not full_numbers:
+        return {}, rtu_has_rows
+
+    unique_nums = sorted({num.strip() for num in full_numbers if num and num.strip()})
+    if not unique_nums:
+        return {}, rtu_has_rows
+
+    rows = await conn.fetch(
+        """
+        SELECT DISTINCT ON (BTRIM(endpoint_number))
+            BTRIM(endpoint_number) AS full_number,
+            NULLIF(BTRIM(description), '') AS client
+        FROM block_rtu.equipment
+        WHERE equipment_type_code = 6
+          AND endpoint_number IS NOT NULL
+          AND BTRIM(endpoint_number) = ANY($1::text[])
+        ORDER BY
+            BTRIM(endpoint_number) ASC,
+            enabled DESC,
+            (NULLIF(BTRIM(description), '') IS NOT NULL) DESC,
+            id ASC
+        """,
+        unique_nums,
+    )
+    clients_by_number: dict[str, str] = {}
+    for r in rows:
+        desc = (r["client"] or "").strip()
+        if desc:
+            clients_by_number[str(r["full_number"])] = desc
+    return clients_by_number, True
+
+
+def resolve_purchased_client(
+    full_number: str,
+    rtu_clients: Mapping[str, str],
+    rtu_has_rows: bool,
+) -> str | None:
+    """Resolve `Клиент` for a purchased number from RTU equipment descriptions."""
+    client = rtu_clients.get(full_number)
+    if client:
+        return client
+    if rtu_has_rows:
+        return MISSING_RTU_CLIENT_LABEL
+    return None
+
+
 def enrich_single_number(
     *,
     source: str,
@@ -309,6 +383,17 @@ async def replace_provider_numbers_in_db(
             on_progress=on_progress,
         )
 
+        is_purchased = table_name == "purchased_numbers"
+        rtu_clients: dict[str, str] = {}
+        rtu_has_rows = False
+        if is_purchased:
+            rtu_clients, rtu_has_rows = await _load_rtu_clients_lookup(
+                conn,
+                [it.full_number for it in unique_items],
+            )
+        copy_columns = _PURCHASED_COPY_COLUMNS if is_purchased else _COPY_COLUMNS
+        copy_columns_sql = _PURCHASED_COPY_COLUMNS_SQL if is_purchased else _COPY_COLUMNS_SQL
+
         drop_missing_operator = table_name == "free_numbers" and mintsifry_has_rows
         if table_name == "free_numbers" and not mintsifry_has_rows and unique_items:
             logger.warning(
@@ -335,6 +420,8 @@ async def replace_provider_numbers_in_db(
                 if drop_missing_operator and not rec[_OPERATOR_COL_IDX]:
                     dropped_no_operator += 1
                     continue
+                if is_purchased:
+                    rec = rec + (resolve_purchased_client(it.full_number, rtu_clients, rtu_has_rows),)
                 records.append(rec)
             done = min(start + len(chunk), total_items)
             if on_progress is not None:
@@ -362,7 +449,7 @@ async def replace_provider_numbers_in_db(
                 await conn.execute(
                     f"""
                     CREATE TEMP TABLE _numbering_stage ON COMMIT DROP AS
-                    SELECT {_COPY_COLUMNS_SQL}
+                    SELECT {copy_columns_sql}
                     FROM {NUMBERING_SCHEMA}.{table_name}
                     WHERE FALSE
                     """
@@ -372,12 +459,13 @@ async def replace_provider_numbers_in_db(
                     await conn.copy_records_to_table(
                         "_numbering_stage",
                         records=batch,
-                        columns=_COPY_COLUMNS,
+                        columns=copy_columns,
                     )
+                client_update_sql = ",\n                        client = EXCLUDED.client" if is_purchased else ""
                 await conn.execute(
                     f"""
-                    INSERT INTO {NUMBERING_SCHEMA}.{table_name} ({_COPY_COLUMNS_SQL})
-                    SELECT {_COPY_COLUMNS_SQL}
+                    INSERT INTO {NUMBERING_SCHEMA}.{table_name} ({copy_columns_sql})
+                    SELECT {copy_columns_sql}
                     FROM _numbering_stage
                     ON CONFLICT (sort_key) DO UPDATE SET
                         city = EXCLUDED.city,
@@ -391,7 +479,7 @@ async def replace_provider_numbers_in_db(
                         sale_price = EXCLUDED.sale_price,
                         premium_price = EXCLUDED.premium_price,
                         operator = EXCLUDED.operator,
-                        geography = EXCLUDED.geography
+                        geography = EXCLUDED.geography{client_update_sql}
                     """
                 )
             total = int(
@@ -448,6 +536,16 @@ async def reenrich_numbering_table(
             on_progress=on_progress,
         )
 
+        is_purchased = table_name == "purchased_numbers"
+        rtu_clients: dict[str, str] = {}
+        rtu_has_rows = False
+        if is_purchased:
+            rtu_clients, rtu_has_rows = await _load_rtu_clients_lookup(
+                conn,
+                [str(r["full_number"]) for r in existing],
+            )
+        copy_columns = _PURCHASED_COPY_COLUMNS if is_purchased else _COPY_COLUMNS
+
         drop_missing_operator = table_name == "free_numbers" and mintsifry_has_rows
         if table_name == "free_numbers" and not mintsifry_has_rows:
             logger.warning(
@@ -462,9 +560,10 @@ async def reenrich_numbering_table(
         total_existing = len(existing)
         for start in range(0, total_existing, _ENRICH_YIELD_BATCH):
             for row in existing[start : start + _ENRICH_YIELD_BATCH]:
+                full_number = str(row["full_number"])
                 rec = enrich_single_number(
                     source=str(row["source"]),
-                    full_number=str(row["full_number"]),
+                    full_number=full_number,
                     purchase_price=row["purchase_price"],
                     monthly_fee=row["monthly_fee"],
                     tariffs_index=tariffs_index,
@@ -476,6 +575,8 @@ async def reenrich_numbering_table(
                     src_key = str(rec[_SOURCE_COL_IDX])
                     dropped_by_source[src_key] = dropped_by_source.get(src_key, 0) + 1
                     continue
+                if is_purchased:
+                    rec = rec + (resolve_purchased_client(full_number, rtu_clients, rtu_has_rows),)
                 records_by_key[str(rec[0])] = rec
             await asyncio.sleep(0)
         records = list(records_by_key.values())
@@ -493,7 +594,7 @@ async def reenrich_numbering_table(
                         table_name,
                         schema_name=NUMBERING_SCHEMA,
                         records=batch,
-                        columns=_COPY_COLUMNS,
+                        columns=copy_columns,
                     )
         await conn.execute(f"ANALYZE {NUMBERING_SCHEMA}.{table_name}")
 
@@ -509,3 +610,98 @@ async def reenrich_numbering_table(
         "dropped_no_operator": dropped_no_operator,
         "dropped_by_source": dropped_by_source,
     }
+
+
+async def refresh_purchased_clients_from_rtu(pool: asyncpg.Pool) -> dict[str, int]:
+    """Refresh only `client` in `block_numbering.purchased_numbers` from `block_rtu.equipment`."""
+    async with pool.acquire() as conn:
+        has_purchased = await conn.fetchval(
+            f"SELECT to_regclass('{NUMBERING_SCHEMA}.purchased_numbers') IS NOT NULL"
+        )
+        if not has_purchased:
+            return {"total": 0, "updated": 0}
+
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                f"{NUMBERING_SCHEMA}.purchased_numbers",
+            )
+            total = int(
+                await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.purchased_numbers") or 0
+            )
+            if total == 0:
+                return {"total": 0, "updated": 0}
+
+            has_rtu = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
+            rtu_has_rows = False
+            if has_rtu:
+                rtu_has_rows = bool(
+                    await conn.fetchval(
+                        """
+                        SELECT EXISTS(
+                            SELECT 1
+                            FROM block_rtu.equipment
+                            WHERE equipment_type_code = 6
+                              AND endpoint_number IS NOT NULL
+                              AND BTRIM(endpoint_number) <> ''
+                            LIMIT 1
+                        )
+                        """
+                    )
+                )
+
+            if not rtu_has_rows:
+                updated_rows = await conn.fetch(
+                    f"""
+                    UPDATE {NUMBERING_SCHEMA}.purchased_numbers
+                    SET client = NULL
+                    WHERE client IS NOT NULL
+                    RETURNING 1
+                    """
+                )
+            else:
+                updated_rows = await conn.fetch(
+                    f"""
+                    WITH rtu_clients AS (
+                        SELECT DISTINCT ON (BTRIM(endpoint_number))
+                            BTRIM(endpoint_number) AS full_number,
+                            NULLIF(BTRIM(description), '') AS client
+                        FROM block_rtu.equipment
+                        WHERE equipment_type_code = 6
+                          AND endpoint_number IS NOT NULL
+                          AND BTRIM(endpoint_number) <> ''
+                        ORDER BY
+                            BTRIM(endpoint_number) ASC,
+                            enabled DESC,
+                            (NULLIF(BTRIM(description), '') IS NOT NULL) DESC,
+                            id ASC
+                    ),
+                    desired AS (
+                        SELECT
+                            p.sort_key,
+                            COALESCE(r.client, $1::text) AS client
+                        FROM {NUMBERING_SCHEMA}.purchased_numbers AS p
+                        LEFT JOIN rtu_clients AS r
+                          ON r.full_number = p.full_number
+                    )
+                    UPDATE {NUMBERING_SCHEMA}.purchased_numbers AS p
+                    SET client = d.client
+                    FROM desired AS d
+                    WHERE p.sort_key = d.sort_key
+                      AND p.client IS DISTINCT FROM d.client
+                    RETURNING 1
+                    """,
+                    MISSING_RTU_CLIENT_LABEL,
+                )
+            updated = len(updated_rows)
+        if updated > 0:
+            await conn.execute(f"ANALYZE {NUMBERING_SCHEMA}.purchased_numbers")
+
+    if updated > 0:
+        logger.info(
+            "Refreshed %s.purchased_numbers.client from RTU: updated=%d, total=%d",
+            NUMBERING_SCHEMA,
+            updated,
+            total,
+        )
+    return {"total": total, "updated": updated}

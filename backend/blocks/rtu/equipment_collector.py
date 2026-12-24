@@ -321,6 +321,16 @@ async def load_rtu_equipment_into_db_with_status(
     except Exception:  # noqa: BLE001
         logger.warning("Post-sync of block_management.rtu_numbers after RTU equipment load failed", exc_info=True)
 
+    try:
+        from blocks.numbering.sync_service import refresh_purchased_clients_and_notify
+
+        await refresh_purchased_clients_and_notify(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync of block_numbering.purchased_numbers.client after RTU equipment load failed",
+            exc_info=True,
+        )
+
     return len(sorted_equipment), True
 
 

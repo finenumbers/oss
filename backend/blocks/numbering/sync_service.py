@@ -28,7 +28,11 @@ from blocks.numbering.config import (
     SYNC_STAGES,
     make_stage_id,
 )
-from blocks.numbering.enrichment import reenrich_numbering_table, replace_provider_numbers_in_db
+from blocks.numbering.enrichment import (
+    reenrich_numbering_table,
+    refresh_purchased_clients_from_rtu,
+    replace_provider_numbers_in_db,
+)
 from blocks.numbering.providers.base import NumberingProvider, ProgressCallback
 from blocks.numbering.providers.exolve import ExolveProvider
 from blocks.numbering.providers.mcn import McnProvider
@@ -842,6 +846,25 @@ async def reenrich_all_numbering_tables(
         "free_total": free_stats["total"],
         "purchased_total": purchased_stats["total"],
     }
+
+
+async def refresh_purchased_clients_and_notify(pool: asyncpg.Pool) -> dict[str, int]:
+    """Refresh `purchased_numbers.client` from RTU equipment and broadcast SSE if any row changed."""
+    stats = await refresh_purchased_clients_from_rtu(pool)
+    if stats["updated"] > 0:
+        await notify_numbering_block(
+            pool,
+            block_id=NUMBERING_PURCHASED_BLOCK_ID,
+            sync_status="ok",
+            row_count_estimate=stats["total"],
+            last_error=None,
+        )
+    return stats
+
+
+async def startup_refresh_purchased_clients(pool: asyncpg.Pool) -> int | None:
+    stats = await refresh_purchased_clients_and_notify(pool)
+    return stats["total"] if stats["updated"] > 0 else None
 
 
 async def handle_recalculate_enrichment_action(
