@@ -25,6 +25,19 @@ from blocks.numbering.config import (
 )
 from blocks.numbering.enrichment import match_mintsifry_ranges_sweep
 from blocks.numbering.providers.base import normalize_ru_phone, to_decimal_price
+from blocks.numbering.providers.exolve import (
+    EXOLVE_DEFAULT_URL,
+    EXOLVE_PROVIDER_ID,
+    EXOLVE_PROVIDER_LABEL,
+    ExolveApiClient,
+    ExolveApiError,
+    ExolveConfig,
+    ExolveConfigError,
+    ExolveProvider,
+    build_exolve_config,
+    check_exolve_connection,
+    normalize_exolve_base_url,
+)
 from blocks.numbering.providers.mcn import (
     MCN_PROVIDER_ID,
     MCN_PROVIDER_LABEL,
@@ -662,6 +675,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
             "sync_provider_runexis",
             "sync_provider_uis",
             "sync_provider_mcn",
+            "sync_provider_exolve",
         ]
 
     sync_meta_resp = await client.get(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/meta")
@@ -675,6 +689,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "sync_provider_runexis",
         "sync_provider_uis",
         "sync_provider_mcn",
+        "sync_provider_exolve",
         "recalculate",
     ]
 
@@ -682,7 +697,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
     assert settings_resp.status_code == 200
     settings_body = settings_resp.json()
     test_ids = [ct["id"] for ct in settings_body["connection_tests"]]
-    assert test_ids == ["runexis_did_api", "uis_data_api", "mcn_telecom_api"]
+    assert test_ids == ["runexis_did_api", "uis_data_api", "mcn_telecom_api", "exolve_numbering_api"]
 
 
 @pytest.mark.asyncio
@@ -698,7 +713,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     assert skip_res["configured_providers"] == 0
     stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_q.status_code == 200
-    assert len(stages_q.json()["rows"]) == 15
+    assert len(stages_q.json()["rows"]) == 20
     assert all(r["status"] == STAGE_STATUS_SKIPPED for r in stages_q.json()["rows"])
 
     # 2. Seed another source row to ensure Runexis sync only touches source='Runexis'
@@ -781,7 +796,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     stages_after = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_after.status_code == 200
     stage_rows = stages_after.json()["rows"]
-    assert len(stage_rows) == 15
+    assert len(stage_rows) == 20
     runexis_stages = [r for r in stage_rows if r["source"] == RUNEXIS_PROVIDER_LABEL]
     assert len(runexis_stages) == 5
     assert all(r["status"] == STAGE_STATUS_DONE for r in runexis_stages)
@@ -1857,3 +1872,493 @@ async def test_mcn_provider_default_limits_and_concurrent_pagination() -> None:
         assert all(method == "GET" for method, _url, _params in seen)
     finally:
         await provider.close_session(session)
+
+
+def _make_mock_exolve_transport(
+    *,
+    expected_token: str = "test-exolve-api-key",
+    forbid_all: bool = False,
+    reject_free_limit_over: int | None = None,
+    cap_free_page_size: int | None = None,
+    max_free_offset: int | None = None,
+    reject_purchased_limit_over: int | None = None,
+    include_unsupported_cen_type: bool = False,
+    rate_limit_once: bool = False,
+    extra_def_count: int = 0,
+    extra_purchased_count: int = 0,
+) -> tuple[httpx.MockTransport, list[tuple[str, str, dict[str, Any]]]]:
+    seen: list[tuple[str, str, dict[str, Any]]] = []
+    rate_limited = {"done": False}
+
+    def_rows: list[dict[str, Any]] = [
+        {
+            "number_code": "79017770000",
+            "type_name": "DEF",
+            "region_name": "Moscow",
+            "category_name": "REGULAR",
+            "category_id": 10000,
+            "subscription_fee": 150,
+            "install_fee": 590,
+            "number_options": {"incoming_calls": True, "outgoing_calls": True},
+        },
+        # Non-RU number should be skipped cleanly
+        {
+            "number_code": "49301234567",
+            "type_name": "DEF",
+            "region_name": "Foreign",
+            "category_name": "REGULAR",
+            "category_id": 10000,
+            "subscription_fee": 200,
+            "install_fee": 300,
+        },
+    ]
+    for i in range(extra_def_count):
+        cat_id = 10000 if i < (extra_def_count // 2) else 10010
+        def_rows.append(
+            {
+                "number_code": f"7901{3000000 + i:07d}",
+                "type_name": "DEF",
+                "region_name": "Moscow",
+                "category_name": "REGULAR" if cat_id == 10000 else "BRONZE",
+                "category_id": cat_id,
+                "subscription_fee": 150,
+                "install_fee": 590,
+            }
+        )
+
+    abc_rows: list[dict[str, Any]] = [
+        {
+            "number_code": "74951112233",
+            "type_name": "ABC",
+            "region_name": "Moscow",
+            "category_name": "GOLD",
+            "category_id": 10031,
+            "subscription_fee": 390.5,
+            "install_fee": 1800,
+        }
+    ]
+    kdu_rows: list[dict[str, Any]] = [
+        {
+            "number_code": "78005553535",
+            "type_name": "KDU",
+            "region_name": "Russia",
+            "category_name": "REGULAR",
+            "category_id": 10002,
+            "subscription_fee": 1200,
+            "install_fee": 0,
+        }
+    ]
+
+    purchased_rows: list[dict[str, Any]] = [
+        {
+            "application_uuid": "app-uuid-1",
+            "application_name": "MainApp",
+            "number_name": "74955556677",
+            "type_name": "ABC",
+            "region_name": "Moscow",
+            "subscription_fee": "250.00",
+            "install_fee": "990",
+            "create_date": "2025-05-28T13:53:26.711071Z",
+        },
+        {
+            "application_uuid": "app-uuid-2",
+            "application_name": "OtherApp",
+            "number_name": "79018889900",
+            "type_name": "DEF",
+            "region_name": "St. Petersburg",
+            "subscription_fee": 150,
+            "install_fee": 590,
+            "create_date": "2025-06-01T10:00:00Z",
+        },
+    ]
+    for i in range(extra_purchased_count):
+        purchased_rows.append(
+            {
+                "application_uuid": "app-uuid-1",
+                "application_name": "MainApp",
+                "number_name": f"7495{4000000 + i:07d}",
+                "type_name": "ABC",
+                "region_name": "Moscow",
+                "subscription_fee": 200,
+                "install_fee": 500,
+            }
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        try:
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        except ValueError:
+            body = {}
+        seen.append((request.method, path, dict(body)))
+
+        if request.headers.get("Authorization") != f"Bearer {expected_token}":
+            return httpx.Response(401, json={"message": "Unauthorized"})
+        if forbid_all:
+            return httpx.Response(403, json={"message": "Forbidden"})
+
+        if path == "/number/reference/v1/GetList":
+            types = [
+                {"type_id": 1104, "type_name": "DEF"},
+                {"type_id": 1105, "type_name": "ABC"},
+                {"type_id": 1106, "type_name": "KDU"},
+            ]
+            if include_unsupported_cen_type:
+                types.append({"type_id": 1107, "type_name": "CEN"})
+            return httpx.Response(
+                200,
+                json={
+                    "types": types,
+                    "categories": [
+                        {"category_id": 10000, "type_id": 1104, "type_name": "DEF", "category_name": "REGULAR"},
+                        {"category_id": 10010, "type_id": 1104, "type_name": "DEF", "category_name": "BRONZE"},
+                        {"category_id": 10031, "type_id": 1105, "type_name": "ABC", "category_name": "GOLD"},
+                        {"category_id": 10002, "type_id": 1106, "type_name": "KDU", "category_name": "REGULAR"},
+                    ],
+                    "regions": [
+                        {
+                            "project_id": 1,
+                            "region_id": 10084,
+                            "parent_region_id": 0,
+                            "region_code": "RUS",
+                            "region_name": "Russia",
+                            "description": "Россия",
+                        },
+                        {
+                            "project_id": 1,
+                            "region_id": 10230,
+                            "parent_region_id": 10084,
+                            "region_code": "MOW",
+                            "region_name": "Moscow",
+                            "description": "Москва",
+                        },
+                    ],
+                },
+            )
+
+        if path == "/number/v1/GetFree":
+            if rate_limit_once and not rate_limited["done"]:
+                rate_limited["done"] = True
+                return httpx.Response(429, headers={"Retry-After": "1"}, json={"message": "Too many requests"})
+
+            type_id = body.get("type_id")
+            if type_id is None:
+                return httpx.Response(400, json={"message": "proto: syntax error: type_id required"})
+            if type_id == 1107:
+                return httpx.Response(400, json={"message": "unsupported type_id"})
+            if type_id == 1106 and body.get("region_id") != 10084:
+                return httpx.Response(400, json={"message": "KDU requires region_id=10084"})
+
+            limit = int(body.get("limit", 100))
+            offset = int(body.get("offset", 0))
+            if reject_free_limit_over is not None and limit > reject_free_limit_over:
+                return httpx.Response(400, json={"message": f"limit must be <= {reject_free_limit_over}"})
+            if max_free_offset is not None and offset >= max_free_offset and body.get("category_id") is None:
+                return httpx.Response(400, json={"message": "offset exceeds maximum"})
+
+            if type_id == 1104:
+                source_rows = def_rows
+            elif type_id == 1105:
+                source_rows = abc_rows
+            elif type_id == 1106:
+                source_rows = kdu_rows
+            else:
+                source_rows = []
+
+            cat_filter = body.get("category_id")
+            if cat_filter is not None:
+                source_rows = [r for r in source_rows if r.get("category_id") == cat_filter]
+
+            eff_limit = min(limit, cap_free_page_size) if cap_free_page_size is not None else limit
+            chunk = source_rows[offset : offset + eff_limit]
+            return httpx.Response(200, json={"numbers": chunk})
+
+        if path == "/number/customer/v1/GetList":
+            limit = int(body.get("limit", 100))
+            offset = int(body.get("offset", 0))
+            if reject_purchased_limit_over is not None and limit > reject_purchased_limit_over:
+                return httpx.Response(400, json={"message": f"limit must be <= {reject_purchased_limit_over}"})
+
+            rows = purchased_rows
+            app_uuid = body.get("application_uuid")
+            if app_uuid:
+                rows = [r for r in rows if r.get("application_uuid") == app_uuid]
+
+            chunk = rows[offset : offset + limit]
+            return httpx.Response(200, json={"numbers": chunk, "total": len(rows)})
+
+        return httpx.Response(404, json={"message": "Not found"})
+
+    return httpx.MockTransport(handler), seen
+
+
+def test_normalize_exolve_base_url_and_ssrf_guards() -> None:
+    assert normalize_exolve_base_url(None) == EXOLVE_DEFAULT_URL
+    assert (
+        normalize_exolve_base_url("https://api.exolve.example/number/v1/GetFree")
+        == "https://api.exolve.example"
+    )
+    assert (
+        normalize_exolve_base_url("https://api.exolve.example/number/reference/v1/GetList/")
+        == "https://api.exolve.example"
+    )
+
+    cfg = build_exolve_config(
+        {
+            "exolve_api_url": "https://api.exolve.example",
+            "exolve_api_token": "Bearer my-exolve-secret",
+            "exolve_application_uuid": "  app-uuid-1  ",
+        }
+    )
+    assert cfg.api_token == "my-exolve-secret"
+    assert cfg.application_uuid == "app-uuid-1"
+
+    for bad_url in (
+        "http://127.0.0.1:8080",
+        "http://169.254.169.254/latest",
+        "http://localhost",
+        "https://user:pass@api.exolve.example",
+    ):
+        with pytest.raises(ExolveConfigError):
+            normalize_exolve_base_url(bad_url)
+
+
+@pytest.mark.asyncio
+async def test_exolve_client_enforces_strict_read_only_allowlist() -> None:
+    transport, seen = _make_mock_exolve_transport()
+    cfg = ExolveConfig(
+        api_url="https://api.exolve.example",
+        api_token="test-exolve-api-key",
+    )
+    async with ExolveApiClient(cfg, transport=transport) as client:
+        for method_name in ("get", "post", "put", "patch", "delete"):
+            assert not hasattr(client, method_name)
+
+        for forbidden_path in (
+            "/number/v1/Lock",
+            "/number/v1/Unlock",
+            "/number/v1/Buy",
+            "/number/v1/Delete",
+            "/number/v1/SetCallForwarding",
+            "/number/v1/DeleteCallForwarding",
+            "/number/v1/SetAmdState",
+            "/finance/v1/GetBalance",
+        ):
+            with pytest.raises(ExolveApiError, match="строго в режиме чтения"):
+                await client.post_readonly(forbidden_path, {})
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_exolve_connection_check_success_and_errors() -> None:
+    base_settings = {
+        "exolve_api_url": "https://api.exolve.example",
+        "exolve_api_token": "test-exolve-api-key",
+    }
+
+    transport, seen = _make_mock_exolve_transport()
+    res = await check_exolve_connection(base_settings, transport=transport)
+    assert res.ok is True
+    assert "типов 3 (DEF, ABC, KDU)" in res.message
+    assert "купленных номеров: 2" in res.message
+    assert res.details["purchased_total"] == 2
+    assert {path for _m, path, _b in seen} == {
+        "/number/reference/v1/GetList",
+        "/number/v1/GetFree",
+        "/number/customer/v1/GetList",
+    }
+
+    # With optional application_uuid filter -> sees only 1 purchased number
+    transport_app, _ = _make_mock_exolve_transport()
+    res_app = await check_exolve_connection(
+        {**base_settings, "exolve_application_uuid": "app-uuid-1"},
+        transport=transport_app,
+    )
+    assert res_app.ok is True
+    assert res_app.details["purchased_total"] == 1
+    assert "app-uuid-1" in res_app.message
+
+    # Invalid token -> 401
+    res_401 = await check_exolve_connection(
+        {**base_settings, "exolve_api_token": "wrong-key"},
+        transport=transport,
+    )
+    assert res_401.ok is False
+    assert "HTTP 401" in res_401.message
+
+    # Forbidden -> 403
+    transport_403, _ = _make_mock_exolve_transport(forbid_all=True)
+    res_403 = await check_exolve_connection(base_settings, transport=transport_403)
+    assert res_403.ok is False
+    assert "HTTP 403" in res_403.message
+
+
+@pytest.mark.asyncio
+async def test_exolve_provider_pagination_caps_offset_fallback_and_prices() -> None:
+    transport, seen = _make_mock_exolve_transport(
+        reject_free_limit_over=100,
+        cap_free_page_size=25,
+        max_free_offset=50,  # Triggers category slicing fallback for DEF (>50 rows)
+        reject_purchased_limit_over=50,
+        include_unsupported_cen_type=True,
+        rate_limit_once=True,
+        extra_def_count=80,  # 81 RU DEF + 1 non-RU + 1 ABC + 1 KDU = 83 unique RU
+        extra_purchased_count=65,  # app-uuid-1 has 1 + 65 = 66 purchased rows -> 2 pages of 50
+    )
+    provider = ExolveProvider(transport=transport, rate_limit_wait_cap=0.01)
+
+    async def _noop_progress(_p: str, _r: int | None, _d: str | None) -> None:
+        return None
+
+    session, details = await provider.open_session(
+        {
+            "exolve_api_url": "https://api.exolve.example",
+            "exolve_api_token": "test-exolve-api-key",
+            "exolve_application_uuid": "app-uuid-1",
+        },
+        _noop_progress,
+    )
+    try:
+        assert "типов: 4" in details
+        assert "app-uuid-1" in details
+
+        free_res = await provider.fetch_free_numbers(session, _noop_progress)
+        by_num = {it.full_number: it for it in free_res.items}
+        assert len(by_num) == 83
+        assert by_num["74951112233"].purchase_price == Decimal("1800.00")
+        assert by_num["74951112233"].monthly_fee == Decimal("390.50")
+        assert by_num["79017770000"].purchase_price == Decimal("590.00")
+        assert by_num["79017770000"].monthly_fee == Decimal("150.00")
+        assert by_num["78005553535"].purchase_price == Decimal("0.00")
+        assert by_num["78005553535"].monthly_fee == Decimal("1200.00")
+        assert "CEN(HTTP 400)" in free_res.details
+        assert "пропущено (не РФ)" in free_res.details
+
+        purch_res = await provider.fetch_purchased_numbers(session, _noop_progress)
+        p_by_num = {it.full_number: it for it in purch_res.items}
+        assert len(p_by_num) == 66  # filtered to app-uuid-1; app-uuid-2 excluded
+        assert "74955556677" in p_by_num
+        assert "79018889900" not in p_by_num
+        assert p_by_num["74955556677"].purchase_price == Decimal("990.00")
+        assert p_by_num["74955556677"].monthly_fee == Decimal("250.00")
+
+        # Strict read-only invariant: every request is POST to one of the 3 allowed endpoints
+        allowed = {
+            "/number/reference/v1/GetList",
+            "/number/v1/GetFree",
+            "/number/customer/v1/GetList",
+        }
+        assert all(method == "POST" and path in allowed for method, path, _b in seen)
+        # KDU requests pass region_id=10084
+        kdu_calls = [b for _m, p, b in seen if p == "/number/v1/GetFree" and b.get("type_id") == 1106]
+        assert kdu_calls
+        assert all(c.get("region_id") == 10084 for c in kdu_calls)
+    finally:
+        await provider.close_session(session)
+
+
+@pytest.mark.asyncio
+async def test_numbering_multi_provider_exolve_isolation_and_per_source_actions(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+
+    await save_group_settings(
+        pool,
+        app.state.registry.get_group_settings(NUMBERING_GROUP_ID),
+        {
+            "runexis_enabled": True,
+            "runexis_api_url": "https://didapi.example.com",
+            "runexis_email": "partner@example.com",
+            "runexis_password": "secret-pass",
+            "uis_enabled": True,
+            "uis_api_url": "https://dataapi.example.com/v2.0",
+            "uis_access_token": "test-uis-token-123",
+            "mcn_enabled": True,
+            "mcn_shop_api_url": "https://shop.example.com",
+            "mcn_vpbx_api_url": "https://vpbx.example.com",
+            "mcn_api_token": "test-mcn-bearer-token",
+            "exolve_enabled": True,
+            "exolve_api_url": "https://api.exolve.example",
+            "exolve_api_token": "test-exolve-api-key",
+        },
+    )
+
+    runexis_transport, _ = _make_mock_runexis_transport()
+    uis_transport, _ = _make_mock_uis_transport()
+    mcn_transport, _ = _make_mock_mcn_transport()
+    exolve_transport, _ = _make_mock_exolve_transport()
+    providers = (
+        RunexisProvider(transport=runexis_transport),
+        UisProvider(transport=uis_transport, rate_limit_wait_cap=0.01),
+        McnProvider(transport=mcn_transport, rate_limit_wait_cap=0.01),
+        ExolveProvider(transport=exolve_transport, rate_limit_wait_cap=0.01),
+    )
+
+    # 1. Sync ONLY MTS Exolve -> other providers untouched
+    exolve_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=providers,
+        provider_ids=(EXOLVE_PROVIDER_ID,),
+    )
+    assert exolve_res["errors"] == []
+    assert exolve_res["free_total"] == 3  # DEF + ABC + KDU
+    assert exolve_res["purchased_total"] == 2  # both apps (no application_uuid filter)
+
+    exolve_free_q = await client.post(
+        f"/api/blocks/{NUMBERING_FREE_BLOCK_ID}/rows",
+        json={"filters": {"source": {"values": [EXOLVE_PROVIDER_LABEL]}}},
+    )
+    assert exolve_free_q.status_code == 200
+    exolve_free_rows = {r["local_number"]: r for r in exolve_free_q.json()["rows"]}
+    assert set(exolve_free_rows.keys()) == {"111-22-33", "777-00-00", "555-35-35"}
+    assert exolve_free_rows["111-22-33"]["city"] == "Москва"
+    assert exolve_free_rows["111-22-33"]["mask_type"] == "Золотой"
+    assert exolve_free_rows["111-22-33"]["operator"] == "ООО Тест Телеком"
+    assert float(exolve_free_rows["111-22-33"]["purchase_price"]) == 1800.0
+    assert float(exolve_free_rows["111-22-33"]["monthly_fee"]) == 390.5
+
+    exolve_purch_q = await client.post(
+        f"/api/blocks/{NUMBERING_PURCHASED_BLOCK_ID}/rows",
+        json={"filters": {"source": {"values": [EXOLVE_PROVIDER_LABEL]}}},
+    )
+    assert exolve_purch_q.status_code == 200
+    exolve_purch_rows = {r["local_number"]: r for r in exolve_purch_q.json()["rows"]}
+    assert set(exolve_purch_rows.keys()) == {"555-66-77", "888-99-00"}
+    assert float(exolve_purch_rows["555-66-77"]["purchase_price"]) == 990.0
+    assert float(exolve_purch_rows["555-66-77"]["monthly_fee"]) == 250.0
+
+    # 2. Sync ONLY MCN Telecom -> MTS Exolve rows stay intact
+    mcn_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=providers,
+        provider_ids=(MCN_PROVIDER_ID,),
+    )
+    assert mcn_res["errors"] == []
+    assert mcn_res["free_total"] == 5  # 3 Exolve + 2 MCN
+    assert mcn_res["purchased_total"] == 3  # 2 Exolve + 1 MCN
+
+    # 3. Re-enrich updates stage counters independently
+    await reenrich_all_numbering_tables(pool, providers=providers)
+    stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
+    stages_by_id = {r["stage_id"]: r for r in stages_q.json()["rows"]}
+    assert stages_by_id["exolve:03_free_enrich"]["rows_loaded"] == 3
+    assert stages_by_id["exolve:05_purchased_enrich"]["rows_loaded"] == 2
+    assert stages_by_id["mcn:03_free_enrich"]["rows_loaded"] == 2
+
+    # 4. Per-provider action endpoint works and deduplicates across all 3 numbering blocks
+    for block_id in (NUMBERING_SYNC_BLOCK_ID, NUMBERING_FREE_BLOCK_ID, NUMBERING_PURCHASED_BLOCK_ID):
+        r1 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_exolve", json={})
+        assert r1.status_code == 200
+        body1 = r1.json()
+        assert body1["mode"] == "worker"
+        assert body1["deduplicated"] is False
+
+        r2 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_exolve", json={})
+        assert r2.status_code == 200
+        body2 = r2.json()
+        assert body2["command_id"] == body1["command_id"]
+        assert body2["deduplicated"] is True

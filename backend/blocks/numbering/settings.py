@@ -6,6 +6,11 @@ from blocks.numbering.config import (
     NUMBERING_GROUP_ORDER,
     NUMBERING_GROUP_TITLE,
 )
+from blocks.numbering.providers.exolve import (
+    EXOLVE_DEFAULT_URL,
+    EXOLVE_DOCS_URL,
+    check_exolve_connection,
+)
 from blocks.numbering.providers.mcn import (
     MCN_DOCS_URL,
     MCN_SHOP_DEFAULT_URL,
@@ -25,6 +30,7 @@ from blocks.numbering.providers.uis import (
 _RUNEXIS_SECTION = "Авторизация в Runexis (DID API)"
 _UIS_SECTION = "Авторизация в UIS (Data API)"
 _MCN_SECTION = "Авторизация в MCN Telecom"
+_EXOLVE_SECTION = "Авторизация в MTS Exolve"
 
 NUMBERING_SETTINGS = GroupSettingsSpec(
     group_id=NUMBERING_GROUP_ID,
@@ -200,6 +206,65 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             section=_MCN_SECTION,
             layout="checkbox_inline",
         ),
+        SettingFieldSpec(
+            key="exolve_enabled",
+            label="Включить загрузку нумерации из MTS Exolve",
+            type="boolean",
+            default=True,
+            description="Отключите, если нужно временно пропустить MTS Exolve при общей синхронизации.",
+            section=_EXOLVE_SECTION,
+            section_url=EXOLVE_DOCS_URL,
+            section_description=(
+                "Подключение к MTS Exolve Numbering API строго в режиме чтения "
+                "(POST /number/reference/v1/GetList, /number/v1/GetFree, /number/customer/v1/GetList). "
+                "API-ключ берётся в ЛК MTS Exolve: Приложения → нужное приложение → API-ключи."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="exolve_api_url",
+            label="URL API MTS Exolve",
+            type="url",
+            default=EXOLVE_DEFAULT_URL,
+            placeholder=EXOLVE_DEFAULT_URL,
+            description=(
+                "Базовый адрес MTS Exolve API (по умолчанию https://api.exolve.ru). "
+                "Пути методов /number/... добавляются автоматически."
+            ),
+            section=_EXOLVE_SECTION,
+        ),
+        SettingFieldSpec(
+            key="exolve_api_token",
+            label="API-ключ приложения (Bearer)",
+            type="password",
+            secret=True,
+            placeholder="Введите API-ключ MTS Exolve",
+            description=(
+                "API-ключ приложения из личного кабинета MTS Exolve (хранится в зашифрованном виде). "
+                "Передаётся в заголовке Authorization: Bearer."
+            ),
+            section=_EXOLVE_SECTION,
+        ),
+        SettingFieldSpec(
+            key="exolve_application_uuid",
+            label="ID приложения (application_uuid)",
+            type="text",
+            placeholder="Опционально — UUID приложения для фильтра купленных номеров",
+            description=(
+                "Оставьте пустым, чтобы загружать все купленные номера, доступные API-ключу. "
+                "Если указать UUID приложения, список купленных номеров будет отфильтрован по нему."
+            ),
+            section=_EXOLVE_SECTION,
+        ),
+        SettingFieldSpec(
+            key="exolve_verify_ssl",
+            label="Проверять SSL-сертификат (TLS)",
+            type="boolean",
+            default=True,
+            description="Рекомендуется держать включённым для работы с https://api.exolve.ru.",
+            section=_EXOLVE_SECTION,
+            layout="checkbox_inline",
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -230,6 +295,16 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             description=(
                 "Проверяет Bearer-токен в ВАТС MCN Telecom, доступность витрины свободных номеров (РФ) "
                 "и количество подключённых номеров по договору."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="exolve_numbering_api",
+            section=_EXOLVE_SECTION,
+            handler=check_exolve_connection,
+            label="Проверить связь",
+            description=(
+                "Проверяет Bearer-ключ в MTS Exolve Numbering API (справочник типов и регионов), "
+                "доступность витрины свободных номеров и количество купленных номеров."
             ),
         ),
     ),
