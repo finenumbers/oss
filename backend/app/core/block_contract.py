@@ -277,7 +277,27 @@ class ConnectionTestResult:
     details: dict[str, Any] = field(default_factory=dict)
 
 
-ConnectionTestHandler = Callable[[dict[str, str]], Awaitable[ConnectionTestResult]]
+ConnectionTestHandler = Callable[..., Awaitable[ConnectionTestResult]]
+
+
+@functools.lru_cache(maxsize=128)
+def _connection_test_accepts_pool(handler: ConnectionTestHandler) -> bool:
+    sig = inspect.signature(handler)
+    if "pool" in sig.parameters:
+        return True
+    params = list(sig.parameters.values())
+    return any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+
+
+async def invoke_connection_test_handler(
+    handler: ConnectionTestHandler,
+    effective: dict[str, str],
+    pool: asyncpg.Pool,
+) -> ConnectionTestResult:
+    """Invoke a 1-arg `(effective)` or DB-aware `(effective, pool=pool)` connection test handler."""
+    if _connection_test_accepts_pool(handler):
+        return await handler(effective, pool=pool)
+    return await handler(effective)
 
 
 @dataclass(frozen=True, slots=True)

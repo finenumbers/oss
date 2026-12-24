@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -41,6 +42,7 @@ from blocks.numbering.enrichment import (
 )
 from blocks.numbering.providers.base import NumberingProvider, ProgressCallback
 from blocks.numbering.providers.exolve import ExolveProvider
+from blocks.numbering.providers.finenumbers import FinenumbersProvider
 from blocks.numbering.providers.mcn import McnProvider
 from blocks.numbering.providers.runexis import RunexisProvider
 from blocks.numbering.providers.sipout import SipoutProvider
@@ -95,7 +97,22 @@ REGISTERED_PROVIDERS: tuple[NumberingProvider, ...] = (
     McnProvider(),
     ExolveProvider(),
     SipoutProvider(),
+    FinenumbersProvider(),
 )
+
+
+async def _open_provider_session(
+    provider: NumberingProvider,
+    raw_settings: Mapping[str, str],
+    on_progress: ProgressCallback,
+    pool: asyncpg.Pool,
+) -> tuple[Any, str]:
+    sig = inspect.signature(provider.open_session)
+    if "pool" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return await provider.open_session(raw_settings, on_progress, pool=pool)  # type: ignore[call-arg]
+    return await provider.open_session(raw_settings, on_progress)
 
 
 def make_provider_sync_action_id(provider_id: str) -> str:
@@ -654,9 +671,11 @@ async def run_numbering_sync(
                 try:
                     active_stage = (provider, "auth")
                     await tracker.start(provider, "auth", progress="10%", details="Подключение к API…")
-                    session, auth_details = await provider.open_session(
+                    session, auth_details = await _open_provider_session(
+                        provider,
                         raw_settings,
                         tracker.make_progress_callback(provider, "auth"),
+                        pool,
                     )
                     await tracker.finish(
                         provider,
@@ -1420,4 +1439,66 @@ async def enqueue_numbering_reenrich_if_nonempty(pool: asyncpg.Pool) -> int | No
             return cmd_id
     except Exception:  # noqa: BLE001
         logger.warning("Failed to enqueue numbering re-enrichment command", exc_info=True)
+        return None
+
+
+async def enqueue_finenumbers_sync_if_configured(pool: asyncpg.Pool) -> int | None:
+    """Enqueue a deduplicated worker `sync_provider_finenumbers` command when Finenumbers is enabled & configured."""
+    try:
+        async with pool.acquire() as conn:
+            has_commands = await conn.fetchval(
+                "SELECT to_regclass('core.sync_commands') IS NOT NULL"
+            )
+            has_settings = await conn.fetchval(
+                "SELECT to_regclass('core.block_group_settings') IS NOT NULL"
+            )
+            if not (has_commands and has_settings):
+                return None
+
+        raw_settings = await get_group_settings_raw(pool, NUMBERING_GROUP_ID)
+        provider = FinenumbersProvider()
+        ready, _reason = provider.is_configured(raw_settings)
+        if not ready:
+            return None
+
+        action_id = make_provider_sync_action_id(provider.id)
+        async with pool.acquire() as conn:
+            existing = await conn.fetchval(
+                """
+                SELECT id FROM core.sync_commands
+                WHERE block_id = $1
+                  AND action_id IN ($2, 'sync_all')
+                  AND status IN ('pending', 'running')
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                NUMBERING_SYNC_BLOCK_ID,
+                action_id,
+            )
+            if existing is not None:
+                return int(existing)
+
+            cmd_id: int = await conn.fetchval(
+                """
+                INSERT INTO core.sync_commands (block_id, action_id, payload, status)
+                VALUES ($1, $2, '{}'::jsonb, 'pending')
+                RETURNING id
+                """,
+                NUMBERING_SYNC_BLOCK_ID,
+                action_id,
+            )
+            await conn.execute(
+                "SELECT pg_notify($1, $2)",
+                WORKER_COMMAND_CHANNEL,
+                json.dumps(
+                    {
+                        "id": cmd_id,
+                        "block_id": NUMBERING_SYNC_BLOCK_ID,
+                        "action_id": action_id,
+                    }
+                ),
+            )
+            return cmd_id
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to enqueue Finenumbers numbering sync command", exc_info=True)
         return None

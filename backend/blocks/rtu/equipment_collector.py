@@ -331,6 +331,16 @@ async def load_rtu_equipment_into_db_with_status(
             exc_info=True,
         )
 
+    try:
+        from blocks.numbering.sync_service import enqueue_finenumbers_sync_if_configured
+
+        await enqueue_finenumbers_sync_if_configured(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync enqueue for Finenumbers numbering after RTU equipment load failed",
+            exc_info=True,
+        )
+
     return len(sorted_equipment), True
 
 

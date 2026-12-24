@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth import Actor, get_current_actor, verify_same_origin
+from app.core.block_contract import invoke_connection_test_handler
 from app.core.settings_store import (
     SettingsValidationError,
     get_group_settings_public,
@@ -112,7 +113,7 @@ async def test_block_group_connection(
     started = time.perf_counter()
     try:
         result = await asyncio.wait_for(
-            conn_test.handler(effective),
+            invoke_connection_test_handler(conn_test.handler, effective, pool),
             timeout=CONNECTION_TEST_TIMEOUT_SECONDS,
         )
         duration_ms = round((time.perf_counter() - started) * 1000)

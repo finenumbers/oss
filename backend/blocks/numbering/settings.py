@@ -11,6 +11,7 @@ from blocks.numbering.providers.exolve import (
     EXOLVE_DOCS_URL,
     check_exolve_connection,
 )
+from blocks.numbering.providers.finenumbers import check_finenumbers_connection
 from blocks.numbering.providers.mcn import (
     MCN_DOCS_URL,
     MCN_SHOP_DEFAULT_URL,
@@ -37,6 +38,7 @@ _UIS_SECTION = "Авторизация в UIS (Data API)"
 _MCN_SECTION = "Авторизация в MCN Telecom"
 _EXOLVE_SECTION = "Авторизация в MTS Exolve"
 _SIPOUT_SECTION = "Авторизация в SipOut"
+_FINENUMBERS_SECTION = "Собственная нумерация (Finenumbers)"
 
 NUMBERING_SETTINGS = GroupSettingsSpec(
     group_id=NUMBERING_GROUP_ID,
@@ -320,6 +322,36 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             section=_SIPOUT_SECTION,
             layout="checkbox_inline",
         ),
+        SettingFieldSpec(
+            key="finenumbers_enabled",
+            label="Включить загрузку собственной нумерации Finenumbers",
+            type="boolean",
+            default=True,
+            description=(
+                "Отключите, если нужно временно пропустить источник Finenumbers "
+                "при синхронизации блока «Нумерация»."
+            ),
+            section=_FINENUMBERS_SECTION,
+            section_description=(
+                "Локальный источник собственной нумерации на основе загруженных таблиц БД "
+                "(без внешних API-запросов). «Свободные» формируются из реестра Минцифры "
+                "(Справочники → Нумерация) по указанному ИНН за вычетом всех оконечных номеров РТУ; "
+                "«Купленные» — оконечные номера РТУ с тем же ИНН оператора связи. "
+                "Покупка и Абонплата заполняются как 0.00."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="finenumbers_inn",
+            label="ИНН оператора связи (Минцифры)",
+            type="text",
+            placeholder="Например: 7700000000 (10 или 12 цифр)",
+            description=(
+                "ИНН оператора связи из реестра нумерации Минцифры (Справочники → Нумерация). "
+                "При необходимости можно указать несколько ИНН через запятую."
+            ),
+            section=_FINENUMBERS_SECTION,
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -370,6 +402,16 @@ NUMBERING_SETTINGS = GroupSettingsSpec(
             description=(
                 "Проверяет API-ключ SipOut (did->get_cities), доступность витрины свободных номеров "
                 "(did->free_list) и количество подключённых номеров (did->connected_list)."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="finenumbers_local",
+            section=_FINENUMBERS_SECTION,
+            handler=check_finenumbers_connection,
+            label="Проверить данные",
+            description=(
+                "Проверяет наличие диапазонов по указанному ИНН в локальном реестре Минцифры "
+                "и подсчитывает количество номеров в Оборудовании РТУ («Купленные») и «Свободных»."
             ),
         ),
     ),

@@ -88,6 +88,15 @@ from blocks.numbering.providers.runexis import (
     check_runexis_connection,
     normalize_runexis_base_url,
 )
+from blocks.numbering.providers.finenumbers import (
+    FINENUMBERS_PROVIDER_ID,
+    FINENUMBERS_PROVIDER_LABEL,
+    FinenumbersConfigError,
+    FinenumbersProvider,
+    check_finenumbers_connection,
+    compute_effective_own_intervals,
+    parse_finenumbers_inns,
+)
 from blocks.numbering.providers.sipout import (
     SIPOUT_DEFAULT_URL,
     SIPOUT_PROVIDER_ID,
@@ -116,6 +125,7 @@ from blocks.numbering.providers.uis import (
 from blocks.numbering.settings import NUMBERING_SETTINGS
 from blocks.numbering.sync_service import (
     clear_disabled_providers,
+    enqueue_finenumbers_sync_if_configured,
     enqueue_numbering_reenrich_if_nonempty,
     recover_stale_numbering_sync_stages,
     reenrich_all_numbering_tables,
@@ -743,6 +753,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
             "sync_provider_mcn",
             "sync_provider_exolve",
             "sync_provider_sipout",
+            "sync_provider_finenumbers",
         ]
         if bid == NUMBERING_PURCHASED_BLOCK_ID:
             assert meta_body["row_highlights"] == [
@@ -768,6 +779,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "sync_provider_mcn",
         "sync_provider_exolve",
         "sync_provider_sipout",
+        "sync_provider_finenumbers",
         "recalculate",
         "clear_disabled_providers",
     ]
@@ -782,6 +794,7 @@ async def test_numbering_group_registration_order_and_columns(numbering_app: tup
         "mcn_telecom_api",
         "exolve_numbering_api",
         "sipout_api",
+        "finenumbers_local",
     ]
 
 
@@ -798,7 +811,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     assert skip_res["configured_providers"] == 0
     stages_q = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_q.status_code == 200
-    assert len(stages_q.json()["rows"]) == 25
+    assert len(stages_q.json()["rows"]) == 30
     assert all(r["status"] == STAGE_STATUS_SKIPPED for r in stages_q.json()["rows"])
 
     # 2. Seed another source row to ensure Runexis sync only touches source='Runexis'
@@ -881,7 +894,7 @@ async def test_numbering_full_sync_enrichment_multi_source_and_export(
     stages_after = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_after.status_code == 200
     stage_rows = stages_after.json()["rows"]
-    assert len(stage_rows) == 25
+    assert len(stage_rows) == 30
     runexis_stages = [r for r in stage_rows if r["source"] == RUNEXIS_PROVIDER_LABEL]
     assert len(runexis_stages) == 5
     assert all(r["status"] == STAGE_STATUS_DONE for r in runexis_stages)
@@ -4418,17 +4431,18 @@ async def test_wave3_single_final_sse_live_reenrich_and_stable_stage_order(
     stages_resp = await client.post(f"/api/blocks/{NUMBERING_SYNC_BLOCK_ID}/rows", json={})
     assert stages_resp.status_code == 200
     rows = stages_resp.json()["rows"]
-    assert len(rows) == 25
+    assert len(rows) == 30
     sources_seq = [r["source"] for r in rows]
     expected_sources = (
-        ["MCN Telecom"] * 5
+        ["Finenumbers"] * 5
+        + ["MCN Telecom"] * 5
         + ["MTS Exolve"] * 5
         + ["Runexis"] * 5
         + ["SipOut"] * 5
         + ["UIS"] * 5
     )
     assert sources_seq == expected_sources
-    for i in range(0, 25, 5):
+    for i in range(0, 30, 5):
         group_stages = [r["stage"] for r in rows[i : i + 5]]
         assert [s.split(".", 1)[0] for s in group_stages] == ["1", "2", "3", "4", "5"]
 
@@ -4543,6 +4557,296 @@ async def test_sync_resets_target_monitoring_stages_to_idle_on_start(
     assert snap_free["rst_a:03_free_enrich"]["status"] == STAGE_STATUS_IDLE
     assert snap_free["rst_a:04_purchased_fetch"]["status"] == STAGE_STATUS_DONE
     assert snap_free["rst_a:05_purchased_enrich"]["status"] == STAGE_STATUS_DONE
+
+
+def test_finenumbers_inn_parsing_and_effective_intervals() -> None:
+    assert parse_finenumbers_inns(None) == ()
+    assert parse_finenumbers_inns("   ") == ()
+    assert parse_finenumbers_inns("7700000001") == ("7700000001",)
+    assert parse_finenumbers_inns(" 7700000001, 770000000002; 7700000001 ") == (
+        "7700000001",
+        "770000000002",
+    )
+
+    for bad in ("123456789", "12345678901", "770000000A", "7700000001, bad"):
+        with pytest.raises(FinenumbersConfigError):
+            parse_finenumbers_inns(bad)
+
+    # Nested intervals: own1 [100..199], narrower other [120..149], even narrower own2 [130..135]
+    effective = compute_effective_own_intervals(
+        own_ranges=[
+            (1, 100, 199),
+            (3, 130, 135),
+            (4, 200, 205),  # adjacent to 199 -> merges cleanly
+        ],
+        other_cuts_by_own_id={
+            1: [(120, 149)],
+        },
+    )
+    assert effective == [(100, 119), (130, 135), (150, 205)]
+
+
+@pytest.mark.asyncio
+async def test_finenumbers_provider_sync_connection_check_safety_and_auto_enqueue(
+    numbering_app: tuple[AsyncClient, Any],
+) -> None:
+    from blocks.directories.numbering_collector import replace_numbering_table
+
+    client, app = numbering_app
+    pool = app.state.db.require_pool()
+    own_inn = "7700000091"
+    other_inn = "7700000092"
+
+    # Seed synthetic Mintsifry ranges (narrower than fixture's 10M catch-all '495' range):
+    # - own range 495 8000000..8000009 (10 numbers)
+    # - narrower other-INN subrange 495 8000005..8000006 (2 numbers carved out)
+    # - separate other-INN range 495 8000020..8000025
+    # Effective own pool: 8 numbers (0, 1, 2, 3, 4, 7, 8, 9).
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO block_directories.numbering_resource (
+                code, range_from, range_to, capacity, operator, gar_territory, inn,
+                full_from, full_to, source_file
+            )
+            VALUES
+                ('495', '8000000', '8000009', 10, 'ООО Свой Оператор', 'г. Москва', $1,
+                 4958000000, 4958000009, 'ABC-4xx.csv'),
+                ('495', '8000005', '8000006', 2, 'ООО Чужой Поддиапазон', 'г. Москва', $2,
+                 4958000005, 4958000006, 'ABC-4xx.csv'),
+                ('495', '8000020', '8000025', 6, 'ООО Другой Оператор', 'г. Москва', $2,
+                 4958000020, 4958000025, 'ABC-4xx.csv')
+            """,
+            own_inn,
+            other_inn,
+        )
+        await conn.execute("DELETE FROM block_rtu.equipment")
+        await conn.execute("DELETE FROM core.sync_commands")
+
+    # 1. Fail-closed when RTU equipment is empty
+    empty_rtu_check = await check_finenumbers_connection({"finenumbers_inn": own_inn}, pool=pool)
+    assert empty_rtu_check.ok is False
+    assert "РТУ" in empty_rtu_check.message
+
+    # 2. Seed RTU equipment:
+    # - 74958000001 (active, own INN, client 'Клиент Альфа') -> Purchased
+    # - 74958000002 (inactive, own INN, client 'Клиент Бета') -> Purchased (all terminal rows!)
+    # - 74958000005 (active, carved-out other INN subrange) -> NOT Finenumbers
+    # - 74958000020 (active, other INN) -> NOT Finenumbers
+    # - 74958000003 (gateway type=1, not terminal) -> ignored, stays Free
+    eq_rows = [
+        (
+            9001, True, "term-1", "Клиент Альфа", 6, "Оконечное оборудование", "74958000001",
+            False, True, 1, "SIP", False, None, None, None, None, None, None,
+            None, None, None, 2, None, None, None, None,
+        ),
+        (
+            9002, False, "term-2", "Клиент Бета", 6, "Оконечное оборудование", "74958000002",
+            False, True, 1, "SIP", False, None, None, None, None, None, None,
+            None, None, None, 1, None, None, None, None,
+        ),
+        (
+            9003, True, "term-3", "Клиент Чужой Вложенный", 6, "Оконечное оборудование", "74958000005",
+            False, True, 1, "SIP", False, None, None, None, None, None, None,
+            None, None, None, 1, None, None, None, None,
+        ),
+        (
+            9004, True, "term-4", "Клиент Другой", 6, "Оконечное оборудование", "74958000020",
+            False, True, 1, "SIP", False, None, None, None, None, None, None,
+            None, None, None, 1, None, None, None, None,
+        ),
+        (
+            9005, True, "gw-1", "Шлюз", 1, "Шлюз", "74958000003",
+            True, True, 1, "SIP", False, None, None, None, None, None, None,
+            None, None, None, 10, None, None, None, None,
+        ),
+    ]
+    loaded_eq, changed_eq = await load_rtu_equipment_into_db_with_status(
+        pool,
+        incoming_group_records=[],
+        equipment_records=eq_rows,
+    )
+    assert loaded_eq == 5 and changed_eq is True
+
+    # Before finenumbers_inn is saved, RTU load should NOT have enqueued Finenumbers sync
+    async with pool.acquire() as conn:
+        pending_before = await conn.fetchval(
+            "SELECT COUNT(*) FROM core.sync_commands WHERE action_id = 'sync_provider_finenumbers'"
+        )
+    assert pending_before == 0
+
+    # 3. Connection test API endpoint injects `pool` and returns exact counts
+    bad_inn_resp = await client.post(
+        f"/api/block-groups/{NUMBERING_GROUP_ID}/settings/test-connection/finenumbers_local",
+        json={"values": {"finenumbers_inn": "12345"}},
+    )
+    assert bad_inn_resp.status_code == 200
+    assert bad_inn_resp.json()["ok"] is False
+
+    ok_resp = await client.post(
+        f"/api/block-groups/{NUMBERING_GROUP_ID}/settings/test-connection/finenumbers_local",
+        json={"values": {"finenumbers_inn": own_inn}},
+    )
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["ok"] is True
+    assert ok_body["details"]["effective_capacity"] == 8
+    assert ok_body["details"]["purchased_count"] == 2
+    assert ok_body["details"]["free_count"] == 6
+
+    # 4. Save settings and run Finenumbers sync
+    await save_group_settings(
+        pool,
+        app.state.registry.get_group_settings(NUMBERING_GROUP_ID),
+        {"finenumbers_enabled": True, "finenumbers_inn": own_inn},
+    )
+
+    sync_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        provider_ids=(FINENUMBERS_PROVIDER_ID,),
+    )
+    assert sync_res["errors"] == []
+    assert sync_res["configured_providers"] == 1
+    assert sync_res["free_updated"] is True
+    assert sync_res["purchased_updated"] is True
+
+    async with pool.acquire() as conn:
+        free_rows = await conn.fetch(
+            """
+            SELECT full_number, purchase_price, monthly_fee, operator
+            FROM block_numbering.free_numbers
+            WHERE source = $1
+            ORDER BY full_number ASC
+            """,
+            FINENUMBERS_PROVIDER_LABEL,
+        )
+        purch_rows = await conn.fetch(
+            """
+            SELECT full_number, client, purchase_price, monthly_fee, operator
+            FROM block_numbering.purchased_numbers
+            WHERE source = $1
+            ORDER BY full_number ASC
+            """,
+            FINENUMBERS_PROVIDER_LABEL,
+        )
+
+    assert [str(r["full_number"]) for r in free_rows] == [
+        "74958000000",
+        "74958000003",
+        "74958000004",
+        "74958000007",
+        "74958000008",
+        "74958000009",
+    ]
+    assert all(r["purchase_price"] == Decimal("0.00") for r in free_rows)
+    assert all(r["monthly_fee"] == Decimal("0.00") for r in free_rows)
+    assert all(r["operator"] == "ООО Свой Оператор" for r in free_rows)
+
+    assert [(str(r["full_number"]), r["client"]) for r in purch_rows] == [
+        ("74958000001", "Клиент Альфа"),
+        ("74958000002", "Клиент Бета"),
+    ]
+    assert all(r["purchase_price"] == Decimal("0.00") for r in purch_rows)
+    assert all(r["monthly_fee"] == Decimal("0.00") for r in purch_rows)
+    assert all(r["operator"] == "ООО Свой Оператор" for r in purch_rows)
+
+    # 5. Capacity safety cap fails cleanly without wiping existing Finenumbers rows
+    capped_res = await run_numbering_sync(
+        pool,
+        scope="all",
+        providers=(FinenumbersProvider(max_expanded_numbers=5),),
+    )
+    assert len(capped_res["errors"]) == 1
+    assert "защитный лимит" in capped_res["errors"][0]
+    async with pool.acquire() as conn:
+        preserved_free = await conn.fetchval(
+            "SELECT COUNT(*) FROM block_numbering.free_numbers WHERE source = $1",
+            FINENUMBERS_PROVIDER_LABEL,
+        )
+        preserved_purch = await conn.fetchval(
+            "SELECT COUNT(*) FROM block_numbering.purchased_numbers WHERE source = $1",
+            FINENUMBERS_PROVIDER_LABEL,
+        )
+    assert preserved_free == 6
+    assert preserved_purch == 2
+
+    # 6. Auto-enqueue on RTU equipment change + deduplication
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.sync_commands")
+    eq_rows_updated = eq_rows + [
+        (
+            9006, True, "term-6", "Клиент Гамма", 6, "Оконечное оборудование", "74958000004",
+            False, True, 1, "SIP", False, None, None, None, None, None, None,
+            None, None, None, 1, None, None, None, None,
+        )
+    ]
+    _, changed2 = await load_rtu_equipment_into_db_with_status(
+        pool,
+        incoming_group_records=[],
+        equipment_records=eq_rows_updated,
+    )
+    assert changed2 is True
+    cmd1 = await enqueue_finenumbers_sync_if_configured(pool)
+    assert cmd1 is not None
+    async with pool.acquire() as conn:
+        pending_cmds = await conn.fetch(
+            """
+            SELECT id, block_id, action_id, status
+            FROM core.sync_commands
+            WHERE action_id = 'sync_provider_finenumbers'
+            """
+        )
+    assert len(pending_cmds) == 1
+    assert pending_cmds[0]["id"] == cmd1
+    assert pending_cmds[0]["block_id"] == NUMBERING_SYNC_BLOCK_ID
+
+    # 6b. Auto-enqueue on Mintsifry numbering_resource replacement
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.sync_commands")
+    await replace_numbering_table(
+        pool,
+        [
+            ("495", "8000000", "8000009", 10, "ООО Свой Оператор", "г. Москва", own_inn, 4958000000, 4958000009, "ABC-4xx.csv"),
+        ],
+    )
+    async with pool.acquire() as conn:
+        mintsifry_cmds = await conn.fetch(
+            """
+            SELECT block_id, action_id
+            FROM core.sync_commands
+            WHERE action_id = 'sync_provider_finenumbers'
+            """
+        )
+    assert len(mintsifry_cmds) == 1
+    assert mintsifry_cmds[0]["block_id"] == NUMBERING_SYNC_BLOCK_ID
+
+    # 7. Worker action deduplication across free / purchased / sync blocks
+    for block_id in (NUMBERING_FREE_BLOCK_ID, NUMBERING_PURCHASED_BLOCK_ID, NUMBERING_SYNC_BLOCK_ID):
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM core.sync_commands")
+        r1 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_finenumbers", json={})
+        assert r1.status_code == 200
+        assert r1.json()["deduplicated"] is False
+        r2 = await client.post(f"/api/blocks/{block_id}/actions/sync_provider_finenumbers", json={})
+        assert r2.status_code == 200
+        assert r2.json()["deduplicated"] is True
+
+    # 8. Disabling Finenumbers stops auto-enqueue and allows clear_disabled_providers cleanup
+    await save_group_settings(
+        pool,
+        app.state.registry.get_group_settings(NUMBERING_GROUP_ID),
+        {"finenumbers_enabled": False},
+    )
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.sync_commands")
+    assert await enqueue_finenumbers_sync_if_configured(pool) is None
+
+    clear_res = await clear_disabled_providers(pool)
+    assert FINENUMBERS_PROVIDER_ID in clear_res["disabled_providers"]
+    assert clear_res["free_deleted"] == 6
+    assert clear_res["purchased_deleted"] == 2
+
 
 
 
