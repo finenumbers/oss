@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
 
@@ -13,6 +14,7 @@ from app.core.block_contract import (
     RowHighlightSpec,
     ToolbarControlSpec,
 )
+from app.core.query_engine import QueryValidationError
 from blocks.rtu_cdr.month_scope import (
     MONTH_CONTROL_ID,
     current_utc_month_key,
@@ -20,6 +22,7 @@ from blocks.rtu_cdr.month_scope import (
     month_bounds_naive_utc,
     parse_month_key,
 )
+from blocks.smg_cdr.scope import ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE
 from blocks.smg_syslog.config import SMG_CDR_GROUP_ID, SMG_SYSLOG_BLOCK_ID
 
 NODE_CONTROL_ID = "node"
@@ -40,7 +43,7 @@ SMG_SYSLOG_NODE_CONTROL = ToolbarControlSpec(
     id=NODE_CONTROL_ID,
     kind="select",
     label="Узел связи",
-    placeholder="Все узлы SMG",
+    placeholder="Добавьте узел связи в настройках",
     is_scope=True,
 )
 
@@ -194,7 +197,58 @@ SMG_SYSLOG_EVENTS_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
 )
 
 
+def _current_local_month_key(tz_name: str | None) -> str:
+    if tz_name:
+        try:
+            return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m")
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            pass
+    return current_utc_month_key()
+
+
+def _format_count(count: int) -> str:
+    return f"{max(0, int(count)):,}".replace(",", " ")
+
+
+async def _resolve_events_partition_utc_bounds(
+    conn: asyncpg.Connection,
+) -> tuple[datetime, datetime] | None:
+    """Return `[min_utc, max_utc_exclusive)` covered by currently existing `events_YYYY_MM_DD` partitions."""
+    has_events = await conn.fetchval("SELECT to_regclass('block_smg_syslog.events') IS NOT NULL")
+    if not has_events:
+        return None
+    rows = await conn.fetch(
+        """
+        SELECT c.relname
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE i.inhparent = 'block_smg_syslog.events'::regclass
+          AND n.nspname = 'block_smg_syslog'
+          AND c.relname ~ '^events_\\d{4}_\\d{2}_\\d{2}$'
+        """
+    )
+    dates: list[datetime] = []
+    for r in rows:
+        name = str(r["relname"])
+        try:
+            dt = datetime.strptime(name[len("events_") :], "%Y_%m_%d").replace(tzinfo=timezone.utc)
+            dates.append(dt)
+        except ValueError:
+            continue
+    if not dates:
+        return None
+    return min(dates), max(dates) + timedelta(days=1)
+
+
 def _build_events_scope_where(custom_filters: dict[str, Any], add_param: Any) -> list[str]:
+    """Scope `events_view` strictly to ONE individual SMG node and ONE month (or 10-min slot).
+
+    Never returns a combined multi-SMG event array because each SMG gateway uses its own local time:
+    - `__all__` / `__unassigned__` -> `FALSE` (0 rows).
+    - Explicit `node` -> `"node_key" = $N`.
+    - Omitted `node` -> defaults strictly to the first configured SMG node in `block_smg_cdr.sources`.
+    """
     clauses: list[str] = []
 
     raw_slot = str(custom_filters.get(SLOT_CONTROL_ID) or "").strip()
@@ -225,71 +279,211 @@ def _build_events_scope_where(custom_filters: dict[str, Any], add_param: Any) ->
         clauses.append(f'"event_time" < {p_end}')
 
     raw_node = str(custom_filters.get(NODE_CONTROL_ID) or "").strip()
-    if raw_node and raw_node != "__all__":
+    if raw_node in (ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE):
+        clauses.append("FALSE")
+    elif raw_node:
         p_node = add_param(raw_node)
         clauses.append(f'"node_key" = {p_node}')
+    else:
+        clauses.append(
+            '"node_key" = ('
+            "SELECT source_marker FROM block_smg_cdr.sources "
+            "ORDER BY sort_order ASC, node_name ASC LIMIT 1"
+            ")"
+        )
 
     return clauses
+
+
+async def _load_events_scoped_total_count(
+    conn: asyncpg.Connection,
+    _block: BlockDefinition,
+    custom_filters: dict[str, Any],
+) -> int | None:
+    """Fast O(1) count of indexed Syslog events for `(node, month)` or `(node, slot)` via `archive_blocks`."""
+    raw_node = str(custom_filters.get(NODE_CONTROL_ID) or "").strip()
+    if raw_node in (ALL_FILES_NODE_VALUE, UNASSIGNED_NODE_VALUE):
+        return 0
+
+    has_sources = await conn.fetchval("SELECT to_regclass('block_smg_cdr.sources') IS NOT NULL")
+    has_archives = await conn.fetchval(
+        "SELECT to_regclass('block_smg_syslog.archive_blocks') IS NOT NULL"
+    )
+    if not has_sources or not has_archives:
+        return None
+
+    if raw_node:
+        resolved_node = await conn.fetchval(
+            "SELECT source_marker FROM block_smg_cdr.sources WHERE source_marker = $1",
+            raw_node,
+        )
+    else:
+        resolved_node = await conn.fetchval(
+            """
+            SELECT source_marker
+            FROM block_smg_cdr.sources
+            ORDER BY sort_order ASC, node_name ASC
+            LIMIT 1
+            """
+        )
+    if not resolved_node:
+        return 0
+
+    part_bounds = await _resolve_events_partition_utc_bounds(conn)
+    if part_bounds is None:
+        return 0
+    min_part_utc, max_part_utc = part_bounds
+
+    raw_slot = str(custom_filters.get(SLOT_CONTROL_ID) or "").strip()
+    slot_dt: datetime | None = None
+    if raw_slot:
+        try:
+            slot_dt = datetime.fromisoformat(raw_slot).replace(tzinfo=None)
+        except ValueError:
+            slot_dt = None
+
+    if slot_dt is not None:
+        val = await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(line_count), 0)::bigint
+            FROM block_smg_syslog.archive_blocks
+            WHERE node_key = $1
+              AND slot_local_start = $2
+              AND slot_utc_start >= $3
+              AND slot_utc_start < $4
+            """,
+            str(resolved_node),
+            slot_dt,
+            min_part_utc,
+            max_part_utc,
+        )
+        return int(val or 0)
+
+    year, month, _key = parse_month_key(custom_filters.get(MONTH_CONTROL_ID))
+    start, end = month_bounds_naive_utc(year, month)
+    val = await conn.fetchval(
+        """
+        SELECT COALESCE(SUM(line_count), 0)::bigint
+        FROM block_smg_syslog.archive_blocks
+        WHERE node_key = $1
+          AND slot_local_start >= $2
+          AND slot_local_start < $3
+          AND slot_utc_start >= $4
+          AND slot_utc_start < $5
+        """,
+        str(resolved_node),
+        start,
+        end,
+        min_part_utc,
+        max_part_utc,
+    )
+    return int(val or 0)
 
 
 async def _load_events_toolbar_options(
     pool: asyncpg.Pool,
     _block: BlockDefinition,
-    _custom_filters: dict[str, Any] | None = None,
+    custom_filters: dict[str, Any] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
+    """Return dropdown options for `month` and `node` (`Узел связи`) — strictly individual SMG nodes."""
+    cflt = custom_filters or {}
+    raw_month_in = cflt.get(MONTH_CONTROL_ID)
+    explicit_month: str | None = None
+    if raw_month_in is not None and str(raw_month_in).strip():
+        try:
+            _, _, explicit_month = parse_month_key(raw_month_in)
+        except QueryValidationError:
+            explicit_month = None
+
     async with pool.acquire() as conn:
         has_sources = await conn.fetchval("SELECT to_regclass('block_smg_cdr.sources') IS NOT NULL")
         has_archives = await conn.fetchval(
             "SELECT to_regclass('block_smg_syslog.archive_blocks') IS NOT NULL"
         )
 
-        node_options: list[dict[str, Any]] = [
-            {"value": "__all__", "label": "Все узлы SMG", "default": True}
-        ]
-        if has_sources:
-            src_rows = await conn.fetch(
+        src_rows = (
+            await conn.fetch(
                 """
                 SELECT source_marker, node_name, timezone
                 FROM block_smg_cdr.sources
                 ORDER BY sort_order ASC, node_name ASC
                 """
             )
-            for r in src_rows:
-                mk = str(r["source_marker"])
-                node_options.append(
-                    {"value": mk, "label": f"{r['node_name']} ({r['timezone']})"}
+            if has_sources
+            else []
+        )
+
+        known_markers = {str(r["source_marker"]) for r in src_rows}
+        tz_by_marker = {str(r["source_marker"]): str(r["timezone"] or "") for r in src_rows}
+
+        counts: dict[tuple[str, str], int] = {}
+        if has_archives and src_rows:
+            part_bounds = await _resolve_events_partition_utc_bounds(conn)
+            if part_bounds is not None:
+                min_part_utc, max_part_utc = part_bounds
+                m_rows = await conn.fetch(
+                    """
+                    SELECT
+                        to_char(slot_local_start, 'YYYY-MM') AS month_key,
+                        node_key,
+                        COALESCE(SUM(line_count), 0)::bigint AS cnt
+                    FROM block_smg_syslog.archive_blocks_view
+                    WHERE slot_utc_start >= $1
+                      AND slot_utc_start < $2
+                    GROUP BY 1, 2
+                    """,
+                    min_part_utc,
+                    max_part_utc,
                 )
+                for r in m_rows:
+                    if r["month_key"] and r["node_key"]:
+                        counts[(str(r["month_key"]), str(r["node_key"]))] = int(r["cnt"] or 0)
 
-        month_counts: dict[str, int] = {}
-        if has_archives:
-            m_rows = await conn.fetch(
-                """
-                SELECT
-                    to_char(slot_local_start, 'YYYY-MM') AS month_key,
-                    COALESCE(SUM(line_count), 0)::bigint AS cnt
-                FROM block_smg_syslog.archive_blocks_view
-                GROUP BY 1
-                ORDER BY 1 DESC
-                LIMIT 24
-                """
-            )
-            for r in m_rows:
-                if r["month_key"]:
-                    month_counts[str(r["month_key"])] = int(r["cnt"] or 0)
+    req_node = str(cflt.get(NODE_CONTROL_ID) or "").strip()
+    default_node = str(src_rows[0]["source_marker"]) if src_rows else ""
+    active_node = req_node if req_node in known_markers else default_node
+    local_curr_key = _current_local_month_key(tz_by_marker.get(active_node))
 
-    cur_month = current_utc_month_key()
-    month_keys = list(month_counts.keys())
-    if cur_month not in month_counts:
-        month_keys.insert(0, cur_month)
-        month_counts[cur_month] = 0
+    month_counts: dict[str, int] = {}
+    if active_node:
+        for (mk, nk), cnt in counts.items():
+            if nk == active_node and cnt > 0:
+                month_counts[mk] = month_counts.get(mk, 0) + cnt
+    if local_curr_key not in month_counts:
+        month_counts[local_curr_key] = 0
+
+    non_empty_months = [mk for mk, cnt in month_counts.items() if cnt > 0]
+    if month_counts.get(local_curr_key, 0) > 0 or not non_empty_months:
+        default_month = local_curr_key
+    else:
+        default_month = max(non_empty_months)
+
+    active_month = explicit_month or default_month
+    if active_month not in month_counts:
+        month_counts[active_month] = 0
+
+    node_options: list[dict[str, Any]] = []
+    for r in src_rows:
+        mk = str(r["source_marker"])
+        name = str(r["node_name"])
+        cnt_in_month = counts.get((active_month, mk), 0)
+        node_options.append(
+            {
+                "value": mk,
+                "label": f"{name} ({_format_count(cnt_in_month)})",
+                "count": cnt_in_month,
+                "default": mk == default_node,
+            }
+        )
+
     month_options = [
         {
             "value": mk,
-            "label": format_ru_month_label(mk, month_counts.get(mk, 0)),
-            "count": month_counts.get(mk, 0),
-            **({"default": True} if idx == 0 else {}),
+            "label": format_ru_month_label(mk, month_counts[mk]),
+            "count": month_counts[mk],
+            "default": mk == default_month,
         }
-        for idx, mk in enumerate(month_keys)
+        for mk in sorted(month_counts.keys(), reverse=True)
     ]
 
     return {
@@ -350,6 +544,7 @@ SMG_SYSLOG_BLOCK = BlockDefinition(
             ),
             row_highlights=SMG_SYSLOG_EVENTS_HIGHLIGHTS,
             scope_where_builder=_build_events_scope_where,
+            scoped_total_count_loader=_load_events_scoped_total_count,
             toolbar_options_loader=_load_events_toolbar_options,
             global_search_columns=("message", "call_ctx", "app_tag", "subsystem"),
             global_search_placeholder="Поиск: текст, номер, [Cxxxxxx], RADIUS...",

@@ -43,6 +43,8 @@ def _canonical_scope_key(
     cflt = custom_filters or {}
     scope_ids = sorted(tc.id for tc in block.toolbar_controls if tc.is_scope)
     if scope_ids:
+        scope_id_set = set(scope_ids)
+        non_scope_ids = {tc.id for tc in block.toolbar_controls if not tc.is_scope}
         parts: list[tuple[str, str]] = []
         has_empty_scope = False
         for cid in scope_ids:
@@ -51,6 +53,15 @@ def _canonical_scope_key(
             if not val:
                 has_empty_scope = True
             parts.append((cid, val))
+        # Preserve implicit scope parameters (e.g. `slot` in SMG Syslog Events)
+        # while still ignoring non-scope toolbar toggles (`is_scope=False`).
+        for cid in sorted(cflt.keys()):
+            if cid in scope_id_set or cid in non_scope_ids:
+                continue
+            raw = cflt.get(cid)
+            val = str(raw).strip() if raw is not None else ""
+            if val:
+                parts.append((cid, val))
         if has_empty_scope:
             # Include current UTC date when a scope defaults dynamically (e.g. current month)
             parts.append(("__utc_date__", datetime.now(timezone.utc).strftime("%Y-%m-%d")))

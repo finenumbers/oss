@@ -424,7 +424,39 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert dl_hour.status_code == 200
     assert msk_accept_sid in gzip.decompress(dl_hour.content).decode("utf-8")
 
-    # 6. Query `smg_syslog` `events` view (90-day indexed table) scoped to 10-min slot
+    # 6. Query `smg_syslog` `events` view (7-day indexed table) — strictly individual SMG nodes (no "__all__")
+    meta_ev = (await client.get(f"/api/blocks/{SMG_SYSLOG_BLOCK_ID}/meta", params={"view": "events"})).json()
+    node_opts = meta_ev["toolbar_options"]["node"]
+    assert [o["value"] for o in node_opts] == ["SMG-MSK-01", "SMG-NSK-01"]
+    assert all(o["value"] != "__all__" and "Все узлы" not in o["label"] for o in node_opts)
+    assert node_opts[0]["default"] is True
+    assert node_opts[0]["count"] == len(msk_lines)
+    assert node_opts[1]["default"] is False
+    assert node_opts[1]["count"] == 1
+
+    # Attempting "__all__" MUST return 0 rows (never a combined multi-SMG array)
+    ev_all_resp = (
+        await client.post(
+            f"/api/blocks/{SMG_SYSLOG_BLOCK_ID}/rows",
+            json={"view": "events", "custom_filters": {"node": "__all__", "month": "2026-12"}},
+        )
+    ).json()
+    assert ev_all_resp["rows"] == []
+    assert ev_all_resp["table_total"] == 0
+
+    # Omitting `node` defaults strictly to the first configured SMG node (SMG-MSK-01)
+    ev_default_resp = (
+        await client.post(
+            f"/api/blocks/{SMG_SYSLOG_BLOCK_ID}/rows",
+            json={"view": "events", "custom_filters": {"month": "2026-12"}, "limit": 5},
+        )
+    ).json()
+    assert len(ev_default_resp["rows"]) == 5
+    assert ev_default_resp["has_more"] is True
+    assert ev_default_resp["table_total"] == len(msk_lines)
+    assert all(r["node_name"] == "Москва" for r in ev_default_resp["rows"])
+
+    # Scoped to 10-min slot (verifies slot cache isolation vs full-month scoped_total)
     ev_http = await client.post(
         f"/api/blocks/{SMG_SYSLOG_BLOCK_ID}/rows",
         json={
@@ -434,13 +466,33 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
                 "month": "2026-12",
                 "slot": "2026-12-28T17:10:00",
             },
+            "limit": 5,
         },
     )
     assert ev_http.status_code == 200, ev_http.text
     ev_resp = ev_http.json()
     assert ev_resp["table_total"] == len(msk_lines)
+    assert len(ev_resp["rows"]) == 5
     # Secret must NEVER appear in DB events table
     assert all("HiddenSecret99" not in str(r["message"]) for r in ev_resp["rows"])
+
+    # Empty 10-min slot in same month/node MUST NOT inherit cached full-month total
+    ev_empty_slot = (
+        await client.post(
+            f"/api/blocks/{SMG_SYSLOG_BLOCK_ID}/rows",
+            json={
+                "view": "events",
+                "custom_filters": {
+                    "node": "SMG-MSK-01",
+                    "month": "2026-12",
+                    "slot": "2026-12-28T17:20:00",
+                },
+                "limit": 5,
+            },
+        )
+    ).json()
+    assert ev_empty_slot["rows"] == []
+    assert ev_empty_slot["table_total"] == 0
 
     # 7. Ingest synthetic SMG CDR file matching BOTH Moscow calls -> verify `antifraud_status` & AntiFraud modal API
     headers = [f.csv_header for f in SMG_CDR_FIELDS]
@@ -563,17 +615,26 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert ctx_data["line_count"] >= 8
     assert all("HiddenSecret99" not in ln for ln in ctx_data["lines"])
 
-    # 10. Verify 7-day partition retention & optimized index set (migration 002)
+    # 10. Verify 7-day partition retention & optimized index set (migrations 002 & 003)
     old_ts = datetime.now(timezone.utc) - timedelta(days=10)
     async with pool.acquire() as conn:
-        # Bloated GIN trigram & low-cardinality B-tree indexes must be absent after migration 002
+        # Bloated GIN trigram, low-cardinality B-tree, and legacy sort-order indexes must be absent
         for dropped_idx in (
             "block_smg_syslog.idx_smg_syslog_events_message_trgm",
             "block_smg_syslog.idx_smg_syslog_events_node_stream",
             "block_smg_syslog.idx_smg_syslog_events_node_subsystem",
             "block_smg_syslog.idx_smg_syslog_events_node_severity",
+            "block_smg_syslog.idx_smg_syslog_events_node_time",
+            "block_smg_syslog.idx_smg_syslog_events_node_slot",
         ):
             assert await conn.fetchval("SELECT to_regclass($1) IS NULL", dropped_idx) is True
+
+        # QueryEngine-aligned sort indexes (event_time DESC NULLS LAST, id ASC) must exist
+        for expected_idx in (
+            "block_smg_syslog.idx_smg_syslog_events_node_time_desc_id_asc",
+            "block_smg_syslog.idx_smg_syslog_events_node_slot_time_desc_id_asc",
+        ):
+            assert await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", expected_idx) is True
 
         old_part = await conn.fetchval(
             "SELECT block_smg_syslog.ensure_events_partition($1::timestamptz)",
@@ -707,14 +768,29 @@ def test_events_scope_where_adds_received_at_partition_pruning_and_seeded_archiv
     assert any('"received_at" <' in c for c in clauses_slot)
     assert any('"slot_local_start" =' in c for c in clauses_slot)
 
+    params_all: list[Any] = []
+    clauses_all = _build_events_scope_where(
+        {"node": "__all__", "month": "2026-12"},
+        lambda v: (params_all.append(v), f"${len(params_all)}")[1],
+    )
+    assert "FALSE" in clauses_all
+
+    params_default: list[Any] = []
+    clauses_default = _build_events_scope_where(
+        {"month": "2026-12"},
+        lambda v: (params_default.append(v), f"${len(params_default)}")[1],
+    )
+    assert any("FROM block_smg_cdr.sources" in c for c in clauses_default)
+
     params_month: list[Any] = []
     clauses_month = _build_events_scope_where(
-        {"node": "__all__", "month": "2026-12"},
+        {"node": "SMG-MSK-01", "month": "2026-12"},
         lambda v: (params_month.append(v), f"${len(params_month)}")[1],
     )
     assert any('"received_at" >=' in c for c in clauses_month)
     assert any('"received_at" <' in c for c in clauses_month)
     assert any('"event_time" >=' in c for c in clauses_month)
+    assert any('"node_key" =' in c for c in clauses_month)
 
     # Verify seed_existing_slot_stats preserves pre-restart line_count without rescanning
     slot_dt = datetime(2026, 12, 28, 17, 30, 0)
