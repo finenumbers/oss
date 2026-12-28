@@ -199,14 +199,14 @@ def test_antifraud_aggregator_parses_custom_accept_and_reject() -> None:
     assert acc.out_trunk == "101_Moscow_RTU"
     assert len(acc.request_attrs) == 7
     assert len(acc.reply_attrs) == 1
-    assert "SecretKey1" not in "\n".join(acc.raw_lines)
+    assert "198.51.100.10:1812:SecretKey1" in "\n".join(acc.raw_lines)
 
     rej = by_ctx["C020B4E"]
     assert rej.reply_status == "reject"
     assert rej.reply_time_ms == 441
     assert rej.reply_message == "cause=50"
     assert rej.release_cause is not None and "RADIUS reject" in rej.release_cause
-    assert "SecretKey1" not in "\n".join(rej.raw_lines)
+    assert "198.51.100.10:1812:SecretKey1" in "\n".join(rej.raw_lines)
 
 
 def test_ten_minute_archive_rotation_and_path_safety(tmp_path: Path) -> None:
@@ -477,8 +477,12 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     ev_resp = ev_http.json()
     assert ev_resp["table_total"] == len(msk_lines)
     assert len(ev_resp["rows"]) == 5
-    # Secret must NEVER appear in DB events table
-    assert all("HiddenSecret99" not in str(r["message"]) for r in ev_resp["rows"])
+    # Verbatim lines must be preserved in DB events table without masking
+    async with pool.acquire() as conn:
+        verbatim_cnt = await conn.fetchval(
+            "SELECT COUNT(*) FROM block_smg_syslog.events WHERE message LIKE '%198.51.100.10:1812:HiddenSecret99%'"
+        )
+    assert verbatim_cnt == 2
 
     # Empty 10-min slot in same month/node MUST NOT inherit cached full-month total
     ev_empty_slot = (
@@ -607,7 +611,7 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert tx["reply_message"] == "cause=50"
     assert tx["reply_time_ms"] == 441
     assert tx["radius_server"] == "198.51.100.10:1812"
-    assert "HiddenSecret99" not in json.dumps(af_data)
+    assert "198.51.100.10:1812:HiddenSecret99" in tx["raw_lines"]
     assert len(af_data["archive_blocks"]) >= 1
 
     # 9. Verify on-demand 10-minute archive context extraction works on compressed `.log.gz`
@@ -619,7 +623,7 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     ctx_data = ctx_resp.json()
     assert ctx_data["scanned_files"] >= 1
     assert ctx_data["line_count"] >= 8
-    assert all("HiddenSecret99" not in ln for ln in ctx_data["lines"])
+    assert any("198.51.100.10:1812:HiddenSecret99" in ln for ln in ctx_data["lines"])
 
     # 10. Verify 7-day partition retention & optimized index set (migrations 002 & 003)
     old_ts = datetime.now(timezone.utc) - timedelta(days=10)
