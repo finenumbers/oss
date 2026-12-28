@@ -318,7 +318,7 @@ async def import_marking_xlsx(
         parse_xlsx_table,
         raw_bytes,
         required_columns=("Номер",),
-        optional_columns=("Клиент", "Поставщик", *_EDITABLE_HEADER_TO_COL.keys()),
+        optional_columns=tuple(_EDITABLE_HEADER_TO_COL.keys()),
     )
     if not parsed_rows:
         raise XlsxImportError("В файле XLSX нет строк с данными для загрузки.")

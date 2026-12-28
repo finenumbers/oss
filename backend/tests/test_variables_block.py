@@ -465,12 +465,13 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
     )
     assert desc_imp.status_code == 200
 
-    # Export XLSX from Marking must NOT contain "Поставщик"
+    # Export XLSX from Marking must NOT contain "Поставщик", and must highlight editable headers
     exp_marking = await client.post("/api/blocks/variables_marking/export/xlsx", json={})
     assert exp_marking.status_code == 200
-    wb_m = load_workbook(io.BytesIO(exp_marking.content), read_only=True, data_only=True)
+    wb_m = load_workbook(io.BytesIO(exp_marking.content), read_only=False, data_only=True)
     ws_m = wb_m[wb_m.sheetnames[0]]
     exp_marking_headers = list(next(ws_m.iter_rows(values_only=True)))
+    marking_header_cells = [ws_m.cell(row=1, column=idx) for idx in range(1, 11)]
     wb_m.close()
     assert "Поставщик" not in exp_marking_headers
     assert exp_marking_headers == [
@@ -485,8 +486,14 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
         "МАВ Билайн",
         "МАВ Т2",
     ]
+    for cell in marking_header_cells[:2]:  # Клиент, Номер -> neutral
+        assert cell.fill.fgColor.rgb == "FFF1F5F9"
+    for cell in marking_header_cells[2:]:  # Маркировка *, МАВ * -> highlighted editable
+        assert cell.fill.fgColor.rgb == "FFDCFCE7"
+        assert cell.font.color.rgb == "FF14532D"
 
-    # Import XLSX into Marking: "Поставщик" (even if present in a legacy file) is ignored!
+    # Import XLSX into Marking: "Поставщик" (even if present in a legacy file) and footer notes
+    # in reference columns ("Клиент"/"Поставщик") are ignored!
     marking_xlsx = _make_xlsx_bytes(
         [
             "Клиент",
@@ -504,6 +511,7 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
         [
             ["Игнорируется", "Посторонний Поставщик", "73430000001", "Тест Бренд", "Альфа", "Альфа-Б", "Альфа Т2", "Да", "Нет", "Ок", "Коммент"],
             ["Несуществующий", "Другой", "79000009999", "Призрак", None, None, None, None, None, None, None],
+            ["Итоговая строка", "Примечание", None, None, None, None, None, None, None, None, None],
         ],
     )
     imp_marking = await client.post(

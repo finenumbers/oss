@@ -36,6 +36,10 @@ EXPORT_FETCH_BATCH_SIZE = 5_000
 LOCAL_PHONE_7_RE = re.compile(r"^\d{7}$")
 SHEET_INVALID_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
 FILENAME_INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+XLSX_HEADER_BG_COLOR = "#F1F5F9"
+XLSX_HEADER_FONT_COLOR = "#0F172A"
+XLSX_EDITABLE_HEADER_BG_COLOR = "#DCFCE7"
+XLSX_EDITABLE_HEADER_FONT_COLOR = "#14532D"
 
 _XLSX_EXPORT_SEMAPHORES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
@@ -260,14 +264,24 @@ async def export_block_to_xlsx(
                 align = col.effective_align
                 ws.set_column(col_idx, col_idx, _estimate_column_width(col))
 
+                header_bg = (
+                    XLSX_EDITABLE_HEADER_BG_COLOR
+                    if col.import_xlsx_editable
+                    else XLSX_HEADER_BG_COLOR
+                )
+                header_fg = (
+                    XLSX_EDITABLE_HEADER_FONT_COLOR
+                    if col.import_xlsx_editable
+                    else XLSX_HEADER_FONT_COLOR
+                )
                 header_formats.append(
                     workbook.add_format(
                         {
                             **font_props,
                             **border_props,
                             "bold": True,
-                            "font_color": "#0F172A",
-                            "bg_color": "#F1F5F9",
+                            "font_color": header_fg,
+                            "bg_color": header_bg,
                             "align": align,
                             "valign": "vcenter",
                         }

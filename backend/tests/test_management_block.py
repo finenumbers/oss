@@ -1247,12 +1247,14 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
     assert r3["status"] == "Неактивно"
 
     # 5. Export XLSX and verify exact 12 headers (status must NOT be exported)
+    #    and visual header highlight for editable columns (Категория, Поставщик) vs reference columns
     exp_resp = await client.post("/api/blocks/management_description/export/xlsx", json={})
     assert exp_resp.status_code == 200
     assert exp_resp.headers.get("X-Export-Row-Count") == "3"
-    wb = load_workbook(io.BytesIO(exp_resp.content), read_only=True, data_only=True)
+    wb = load_workbook(io.BytesIO(exp_resp.content), read_only=False, data_only=True)
     ws = wb[wb.sheetnames[0]]
     exported_rows = list(ws.iter_rows(values_only=True))
+    header_cells = [ws.cell(row=1, column=idx) for idx in range(1, 13)]
     wb.close()
     assert list(exported_rows[0]) == [
         "Категория",
@@ -1269,17 +1271,92 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
         "Название",
     ]
     assert len(exported_rows) == 4  # header + 3 rows
+    for cell in header_cells[:2]:  # Категория, Поставщик -> highlighted editable headers
+        assert cell.fill.fgColor.rgb == "FFDCFCE7"
+        assert cell.font.color.rgb == "FF14532D"
+    for cell in header_cells[2:]:  # Reference / key columns -> neutral header style
+        assert cell.fill.fgColor.rgb == "FFF1F5F9"
+        assert cell.font.color.rgb == "FF0F172A"
 
-    # 6. Import edited XLSX into Описание:
+    # 6. Import edited full 12-column XLSX into Описание:
     # - 74951112233: set Category='Золотой', clear Supplier (empty cell) -> must clear in Marking too!
     # - 79002223344: set Category='Серебряный', Supplier='Новый Поставщик' -> must sync to Marking!
     # - 74950000000: unknown number -> must be skipped!
+    # - Modified reference columns (Источник/Город/Клиент/Канальность/Оператор/География/Название)
+    #   must be completely ignored, and a summary footer row with values ONLY in reference columns
+    #   must NOT break the import!
     import_xlsx = _make_xlsx_bytes(
-        ["Категория", "Поставщик", "ABC", "Номер"],
         [
-            ["Золотой", "", "+7 (495)", "111-22-33"],
-            ["Серебряный", "Новый Поставщик", "+7 (900)", "222-33-44"],
-            ["Лишний", "Неизвестный", "+7 (495)", "000-00-00"],
+            "Категория",
+            "Поставщик",
+            "Источник",
+            "Город",
+            "Регион",
+            "ABC",
+            "Номер",
+            "Клиент",
+            "Канальность",
+            "Оператор связи",
+            "География",
+            "Название",
+        ],
+        [
+            [
+                "Золотой",
+                "",
+                "Подменённый источник",
+                "Другой город",
+                "Другой регион",
+                "+7 (495)",
+                "111-22-33",
+                "Подменённый клиент",
+                999,
+                "Подменённый оператор",
+                "Подменённая география",
+                "Подменённое название",
+            ],
+            [
+                "Серебряный",
+                "Новый Поставщик",
+                "Подменённый источник 2",
+                "Другой город 2",
+                "Другой регион 2",
+                "+7 (900)",
+                "222-33-44",
+                "Подменённый клиент 2",
+                888,
+                "Подменённый оператор 2",
+                "Подменённая география 2",
+                "Подменённое название 2",
+            ],
+            [
+                "Лишний",
+                "Неизвестный",
+                "Вручную",
+                None,
+                None,
+                "+7 (495)",
+                "000-00-00",
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "Итого (примечание в справочной колонке)",
+                15,
+                None,
+                None,
+                "Footer note",
+            ],
         ],
     )
     imp_res = await client.post(
@@ -1293,15 +1370,25 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
     assert imp_body["skipped"] == 1
     assert imp_body["row_count"] == 3
 
-    # Verify Описание updated and Маркировка synced (both update & clear!)
+    # Verify Описание updated ONLY Категория/Поставщик (reference columns untouched!)
+    # and Маркировка synced (both update & clear!)
     rows_after = {
         r["equipment_name"]: r
         for r in (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
     }
     assert rows_after["Term_Active_MSK"]["category"] == "Золотой"
     assert rows_after["Term_Active_MSK"]["supplier"] is None
+    assert rows_after["Term_Active_MSK"]["source"] == "TestProviderA"
+    assert rows_after["Term_Active_MSK"]["city"] == "г. Москва"
+    assert rows_after["Term_Active_MSK"]["client"] == "Клиент Альфа"
+    assert rows_after["Term_Active_MSK"]["channels"] == 10
+    assert rows_after["Term_Active_MSK"]["operator"] == "ООО ТестТел-МСК"
+    assert rows_after["Term_Active_MSK"]["geography"] == "Город Москва"
     assert rows_after["Term_Active_Mob"]["category"] == "Серебряный"
     assert rows_after["Term_Active_Mob"]["supplier"] == "Новый Поставщик"
+    assert rows_after["Term_Active_Mob"]["source"] == "TestProviderA, TestProviderB"
+    assert rows_after["Term_Active_Mob"]["client"] == "Клиент Бета"
+    assert rows_after["Term_Active_Mob"]["channels"] == 5
 
     async with pool.acquire() as conn:
         m_sup_1 = await conn.fetchval(
@@ -1429,3 +1516,27 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
         data={"mode": "merge"},
     )
     assert bad_res.status_code == 400
+
+    # 11. Raw fallback match for a non-standard 10-digit RTU endpoint_number (ABC is blank)
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(401, True, "Term_Raw10", "Клиент Raw10", "9991234567", 1),
+        ],
+    )
+    raw10_xlsx = _make_xlsx_bytes(
+        ["Категория", "Поставщик", "ABC", "Номер"],
+        [["Спец", "Провайдер-Raw10", None, "9991234567"]],
+    )
+    raw10_res = await client.post(
+        "/api/blocks/management_description/import/xlsx",
+        files={"file": ("raw10.xlsx", raw10_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "merge"},
+    )
+    assert raw10_res.status_code == 200
+    assert raw10_res.json()["updated"] == 1
+    assert raw10_res.json()["skipped"] == 0
+    raw10_rows = (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
+    assert raw10_rows[0]["category"] == "Спец"
+    assert raw10_rows[0]["supplier"] == "Провайдер-Raw10"

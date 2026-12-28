@@ -23,6 +23,7 @@ MANAGEMENT_DESCRIPTION_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=155,
         min_width=110,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="supplier",
@@ -30,6 +31,7 @@ MANAGEMENT_DESCRIPTION_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=165,
         min_width=115,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="source",
@@ -168,8 +170,10 @@ MANAGEMENT_DESCRIPTION_BLOCK = BlockDefinition(
         ("merge", "Обновить Категорию и Поставщика для существующих номеров РТУ"),
     ),
     import_xlsx_hint=(
-        "Обновятся столбцы «Категория» и/или «Поставщик» по полному номеру из «ABC» + «Номер» "
-        "(или 11-значного «Номера»). Столбец «Поставщик» синхронизируется с разделом «Переменные → Маркировка». "
+        "При импорте обновляются только столбцы «Категория» и/или «Поставщик» "
+        "(в экспортируемом XLSX их заголовки выделены цветом). Строки сопоставляются по полному номеру "
+        "из «ABC» + «Номер» (или 11-значного «Номера»); остальные столбцы выгрузки справочные и при импорте "
+        "игнорируются. «Поставщик» синхронизируется с разделом «Переменные → Маркировка». "
         "Пустая ячейка очищает значение; номера, отсутствующие в РТУ, пропускаются."
     ),
     import_xlsx_handler=import_rtu_descriptions_xlsx,

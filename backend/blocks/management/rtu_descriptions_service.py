@@ -320,28 +320,18 @@ async def import_rtu_descriptions_xlsx(
 ) -> dict[str, Any]:
     """Import manual `Категория` and/or `Поставщик` from XLSX matched by full phone number.
 
-    - Matches rows by full phone number derived from `ABC` + `Номер` (or 11-digit `Номер`).
-    - Updates only editable columns present in the uploaded XLSX; blank cells clear values.
+    - Matches rows by full phone number derived from `ABC` + `Номер` (or raw `Номер` fallback).
+    - Reads and updates ONLY `Категория` and/or `Поставщик` (if present); blank cells clear values.
+    - Reference columns exported for manual editing (`Источник`, `Город`, `Регион`, `Клиент`,
+      `Канальность`, `Оператор связи`, `География`, `Название`) are ignored during parsing.
     - Skips rows whose number does not exist in `block_management.rtu_numbers`.
-    - Synchronizes `Поставщик` bidirectionally with `block_variables.marking.supplier`.
+    - Synchronizes `Поставщик` into `block_variables.marking.supplier`.
     """
     parsed_rows = await asyncio.to_thread(
         parse_xlsx_table,
         raw_bytes,
         required_columns=("Номер",),
-        optional_columns=(
-            "ABC",
-            "Категория",
-            "Поставщик",
-            "Источник",
-            "Город",
-            "Регион",
-            "Клиент",
-            "Канальность",
-            "Оператор связи",
-            "География",
-            "Название",
-        ),
+        optional_columns=("ABC", "Категория", "Поставщик"),
         column_aliases={
             "ABC": ("ABC", "АВС"),
             "Номер": ("Номер", "Номер телефона", "Телефон"),
@@ -361,23 +351,25 @@ async def import_rtu_descriptions_xlsx(
     has_category = "Категория" in present_editable_headers
     has_supplier = "Поставщик" in present_editable_headers
 
-    # Deduplicate by full_number (last row in file wins)
-    updates_by_number: dict[str, dict[str, str | None]] = {}
+    # Preserve row order and optional raw fallback (for non-standard RTU numbers when ABC is blank)
+    parsed_entries: list[tuple[str, str | None, dict[str, str | None]]] = []
     for row_num, row_dict in parsed_rows:
-        full_number = extract_full_number_from_xlsx_row(
-            row_dict.get("ABC"),
-            row_dict.get("Номер"),
-        )
+        abc_raw = row_dict.get("ABC")
+        number_raw = row_dict.get("Номер")
+        full_number = extract_full_number_from_xlsx_row(abc_raw, number_raw)
         if not full_number:
             raise XlsxImportError(f"Строка {row_num}: не указан корректный «Номер».")
+        raw_fallback = clean_xlsx_text(number_raw) if clean_xlsx_text(abc_raw) is None else None
+        if raw_fallback == full_number:
+            raw_fallback = None
         values: dict[str, str | None] = {}
         if has_category:
             values["category"] = clean_xlsx_text(row_dict.get("Категория"))
         if has_supplier:
             values["supplier"] = clean_xlsx_text(row_dict.get("Поставщик"))
-        updates_by_number[full_number] = values
+        parsed_entries.append((full_number, raw_fallback, values))
 
-    if not updates_by_number:
+    if not parsed_entries:
         raise XlsxImportError("В файле XLSX нет валидных номеров для обновления.")
 
     marking_synced_total: int | None = None
@@ -406,13 +398,19 @@ async def import_rtu_descriptions_xlsx(
             )
             existing_numbers = {str(r["full_number"]) for r in existing_rows}
 
-            matched_numbers: list[str] = []
-            skipped = 0
-            for number in updates_by_number:
-                if number in existing_numbers:
-                    matched_numbers.append(number)
+            # Resolve against RTU numbers (deduplicate by matched key; last row in file wins)
+            updates_by_number: dict[str, dict[str, str | None]] = {}
+            unmatched_keys: set[str] = set()
+            for full_number, raw_fallback, values in parsed_entries:
+                if full_number in existing_numbers:
+                    updates_by_number[full_number] = values
+                elif raw_fallback is not None and raw_fallback in existing_numbers:
+                    updates_by_number[raw_fallback] = values
                 else:
-                    skipped += 1
+                    unmatched_keys.add(full_number)
+
+            matched_numbers = list(updates_by_number.keys())
+            skipped = len(unmatched_keys)
 
             if matched_numbers:
                 if has_category and has_supplier:

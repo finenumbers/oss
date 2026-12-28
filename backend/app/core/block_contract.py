@@ -48,6 +48,7 @@ class ColumnSpec:
     cell_action: str | None = None
     tz_aware: bool = False
     export_xlsx: bool = True
+    import_xlsx_editable: bool = False
 
     def __post_init__(self) -> None:
         validate_identifier(self.key, "column key")

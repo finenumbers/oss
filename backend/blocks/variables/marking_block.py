@@ -44,6 +44,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=155,
         min_width=115,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="marking_megafon",
@@ -51,6 +52,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=165,
         min_width=120,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="marking_beeline",
@@ -58,6 +60,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=160,
         min_width=120,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="marking_t2",
@@ -65,6 +68,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=145,
         min_width=110,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="mav_mts",
@@ -72,6 +76,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=130,
         min_width=100,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="mav_megafon",
@@ -79,6 +84,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=140,
         min_width=105,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="mav_beeline",
@@ -86,6 +92,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=135,
         min_width=105,
+        import_xlsx_editable=True,
     ),
     ColumnSpec(
         key="mav_t2",
@@ -93,6 +100,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=120,
         min_width=95,
+        import_xlsx_editable=True,
     ),
 )
 
@@ -149,9 +157,9 @@ VARIABLES_MARKING_BLOCK = BlockDefinition(
         ("merge", "Обновить данные существующих номеров РТУ по столбцу «Номер»"),
     ),
     import_xlsx_hint=(
-        "Обновятся столбцы Маркировка (МТС/Мегафон/Билайн/Т2) и МАВ (МТС/Мегафон/Билайн/Т2) "
-        "для номеров, присутствующих в РТУ. Столбцы «Номер» и «Клиент» синхронизируются с РТУ, "
-        "«Поставщик» загружается из раздела «Управление → Описание»."
+        "При импорте обновляются только столбцы Маркировка (МТС/Мегафон/Билайн/Т2) и МАВ (МТС/Мегафон/Билайн/Т2) "
+        "(в экспортируемом XLSX их заголовки выделены цветом) для номеров, присутствующих в РТУ. "
+        "Столбцы «Номер» и «Клиент» синхронизируются с РТУ, «Поставщик» загружается из раздела «Управление → Описание»."
     ),
     import_xlsx_handler=import_marking_xlsx,
     startup_hook=startup_sync_marking,
