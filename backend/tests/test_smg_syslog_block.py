@@ -260,10 +260,10 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     archive_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(settings, "oss_syslog_archive_dir", str(archive_dir))
 
-    # 1. Verify `smg_syslog` block registered in `smg_cdr` group right below `smg_cdr_raw`
+    # 1. Verify `smg_syslog` block registered in `smg_cdr` group after `smg_parking`
     catalog = (await client.get("/api/blocks")).json()
     smg_blocks = [b for b in catalog["blocks"] if b["group_id"] == SMG_CDR_GROUP_ID]
-    assert [b["id"] for b in smg_blocks] == ["smg_cdr_details", "smg_cdr_raw", "smg_syslog"]
+    assert [b["id"] for b in smg_blocks] == ["smg_cdr_details", "smg_cdr_raw", "smg_parking", "smg_syslog"]
 
     # 2. Configure two SMG nodes in different timezones + enable Syslog UDP settings
     save_res = await client.put(

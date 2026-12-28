@@ -20,6 +20,7 @@ from blocks.rtu_cdr.ftp_config import (
     parse_ftp_runtime_settings,
 )
 from blocks.smg_cdr.scope import VIEW_KEY_FILES, rebuild_monthly_node_stats
+from blocks.smg_parking.config import parse_parking_ssh_settings
 from blocks.smg_syslog.config import (
     SMG_SYSLOG_BLOCK_ID,
     parse_antifraud_servers,
@@ -152,9 +153,10 @@ async def validate_smg_group_settings(
                             f"В источнике SMG #{idx} указан неизвестный часовой пояс: {tz_name!r}."
                         ) from exc
 
-    # Validate Syslog settings (IP whitelist & DB retention days) and AntiFraud RADIUS servers
+    # Validate Syslog settings (IP whitelist & DB retention days), AntiFraud RADIUS servers, and Parking SSH
     parse_syslog_runtime_settings(final_settings)
     parse_antifraud_servers(final_settings, strict=True)
+    parse_parking_ssh_settings(final_settings, strict=True)
 
 
 async def sync_smg_sources_table_in_tx(

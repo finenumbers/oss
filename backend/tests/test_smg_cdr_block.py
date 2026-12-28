@@ -558,8 +558,13 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert group_ids.index("smg_cdr") == group_ids.index("rtu_cdr") + 1
     assert group_ids.index("numbering") == group_ids.index("smg_cdr") + 1
     smg_blocks = [b for b in catalog["blocks"] if b["group_id"] == "smg_cdr"]
-    assert [b["id"] for b in smg_blocks] == [SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID, "smg_syslog"]
-    assert [b["title"] for b in smg_blocks] == ["Детализация", "Сырые данные", "Syslog"]
+    assert [b["id"] for b in smg_blocks] == [
+        SMG_CDR_DETAILS_BLOCK_ID,
+        SMG_CDR_RAW_BLOCK_ID,
+        "smg_parking",
+        "smg_syslog",
+    ]
+    assert [b["title"] for b in smg_blocks] == ["Детализация", "Сырые данные", "Паркинг", "Syslog"]
 
     # 2. Settings API: structured list field + validation (duplicate node_name/marker, FTP login collision)
     s_get = await client.get("/api/block-groups/smg_cdr/settings")
@@ -577,6 +582,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert [ct["id"] for ct in s_data["connection_tests"]] == [
         "smg_cdr_ftp_selfcheck",
         "smg_syslog_selfcheck",
+        "smg_parking_ssh_selfcheck",
     ]
 
     # Duplicate marker rejected

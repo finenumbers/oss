@@ -618,6 +618,33 @@ export const BlockSettingsModal: React.FC<BlockSettingsModalProps> = ({ groupId,
             value={String(draftValues[field.key] ?? field.default ?? '03:00')}
             onChange={(e) => handleFieldChange(field.key, e.target.value)}
           />
+        ) : field.type === 'textarea' && field.secret ? (
+          <div className="oss-settings-secret-textarea-row">
+            <textarea
+              id={inputId}
+              className="oss-settings-textarea oss-settings-textarea-mono"
+              rows={4}
+              spellCheck={false}
+              autoComplete="off"
+              value={String(draftValues[field.key] ?? '')}
+              placeholder={
+                isSecretSaved
+                  ? '•••••••• (сохранено — оставьте пустым, чтобы не менять)'
+                  : (field.placeholder ?? undefined)
+              }
+              onChange={(e) => handleFieldChange(field.key, e.target.value)}
+            />
+            {isSecretSaved && (
+              <button
+                type="button"
+                className="oss-btn oss-settings-secret-clear-btn"
+                onClick={() => handleMarkClearSecret(field.key)}
+                title="Удалить сохранённое значение при сохранении"
+              >
+                Очистить
+              </button>
+            )}
+          </div>
         ) : field.type === 'textarea' ? (
           <textarea
             id={inputId}

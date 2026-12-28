@@ -358,22 +358,26 @@ async def resolve_effective_settings(
 
     stored = await get_group_settings_raw(pool, spec.group_id)
 
-    # Security (C-2): if a URL setting's scheme/host/port changes relative to DB,
-    # never reuse stored secrets from the same section (prevents credential exfiltration via test-connection).
+    # Security (C-2): if a URL setting's scheme/host/port (or an endpoint target field such as SSH host/port)
+    # changes relative to DB, never reuse stored secrets from the same section
+    # (prevents credential exfiltration via test-connection).
     changed_url_sections: set[str] = set()
     for key, field in field_map.items():
-        if field.type != "url":
+        if field.type != "url" and not field.affects_section_secrets:
             continue
-        stored_url = (stored.get(key) or "").strip()
-        if not stored_url:
+        stored_val = (stored.get(key) or "").strip()
+        if not stored_val:
             continue
         if key in clear_set:
             changed_url_sections.add(_field_section(field))
             continue
         if key in submitted:
             raw_new = submitted[key]
-            new_url = "" if raw_new is None else str(raw_new).strip()
-            if _url_origin_tuple(stored_url) != _url_origin_tuple(new_url):
+            new_val = "" if raw_new is None else str(raw_new).strip()
+            if field.type == "url":
+                if _url_origin_tuple(stored_val) != _url_origin_tuple(new_val):
+                    changed_url_sections.add(_field_section(field))
+            elif stored_val.lower() != new_val.lower():
                 changed_url_sections.add(_field_section(field))
 
     effective: dict[str, str] = {}
@@ -440,23 +444,26 @@ async def save_group_settings(
             )
             existing_by_key = {row["setting_key"]: row for row in existing_rows}
 
-            # Security (C-2): changing a URL field's scheme/host/port requires explicitly
-            # re-entering or clearing any stored secret in the same section.
+            # Security (C-2): changing a URL field's scheme/host/port (or endpoint target such as SSH host/port)
+            # requires explicitly re-entering or clearing any stored secret in the same section.
             changed_url_sections: set[str] = set()
             for key, field in field_map.items():
-                if field.type != "url":
+                if field.type != "url" and not field.affects_section_secrets:
                     continue
                 prev_row = existing_by_key.get(key)
-                prev_url = str(prev_row["value"]).strip() if prev_row is not None else ""
-                if not prev_url:
+                prev_val = str(prev_row["value"]).strip() if prev_row is not None else ""
+                if not prev_val:
                     continue
                 if key in clear_set:
                     changed_url_sections.add(_field_section(field))
                     continue
                 if key in values:
                     raw_new = values[key]
-                    new_url = "" if raw_new is None else str(raw_new).strip()
-                    if _url_origin_tuple(prev_url) != _url_origin_tuple(new_url):
+                    new_val = "" if raw_new is None else str(raw_new).strip()
+                    if field.type == "url":
+                        if _url_origin_tuple(prev_val) != _url_origin_tuple(new_val):
+                            changed_url_sections.add(_field_section(field))
+                    elif prev_val.lower() != new_val.lower():
                         changed_url_sections.add(_field_section(field))
 
             if changed_url_sections:

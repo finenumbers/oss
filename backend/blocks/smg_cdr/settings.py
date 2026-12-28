@@ -14,6 +14,10 @@ from blocks.smg_cdr.config import (
     sync_smg_sources_after_save,
     validate_smg_group_settings,
 )
+from blocks.smg_parking.config import (
+    DEFAULT_PARKING_SSH_PORT,
+    check_smg_parking_ssh_connection,
+)
 from blocks.smg_syslog.config import (
     ANTIFRAUD_SERVER_ROLE_OPTIONS,
     DEFAULT_SYSLOG_DB_RETENTION_DAYS,
@@ -25,6 +29,7 @@ from blocks.smg_syslog.config import (
 
 _SOURCES_SECTION = "Источники SMG-1016M (Узлы связи)"
 _ANTIFRAUD_SERVERS_SECTION = "Серверы АнтиФрод (RADIUS)"
+_PARKING_SSH_SECTION = "Сервер паркинга АнтиФрод (SSH)"
 _FTP_SECTION = "Приём CDR-файлов по FTP (сервер)"
 _CSV_SECTION = "Параметры разбора CDR-файлов (CSV)"
 _SYSLOG_SECTION = "Приём Syslog-данных (UDP-сервер)"
@@ -324,6 +329,81 @@ SMG_CDR_SETTINGS = GroupSettingsSpec(
                 ),
             ),
         ),
+        SettingFieldSpec(
+            key="parking_ssh_enabled",
+            label="Включить чтение логов паркинга по SSH",
+            type="boolean",
+            default=False,
+            description=(
+                "Активирует строго read-only чтение файла логов АнтиФрод-сервера Parking по SSH/SFTP "
+                "раз в минуту. При первой загрузке файл читается с текущего времени (UTC) без выгрузки истории."
+            ),
+            section=_PARKING_SSH_SECTION,
+            section_description=(
+                "Учётные данные SSH (пользователь + приватный ключ с паролем) и путь к файлу логов "
+                "на сервере паркинга АнтиФрод. Подключение работает строго в режиме чтения через SFTP "
+                "без выполнения удалённых команд и без записи на сервер."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="parking_ssh_host",
+            label="Сервер паркинга (IP / хост)",
+            type="text",
+            placeholder="203.0.113.10",
+            description="IP-адрес или доменное имя сервера, на котором находится файл логов АнтиФрод Parking.",
+            section=_PARKING_SSH_SECTION,
+            affects_section_secrets=True,
+        ),
+        SettingFieldSpec(
+            key="parking_ssh_port",
+            label="Порт SSH",
+            type="number",
+            default=DEFAULT_PARKING_SSH_PORT,
+            min_value=1,
+            max_value=65535,
+            step=1,
+            description="TCP-порт SSH-сервера (по умолчанию 22).",
+            section=_PARKING_SSH_SECTION,
+            affects_section_secrets=True,
+        ),
+        SettingFieldSpec(
+            key="parking_ssh_user",
+            label="Пользователь SSH",
+            type="text",
+            placeholder="parking_ro",
+            description="Имя пользователя SSH с правами только на чтение файла логов.",
+            section=_PARKING_SSH_SECTION,
+        ),
+        SettingFieldSpec(
+            key="parking_ssh_private_key",
+            label="Приватный SSH-ключ",
+            type="textarea",
+            secret=True,
+            placeholder="-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----",
+            description=(
+                "Приватный ключ в формате OpenSSH или PEM (хранится в зашифрованном виде, "
+                "никогда не отдаётся в браузер и не записывается на диск контейнера)."
+            ),
+            section=_PARKING_SSH_SECTION,
+        ),
+        SettingFieldSpec(
+            key="parking_ssh_key_passphrase",
+            label="Пароль к SSH-ключу (passphrase)",
+            type="password",
+            secret=True,
+            placeholder="Введите пароль к приватному ключу",
+            description="Кодовая фраза для расшифровки приватного SSH-ключа (хранится в зашифрованном виде).",
+            section=_PARKING_SSH_SECTION,
+        ),
+        SettingFieldSpec(
+            key="parking_log_path",
+            label="Путь к файлу логов на сервере",
+            type="text",
+            placeholder="/var/log/parking/antifraud.log",
+            description="Абсолютный путь к файлу логов АнтиФрод-сервера Parking на удалённом сервере.",
+            section=_PARKING_SSH_SECTION,
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -344,6 +424,16 @@ SMG_CDR_SETTINGS = GroupSettingsSpec(
             description=(
                 "Проверяет статус контейнера finenumbers-oss-syslog, активность UDP-сокета "
                 "на порту 5514, размер приёмного буфера и статистику принятых пакетов."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="smg_parking_ssh_selfcheck",
+            section=_PARKING_SSH_SECTION,
+            handler=check_smg_parking_ssh_connection,
+            label="Проверить SSH и файл лога",
+            description=(
+                "Подключается к серверу паркинга по SSH/SFTP (строго чтение) и проверяет "
+                "доступность и размер указанного файла логов."
             ),
         ),
     ),

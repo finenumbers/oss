@@ -228,6 +228,7 @@ class SettingFieldSpec:
     step: float | None = None
     visible_when: tuple[str, str] | None = None
     layout: str | None = None
+    affects_section_secrets: bool = False
     list_columns: tuple[SettingListColumnSpec, ...] = ()
     add_button_label: str | None = None
     empty_list_text: str | None = None

@@ -1987,6 +1987,26 @@ dialog.oss-toggle-dialog {
   resize: vertical;
 }
 
+.oss-settings-textarea-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.oss-settings-secret-textarea-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.oss-settings-secret-textarea-row .oss-settings-textarea {
+  flex: 1 1 auto;
+}
+
+.oss-settings-secret-clear-btn {
+  flex: 0 0 auto;
+}
+
 .oss-settings-input:focus,
 .oss-settings-select:focus,
 .oss-settings-textarea:focus {
