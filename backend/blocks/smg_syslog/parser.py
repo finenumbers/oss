@@ -98,12 +98,6 @@ _RFC3164_NOHOST_RE = re.compile(
     r"(?P<tag>[A-Za-z0-9_./-]+)(?:\[\d+\])?:\s*(?P<msg>.*)$"
 )
 
-# Mask RADIUS shared secret on SMG trace lines (`Server[0]: IP:PORT:SECRET` and `Skipping server[0]: IP:PORT:SECRET`):
-_RADIUS_SECRET_RE = re.compile(
-    r"(Server\[\d+\]:\s*(?:\[[0-9a-fA-F:]+\]|[0-9.]+|[A-Za-z0-9.-]+):\d+):(\S+)",
-    re.IGNORECASE,
-)
-
 # AntiFraud / RADIUS trace line patterns (observed on Eltex SMG-1016M ECSS-10 3.x)
 _UNIQUE_TAG_RE = re.compile(r"Set UniqueTag:\s*'([^']*)'", re.IGNORECASE)
 
@@ -261,13 +255,6 @@ _ACCESS_APPS: frozenset[str] = frozenset(
     {"webspp", "sshd", "dropbear", "login", "telnetd", "auth", "pam", "su", "sudo", "httpd", "nginx"}
 )
 _CONFIG_APPS: frozenset[str] = frozenset({"userlog", "cli", "cfglog", "config"})
-
-
-def redact_syslog_secrets(text: str) -> str:
-    """Mask plaintext RADIUS shared secrets logged by SMG-1016M on `Server[N]:` / `server[N]:` lines."""
-    if "server[" not in text.lower():
-        return text
-    return _RADIUS_SECRET_RE.sub(r"\1:***", text)
 
 
 def resolve_zoneinfo(tz_name: str | None) -> ZoneInfo:
@@ -535,8 +522,6 @@ def parse_syslog_line(
         message=message,
     )
 
-    safe_message = redact_syslog_secrets(message)
-
     return ParsedSyslogLine(
         received_at=recv_utc,
         event_time=event_time,
@@ -549,7 +534,7 @@ def parse_syslog_line(
         app_tag=app_tag,
         subsystem=subsystem,
         call_ctx=call_ctx,
-        message=safe_message,
+        message=message,
         raw_line=text,
     )
 
@@ -605,9 +590,8 @@ class AntiFraudTransaction:
     _completed_mono: float | None = None
 
     def append_raw(self, raw_line: str) -> None:
-        sanitized = redact_syslog_secrets(raw_line)
-        if len(self.raw_lines) < 250:
-            self.raw_lines.append(sanitized)
+        if len(self.raw_lines) < 1000:
+            self.raw_lines.append(raw_line)
 
     def ensure_at_least_one_attempt(self) -> dict[str, Any]:
         if not self.attempts:

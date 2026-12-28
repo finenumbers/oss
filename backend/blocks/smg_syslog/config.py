@@ -41,12 +41,15 @@ class AntiFraudServerConfig:
 
 
 def normalize_radius_server_ip(raw: str | None) -> str:
-    """Extract normalized bare IP/host (no `:port`, no IPv4-mapped `::ffff:` prefix)."""
+    """Extract normalized bare IP/host (no `:port`, `,port,group`, or IPv4-mapped `::ffff:` prefix)."""
     if not raw:
         return ""
     text = str(raw).strip()
     if not text:
         return ""
+    # Eltex SMG-1016M CDR `rejecting_radius_server` uses comma-separated `<IP>,<PORT>,<GROUP>` format
+    if "," in text:
+        text = text.split(",", 1)[0].strip()
     if text.startswith("["):
         end_bracket = text.find("]")
         if end_bracket > 1:

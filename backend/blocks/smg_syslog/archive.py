@@ -146,7 +146,7 @@ def extract_matching_lines_from_archive_sync(
     path: Path,
     *,
     needles: tuple[str, ...],
-    max_lines: int = 200,
+    max_lines: int = 2000,
 ) -> list[str]:
     """Scan one `.log` or `.log.gz` archive file for lines containing any needle (case-insensitive)."""
     clean_needles = tuple(n.strip().lower() for n in needles if n and n.strip())

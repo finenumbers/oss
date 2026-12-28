@@ -27,7 +27,6 @@ from blocks.smg_syslog.config import (
 from blocks.smg_syslog.parser import (
     floor_ten_minute_slot,
     normalize_unique_tag,
-    redact_syslog_secrets,
     summarize_antifraud_exchange,
 )
 
@@ -904,7 +903,7 @@ async def get_smg_cdr_antifraud_data(
                 "call_released": bool(tr.get("call_released")),
                 "request_attrs": _decode_json_list(tr["request_attrs"]),
                 "reply_attrs": _decode_json_list(tr["reply_attrs"]),
-                "raw_lines": redact_syslog_secrets(str(tr["raw_lines"] or "")),
+                "raw_lines": str(tr["raw_lines"] or ""),
             }
         )
 
@@ -1022,11 +1021,11 @@ async def get_smg_cdr_archive_context(
             extract_matching_lines_from_archive_sync,
             p,
             needles=tuple(needles),
-            max_lines=max(1, 300 - len(lines)),
+            max_lines=max(1, 2000 - len(lines)),
         )
         for ln in found:
-            lines.append(redact_syslog_secrets(ln))
-        if len(lines) >= 300:
+            lines.append(ln)
+        if len(lines) >= 2000:
             break
 
     return {

@@ -42,7 +42,6 @@ from blocks.smg_syslog.parser import (
     decode_syslog_datagram,
     normalize_unique_tag,
     parse_syslog_line,
-    redact_syslog_secrets,
     summarize_antifraud_exchange,
 )
 
@@ -206,7 +205,7 @@ class SmgSyslogRuntime:
                 received_at_utc=now_utc,
                 source_timezone=source_timezone,
             )
-            # 1. Write verbatim line (with RADIUS shared secret masked) to active 10-min disk archive
+            # 1. Write verbatim line to active 10-min disk archive
             try:
                 self._archive.write_line(
                     node_key=node_key,
@@ -218,7 +217,7 @@ class SmgSyslogRuntime:
                     slot_local_start=parsed.slot_local_start,
                     slot_utc_start=parsed.slot_utc_start,
                     received_at=now_utc,
-                    raw_line=redact_syslog_secrets(parsed.raw_line),
+                    raw_line=parsed.raw_line,
                 )
             except OSError:
                 logger.exception("Failed to append Syslog line to archive for node=%s", node_key)

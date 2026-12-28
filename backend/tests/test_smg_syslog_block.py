@@ -25,6 +25,7 @@ from blocks.smg_syslog.archive import (
 from blocks.smg_syslog.config import (
     DEFAULT_SYSLOG_DB_RETENTION_DAYS,
     SMG_SYSLOG_BLOCK_ID,
+    normalize_radius_server_ip,
     parse_syslog_runtime_settings,
 )
 from blocks.smg_syslog.parser import (
@@ -35,7 +36,6 @@ from blocks.smg_syslog.parser import (
     compute_slot_bounds,
     decode_syslog_datagram,
     parse_syslog_line,
-    redact_syslog_secrets,
 )
 from blocks.smg_syslog.receiver import SmgSyslogRuntime
 from tests.conftest import bypass_auth_for_test
@@ -76,10 +76,10 @@ async def smg_syslog_client() -> AsyncIterator[tuple[Any, AsyncClient]]:
                     )
 
 
-def test_smg_syslog_parser_streams_timezones_and_secret_redaction() -> None:
+def test_smg_syslog_parser_streams_timezones_and_verbatim_lines() -> None:
     recv_utc = datetime(2026, 12, 28, 14, 15, 22, tzinfo=timezone.utc)
 
-    # 1. SMG-1016M trace line in Europe/Moscow (UTC+3 -> 17:15)
+    # 1. SMG-1016M trace line in Europe/Moscow (UTC+3 -> 17:15), preserved verbatim without masking
     trace_raw = (
         "<14> <smg1016m>  17:15:22.415329  [INFO] [C001A9A] RADIUS. Send request. "
         "Port SIPT:05fb. Access request ID[140]. Group[0] Server[0]: 198.51.100.10:1812:TopSecretValue123"
@@ -91,8 +91,8 @@ def test_smg_syslog_parser_streams_timezones_and_secret_redaction() -> None:
     assert parsed_trace.call_ctx == "C001A9A"
     assert parsed_trace.event_time == datetime(2026, 12, 28, 17, 15, 22, 415329)
     assert parsed_trace.slot_local_start == datetime(2026, 12, 28, 17, 10, 0)
-    assert "TopSecretValue123" not in parsed_trace.message
-    assert "198.51.100.10:1812:***" in parsed_trace.message
+    assert "198.51.100.10:1812:TopSecretValue123" in parsed_trace.message
+    assert "198.51.100.10:1812:TopSecretValue123" in parsed_trace.raw_line
 
     # 2. Same UTC moment in Asia/Novosibirsk (UTC+7 -> 21:15, slot 21:10)
     slot_nsk_local, slot_nsk_utc = compute_slot_bounds(recv_utc, "Asia/Novosibirsk")
@@ -136,10 +136,15 @@ def test_smg_syslog_parser_streams_timezones_and_secret_redaction() -> None:
     assert parsed_pa_info.app_tag == "pa_sip"
     assert parsed_pa_info.severity_label == "INFO"
 
-    # 6. CP1251 fallback decode & secret helper
+    # 6. CP1251 fallback decode & RADIUS server IP normalization (incl. SMG CDR comma format `IP,PORT,GROUP`)
     cp1251_bytes = "Тестовое сообщение".encode("cp1251")
     assert decode_syslog_datagram(cp1251_bytes) == "Тестовое сообщение"
-    assert redact_syslog_secrets("Server[1]: 198.51.100.20:1812:MyPass") == "Server[1]: 198.51.100.20:1812:***"
+    assert normalize_radius_server_ip("198.51.100.20") == "198.51.100.20"
+    assert normalize_radius_server_ip("198.51.100.20:1812") == "198.51.100.20"
+    assert normalize_radius_server_ip("198.51.100.20:1812:MyPass") == "198.51.100.20"
+    assert normalize_radius_server_ip("198.51.100.20,1812,3") == "198.51.100.20"
+    assert normalize_radius_server_ip("::ffff:198.51.100.20,1812,3") == "198.51.100.20"
+    assert normalize_radius_server_ip("[2001:db8::1],1812,3") == "2001:db8::1"
 
 
 def test_antifraud_aggregator_parses_custom_accept_and_reject() -> None:
@@ -384,13 +389,12 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert tree_nsk["selected"]["hour"] == 21
     assert tree_nsk["blocks"][0]["interval_label"] == "21:10–21:20"
 
-    # Download active uncompressed `.log` block (must mask RADIUS shared secret on disk too!)
+    # Download active uncompressed `.log` block (must preserve verbatim SMG lines on disk)
     dl_active = await client.get(f"/api/smg-syslog/archives/blocks/{blk['id']}/download")
     assert dl_active.status_code == 200
     assert ".log" in dl_active.headers["content-disposition"]
     assert msk_accept_sid in dl_active.text
-    assert "HiddenSecret99" not in dl_active.text
-    assert "198.51.100.10:1812:***" in dl_active.text
+    assert "198.51.100.10:1812:HiddenSecret99" in dl_active.text
 
     # 5. Rotate expired 10-min slot -> becomes `.log.gz` and downloadable in both `.gz` and `.log`
     rotated = await runtime.rotate_expired_slots(now_utc=t_msk_acc + timedelta(minutes=11))
@@ -406,7 +410,7 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert dl_gz.status_code == 200
     gz_text = gzip.decompress(dl_gz.content).decode("utf-8")
     assert gz_text.count("\n") == len(msk_lines)
-    assert "HiddenSecret99" not in gz_text
+    assert "198.51.100.10:1812:HiddenSecret99" in gz_text
 
     dl_unpacked = await client.get(
         f"/api/smg-syslog/archives/blocks/{blk_gz['id']}/download",
@@ -414,7 +418,7 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     )
     assert dl_unpacked.status_code == 200
     assert msk_reject_sid in dl_unpacked.text
-    assert "HiddenSecret99" not in dl_unpacked.text
+    assert "198.51.100.10:1812:HiddenSecret99" in dl_unpacked.text
 
     # Download entire hour range
     dl_hour = await client.get(
@@ -924,7 +928,7 @@ def test_antifraud_multiserver_failover_retries_and_latency_rules() -> None:
     # Skipped IDs 078, 081, 082 must NOT create phantom transactions; all 4 real IDs must inherit unique_tag!
     assert [t.request_id for t in txs_failover] == ["077", "079", "080", "083"]
     assert all(t.unique_tag == "110003366ad22499cb71df5e013ba801" for t in txs_failover)
-    assert all(secret not in "\n".join(t.raw_lines) for t in txs_failover)
+    assert all(secret in "\n".join(t.raw_lines) for t in txs_failover)
     assert txs_failover[-1].reply_time_ms == 55
     assert txs_failover[-1].call_released is True
 
@@ -1111,8 +1115,36 @@ async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_back
             "radius_acct_session_id": call_sid,
         }
     )
+    row_cdr_rejected = _row(
+        {
+            "device_sign": "SMG-MSK-01",
+            "setup_time": "2026-12-28 17:09:00",
+            "disconnect_time": "2026-12-28 17:09:01",
+            "duration": "0",
+            "release_cause": "21",
+            "call_release_info": "call rejected",
+            "release_side_mark": "system",
+            "incoming_type": "trunk-SIP",
+            "incoming_description": "101_Moscow_RTU",
+            "outgoing_type": "trunk-SIP",
+            "outgoing_description": "202_Carrier_Out",
+            "incoming_cgpn": "79990001122",
+            "outgoing_cgpn": "79990001122",
+            "incoming_cdpn": "74950004455",
+            "outgoing_cdpn": "74950004455",
+            "sequence_number": "2000",
+            "rejecting_radius_server": f"{parking_ip},1812,3",
+        }
+    )
     cdr_path = tmp_path / "smg_multiserver_late.cdr"
-    cdr_bytes = (";".join(headers) + "\n" + ";".join(row_cdr) + "\n").encode("utf-8")
+    cdr_bytes = (
+        ";".join(headers)
+        + "\n"
+        + ";".join(row_cdr_rejected)
+        + "\n"
+        + ";".join(row_cdr)
+        + "\n"
+    ).encode("utf-8")
     cdr_path.write_bytes(cdr_bytes)
     file_id = await register_received_file(
         pool,
@@ -1199,4 +1231,18 @@ async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_back
         f"Dev Callhose {dev_ip} — нет ответа, повторы исчерпаны, запрос 077",
         f"Prod Callhose {prod_ip} — Access-Accept, 42 мс, запрос 079",
     ]
-    assert "Sec1" not in json.dumps(af_data)
+    assert f"{dev_ip}:1812:Sec1" in af_data["transactions"][0]["raw_lines"]
+    assert f"{prod_ip}:1812:Sec1" in af_data["transactions"][1]["raw_lines"]
+
+    # 6. Verify historical CDR rejection with SMG comma format `<IP>,1812,3` resolves server name cleanly
+    rej_row = next(r for r in det_after if r["b_number"] == "74950004455")
+    assert rej_row["antifraud_status"] == "Заблокирован"
+    rej_resp = await client.get(
+        f"/api/smg-syslog/antifraud/by-cdr/{rej_row['id']}",
+        params={"call_time": f"{rej_row['call_date']}T{rej_row['call_hms']}"},
+    )
+    assert rej_resp.status_code == 200
+    rej_data = rej_resp.json()
+    assert rej_data["call"]["rejecting_radius_server"] == f"{parking_ip},1812,3"
+    assert rej_data["call"]["rejecting_radius_server_name"] == "Parking"
+    assert rej_data["summary"]["category"] == "Заблокирован"
