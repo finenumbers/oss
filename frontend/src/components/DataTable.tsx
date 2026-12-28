@@ -285,17 +285,21 @@ const TableRow: React.FC<TableRowProps> = React.memo(
                               ? 'is-af-warn'
                               : 'is-af-none'
                       }`
-                    : `oss-cell-action-btn ${text === 'Неактивно' ? 'is-inactive' : 'is-active'}`
+                    : cellAction === 'open_smg_parking_packet'
+                      ? 'oss-cell-action-btn oss-af-cell-btn is-parking-packet'
+                      : `oss-cell-action-btn ${text === 'Неактивно' ? 'is-inactive' : 'is-active'}`
                 }
                 onClick={() => onCellAction?.(cellAction, row, col)}
                 title={
                   cellAction === 'open_smg_antifraud'
                     ? 'Нажмите, чтобы открыть полные АнтиФрод-данные из Syslog по этому звонку'
-                    : text === 'Активно'
-                      ? 'Нажмите, чтобы выключить оборудование в РТУ'
-                      : text === 'Неактивно'
-                        ? 'Нажмите, чтобы включить оборудование в РТУ'
-                        : text
+                    : cellAction === 'open_smg_parking_packet'
+                      ? 'Нажмите, чтобы открыть все атрибуты и исходный RADIUS-пакет паркинга'
+                      : text === 'Активно'
+                        ? 'Нажмите, чтобы выключить оборудование в РТУ'
+                        : text === 'Неактивно'
+                          ? 'Нажмите, чтобы включить оборудование в РТУ'
+                          : text
                 }
                 aria-haspopup="dialog"
               >

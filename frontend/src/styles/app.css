@@ -2608,6 +2608,12 @@ dialog.oss-import-dialog {
   color: var(--text-muted);
 }
 
+.oss-af-cell-btn.is-parking-packet {
+  color: var(--accent);
+  border-color: rgba(15, 98, 254, 0.28);
+  background: rgba(15, 98, 254, 0.08);
+}
+
 /* AntiFraud detail modal */
 .oss-antifraud-modal {
   width: min(1040px, 94vw);

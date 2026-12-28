@@ -20,7 +20,8 @@ from blocks.rtu_cdr.ftp_config import (
     parse_ftp_runtime_settings,
 )
 from blocks.smg_cdr.scope import VIEW_KEY_FILES, rebuild_monthly_node_stats
-from blocks.smg_parking.config import parse_parking_ssh_settings
+from blocks.smg_parking.collector import refresh_smg_parking_nodes_in_tx
+from blocks.smg_parking.config import SMG_PARKING_BLOCK_ID, parse_parking_ssh_settings
 from blocks.smg_syslog.config import (
     SMG_SYSLOG_BLOCK_ID,
     parse_antifraud_servers,
@@ -243,6 +244,7 @@ async def sync_smg_sources_after_save(
     from blocks.smg_cdr.details_service import refresh_smg_cdr_antifraud_columns_in_tx
 
     await refresh_smg_cdr_antifraud_columns_in_tx(conn)
+    await refresh_smg_parking_nodes_in_tx(conn)
     backfilled = await backfill_empty_files_by_ip_in_tx(conn)
     if backfilled > 0:
         has_stats = await conn.fetchval(
@@ -297,7 +299,12 @@ async def sync_smg_sources_after_save(
     )
     if has_state:
         now = datetime.now(timezone.utc)
-        for target_block_id in (SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID, SMG_SYSLOG_BLOCK_ID):
+        for target_block_id in (
+            SMG_CDR_DETAILS_BLOCK_ID,
+            SMG_CDR_RAW_BLOCK_ID,
+            SMG_PARKING_BLOCK_ID,
+            SMG_SYSLOG_BLOCK_ID,
+        ):
             state_row = await conn.fetchrow(
                 """
                 INSERT INTO core.block_state (

@@ -21,6 +21,10 @@ import {
 } from './components/RtuStatusToggleModal';
 import { Sidebar } from './components/Sidebar';
 import { SmgAntifraudModal, type SmgAntifraudTarget } from './components/SmgAntifraudModal';
+import {
+  SmgParkingPacketModal,
+  type SmgParkingPacketTarget,
+} from './components/SmgParkingPacketModal';
 import { SmgSyslogArchivesView } from './components/SmgSyslogArchivesView';
 import { Toolbar } from './components/Toolbar';
 import { useBlockTable } from './state/useBlockTable';
@@ -40,6 +44,7 @@ export const App: React.FC = () => {
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [rtuToggleTarget, setRtuToggleTarget] = useState<RtuStatusToggleTarget | null>(null);
   const [antifraudTarget, setAntifraudTarget] = useState<SmgAntifraudTarget | null>(null);
+  const [parkingPacketTarget, setParkingPacketTarget] = useState<SmgParkingPacketTarget | null>(null);
   const [syslogArchiveRefreshNonce, setSyslogArchiveRefreshNonce] = useState(0);
   const pendingSyslogEventScopeRef = useRef<{ nodeKey: string; slotLocalStart: string } | null>(null);
   const [popoverLocked, setPopoverLocked] = useState(false);
@@ -69,6 +74,7 @@ export const App: React.FC = () => {
     setImportModalOpen(false);
     setRtuToggleTarget(null);
     setAntifraudTarget(null);
+    setParkingPacketTarget(null);
     setSettingsModalGroupId(null);
     setActiveBlockId(null);
     setActiveViewId(null);
@@ -305,6 +311,7 @@ export const App: React.FC = () => {
     setImportModalOpen(false);
     setRtuToggleTarget(null);
     setAntifraudTarget(null);
+    setParkingPacketTarget(null);
     setActiveBlockId(id);
     setActiveViewId(null);
     const nextHash = formatBlockHash(id);
@@ -450,6 +457,19 @@ export const App: React.FC = () => {
           callTime,
           aNumber: typeof row.a_number === 'string' ? row.a_number : null,
           bNumber: typeof row.b_number === 'string' ? row.b_number : null,
+        });
+        return;
+      }
+      if (actionId === 'open_smg_parking_packet') {
+        const rawId = row.id;
+        const packetId = typeof rawId === 'number' ? rawId : Number(rawId);
+        if (!Number.isInteger(packetId) || packetId <= 0) return;
+        setParkingPacketTarget({
+          packetId,
+          packetType: typeof row.packet_type === 'string' ? row.packet_type : null,
+          nodeName: typeof row.smg_node_name === 'string' ? row.smg_node_name : null,
+          callingNumber: typeof row.calling_station_id === 'string' ? row.calling_station_id : null,
+          calledNumber: typeof row.called_station_id === 'string' ? row.called_station_id : null,
         });
         return;
       }
@@ -672,6 +692,10 @@ export const App: React.FC = () => {
       <SmgAntifraudModal
         target={antifraudTarget}
         onClose={() => setAntifraudTarget(null)}
+      />
+      <SmgParkingPacketModal
+        target={parkingPacketTarget}
+        onClose={() => setParkingPacketTarget(null)}
       />
     </div>
   );

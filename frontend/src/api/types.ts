@@ -521,3 +521,46 @@ export interface SmgAntifraudArchiveContextResponse {
   line_count: number;
   lines: string[];
 }
+
+export interface SmgParkingPacketDetailResponse {
+  id: number;
+  loaded_at: string | null;
+  packet_no: number;
+  byte_offset: number;
+  source_file: string;
+  packet_time_utc: string | null;
+  packet_time_local: string | null;
+  smg_node_name: string | null;
+  smg_source_marker: string | null;
+  smg_timezone: string | null;
+  packet_type: string | null;
+  src_ip: string | null;
+  dst_ip: string | null;
+  src_port: number | null;
+  dst_port: number | null;
+  user_name: string | null;
+  calling_station_id: string | null;
+  called_station_id: string | null;
+  src_number_in: string | null;
+  dst_number_in: string | null;
+  src_number_out: string | null;
+  dst_number_out: string | null;
+  in_trunk: string | null;
+  out_trunk: string | null;
+  remote_id: string | null;
+  call_origin: string | null;
+  call_type: string | null;
+  request_type: string | null;
+  nas_ip_address: string | null;
+  nas_port: string | null;
+  nas_port_type: string | null;
+  framed_ip_address: string | null;
+  acct_session_id: string | null;
+  h323_conf_id: string | null;
+  h323_gw_id: string | null;
+  h323_gw_address: string | null;
+  eltex_avpair: string | null;
+  unix_timestamp: number | null;
+  attributes: SmgAntifraudAttr[];
+  raw_packet: string;
+}

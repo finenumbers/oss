@@ -11,6 +11,7 @@ import type {
   RtuStatusToggleResponse,
   SmgAntifraudArchiveContextResponse,
   SmgAntifraudResponse,
+  SmgParkingPacketDetailResponse,
   SmgSyslogArchiveTreeResponse,
   SortSpec,
   TableRowsResponse,
@@ -500,6 +501,16 @@ export async function fetchSmgCdrArchiveContext(
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return requestJson<SmgAntifraudArchiveContextResponse>(
     `/api/smg-syslog/antifraud/by-cdr/${encodeURIComponent(String(detailId))}/archive-context${suffix}`,
+    { signal },
+  );
+}
+
+export async function fetchSmgParkingPacket(
+  packetId: number,
+  signal?: AbortSignal,
+): Promise<SmgParkingPacketDetailResponse> {
+  return requestJson<SmgParkingPacketDetailResponse>(
+    `/api/smg-parking/packets/${encodeURIComponent(String(packetId))}`,
     { signal },
   );
 }

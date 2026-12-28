@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
+
+import asyncpg
 
 from app.core.block_contract import CollectorContext
 from app.core.settings_store import get_group_settings_raw
@@ -19,6 +22,15 @@ from blocks.smg_parking.config import (
     open_parking_sftp_readonly,
     parse_parking_ssh_settings,
 )
+from blocks.smg_parking.parser import (
+    UNKNOWN_SMG_NODE_LABEL,
+    SmgSourceMatch,
+    decode_parking_text,
+    extract_complete_parking_packets,
+    normalize_ip_str,
+    parse_parking_packet,
+    resolve_smg_node_for_packet,
+)
 
 logger = logging.getLogger("oss.smg_parking.collector")
 
@@ -28,21 +40,45 @@ _COPY_COLUMNS: tuple[str, ...] = (
     "byte_offset",
     "source_file",
     "raw_line",
+    "packet_time_utc",
+    "smg_node_name",
+    "smg_source_marker",
+    "smg_timezone",
+    "packet_type",
+    "src_ip",
+    "dst_ip",
+    "src_port",
+    "dst_port",
+    "user_name",
+    "calling_station_id",
+    "called_station_id",
+    "src_number_in",
+    "dst_number_in",
+    "src_number_out",
+    "dst_number_out",
+    "in_trunk",
+    "out_trunk",
+    "remote_id",
+    "call_origin",
+    "call_type",
+    "request_type",
+    "nas_ip_address",
+    "nas_port",
+    "nas_port_type",
+    "framed_ip_address",
+    "acct_session_id",
+    "h323_conf_id",
+    "h323_gw_id",
+    "h323_gw_address",
+    "eltex_avpair",
+    "unix_timestamp",
+    "attributes_json",
 )
 
 
 def decode_parking_line(raw: bytes) -> str:
-    """Decode one raw Parking log line verbatim (UTF-8 first, CP1251 fallback, strip trailing CRLF)."""
-    cleaned = raw.rstrip(b"\r\n\x00")
-    if not cleaned:
-        return ""
-    try:
-        return cleaned.decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            return cleaned.decode("cp1251")
-        except UnicodeDecodeError:
-            return cleaned.decode("utf-8", errors="replace")
+    """Decode raw Parking log bytes verbatim (UTF-8 first, CP1251 fallback)."""
+    return decode_parking_text(raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +90,105 @@ class ParkingReadResult:
     mtime_utc: datetime | None
     head_sha256: str | None
     head_len: int
-    lines: list[tuple[int, int, str]]  # (line_no, byte_offset, raw_line)
-    next_line_count: int
+    packets: list[tuple[int, int, str]]  # (packet_no, byte_offset, raw_packet)
+    next_packet_count: int
+
+
+async def load_smg_sources_by_ip(conn: asyncpg.Connection) -> dict[str, SmgSourceMatch]:
+    """Load configured SMG-1016M gateways keyed by normalized IP/address."""
+    has_sources = await conn.fetchval("SELECT to_regclass('block_smg_cdr.sources') IS NOT NULL")
+    if not has_sources:
+        return {}
+    rows = await conn.fetch(
+        """
+        SELECT source_marker, node_name, address, timezone
+        FROM block_smg_cdr.sources
+        ORDER BY sort_order ASC, source_marker ASC
+        """
+    )
+    mapping: dict[str, SmgSourceMatch] = {}
+    for row in rows:
+        norm = normalize_ip_str(str(row["address"] or ""))
+        if not norm or norm in mapping:
+            continue
+        mapping[norm] = SmgSourceMatch(
+            node_name=str(row["node_name"]),
+            source_marker=str(row["source_marker"]),
+            timezone=str(row["timezone"] or "UTC"),
+        )
+    return mapping
+
+
+async def refresh_smg_parking_nodes_in_tx(conn: asyncpg.Connection) -> int:
+    """Re-match `smg_node_name`/`smg_source_marker`/`smg_timezone` after SMG gateway settings change."""
+    has_entries = await conn.fetchval(
+        "SELECT to_regclass('block_smg_parking.log_entries') IS NOT NULL"
+    )
+    if not has_entries:
+        return 0
+    has_node_col = await conn.fetchval(
+        """
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = 'block_smg_parking'
+              AND table_name = 'log_entries'
+              AND column_name = 'smg_node_name'
+        )
+        """
+    )
+    if not has_node_col:
+        return 0
+
+    has_sources = await conn.fetchval("SELECT to_regclass('block_smg_cdr.sources') IS NOT NULL")
+    if not has_sources:
+        return 0
+
+    status_tag: str = await conn.execute(
+        """
+        WITH dedup_sources AS (
+            SELECT DISTINCT ON (lower(btrim(regexp_replace(address, '^::ffff:', ''))))
+                lower(btrim(regexp_replace(address, '^::ffff:', ''))) AS norm_addr,
+                source_marker,
+                node_name,
+                timezone
+            FROM block_smg_cdr.sources
+            WHERE btrim(address) <> ''
+            ORDER BY lower(btrim(regexp_replace(address, '^::ffff:', ''))), sort_order ASC, source_marker ASC
+        ),
+        resolved AS (
+            SELECT
+                e.id,
+                COALESCE(s.node_name, $1) AS next_node_name,
+                s.source_marker AS next_source_marker,
+                s.timezone AS next_timezone
+            FROM block_smg_parking.log_entries e
+            LEFT JOIN dedup_sources s
+              ON s.norm_addr = COALESCE(
+                    NULLIF(lower(btrim(regexp_replace(COALESCE(e.src_ip, ''), '^::ffff:', ''))), ''),
+                    NULLIF(lower(btrim(regexp_replace(COALESCE(e.nas_ip_address, ''), '^::ffff:', ''))), ''),
+                    NULLIF(lower(btrim(regexp_replace(COALESCE(e.h323_gw_address, ''), '^::ffff:', ''))), ''),
+                    NULLIF(lower(btrim(regexp_replace(COALESCE(e.h323_gw_id, ''), '^::ffff:', ''))), '')
+                 )
+        )
+        UPDATE block_smg_parking.log_entries e
+        SET smg_node_name = r.next_node_name,
+            smg_source_marker = r.next_source_marker,
+            smg_timezone = r.next_timezone
+        FROM resolved r
+        WHERE e.id = r.id
+          AND (
+              e.smg_node_name IS DISTINCT FROM r.next_node_name
+              OR e.smg_source_marker IS DISTINCT FROM r.next_source_marker
+              OR e.smg_timezone IS DISTINCT FROM r.next_timezone
+          )
+        """,
+        UNKNOWN_SMG_NODE_LABEL,
+    )
+    try:
+        return int(status_tag.split()[-1])
+    except (IndexError, ValueError):
+        return 0
 
 
 async def read_parking_delta_from_sftp(
@@ -65,11 +198,12 @@ async def read_parking_delta_from_sftp(
     cursor: Mapping[str, Any] | None,
     max_bytes: int = PARKING_MAX_BYTES_PER_SYNC,
 ) -> ParkingReadResult:
-    """Read strictly read-only incremental lines from a remote Parking log file via SFTP.
+    """Read strictly read-only incremental FreeRADIUS `detail` packets from Parking log via SFTP.
 
     First run (`cursor is None`): initializes the cursor at current EOF (current UTC time) without
-    backfilling historical lines. Subsequent runs stream only complete newline-terminated lines
-    appended since `cursor['byte_offset']`, transparently handling `logrotate` / truncation.
+    backfilling historical packets. Subsequent runs stream only complete blank-line-terminated
+    FreeRADIUS `detail` blocks appended since `cursor['byte_offset']`, transparently handling
+    `logrotate` / truncation.
     """
     attrs = await sftp.stat(log_path)
     perms = getattr(attrs, "permissions", None)
@@ -106,14 +240,14 @@ async def read_parking_delta_from_sftp(
                 mtime_utc=mtime_utc,
                 head_sha256=head_sha256,
                 head_len=head_len,
-                lines=[],
-                next_line_count=0,
+                packets=[],
+                next_packet_count=0,
             )
 
         prev_offset = int(cursor["byte_offset"] or 0)
         prev_head_len = int(cursor["head_len"] or 0)
         prev_head_sha = cursor["head_sha256"]
-        prev_line_count = int(cursor["line_count"] or 0)
+        prev_packet_count = int(cursor["line_count"] or 0)
 
         rotated = False
         if file_size < prev_offset:
@@ -127,7 +261,7 @@ async def read_parking_delta_from_sftp(
                     rotated = True
 
         read_start = 0 if rotated else prev_offset
-        base_line_no = 0 if rotated else prev_line_count
+        base_packet_no = 0 if rotated else prev_packet_count
 
         if read_start >= file_size:
             return ParkingReadResult(
@@ -138,8 +272,8 @@ async def read_parking_delta_from_sftp(
                 mtime_utc=mtime_utc,
                 head_sha256=head_sha256,
                 head_len=head_len,
-                lines=[],
-                next_line_count=base_line_no,
+                packets=[],
+                next_packet_count=base_packet_no,
             )
 
         to_read = min(file_size - read_start, max(1, int(max_bytes)))
@@ -163,42 +297,21 @@ async def read_parking_delta_from_sftp(
             mtime_utc=mtime_utc,
             head_sha256=head_sha256,
             head_len=head_len,
-            lines=[],
-            next_line_count=base_line_no,
+            packets=[],
+            next_packet_count=base_packet_no,
         )
 
-    last_nl = raw_bytes.rfind(b"\n")
-    if last_nl == -1:
-        # Leave partial line unread unless it already hits max_bytes (prevents cursor deadlock on huge single line)
-        if len(raw_bytes) < max_bytes:
-            return ParkingReadResult(
-                initialized_only=False,
-                rotated=rotated,
-                new_offset=read_start,
-                file_size=file_size,
-                mtime_utc=mtime_utc,
-                head_sha256=head_sha256,
-                head_len=head_len,
-                lines=[],
-                next_line_count=base_line_no,
-            )
-        complete_slice = raw_bytes
-        new_offset = read_start + len(raw_bytes)
-    else:
-        complete_slice = raw_bytes[: last_nl + 1]
-        new_offset = read_start + last_nl + 1
+    extracted, new_offset = extract_complete_parking_packets(
+        raw_bytes,
+        start_offset=read_start,
+        max_bytes=max_bytes,
+    )
 
-    lines_out: list[tuple[int, int, str]] = []
-    line_no = base_line_no
-    pos = 0
-    for raw_piece in complete_slice.splitlines(keepends=True):
-        piece_offset = read_start + pos
-        pos += len(raw_piece)
-        decoded = decode_parking_line(raw_piece)
-        if not decoded:
-            continue
-        line_no += 1
-        lines_out.append((line_no, piece_offset, decoded))
+    packets_out: list[tuple[int, int, str]] = []
+    packet_no = base_packet_no
+    for pkt_offset, raw_pkt in extracted:
+        packet_no += 1
+        packets_out.append((packet_no, pkt_offset, raw_pkt))
 
     return ParkingReadResult(
         initialized_only=False,
@@ -208,8 +321,8 @@ async def read_parking_delta_from_sftp(
         mtime_utc=mtime_utc,
         head_sha256=head_sha256,
         head_len=head_len,
-        lines=lines_out,
-        next_line_count=line_no,
+        packets=packets_out,
+        next_packet_count=packet_no,
     )
 
 
@@ -219,7 +332,7 @@ async def collect_smg_parking_logs(
     sftp_opener: Callable[[ParkingSshConfig], Any] | None = None,
     max_bytes: int = PARKING_MAX_BYTES_PER_SYNC,
 ) -> int:
-    """Strictly read-only incremental collector for AntiFraud Parking server logs via SSH/SFTP."""
+    """Strictly read-only incremental collector for AntiFraud Parking FreeRADIUS detail logs via SSH/SFTP."""
     raw_settings = await get_group_settings_raw(ctx.pool, SMG_CDR_GROUP_ID)
     cfg = parse_parking_ssh_settings(raw_settings, strict=False)
 
@@ -267,12 +380,57 @@ async def collect_smg_parking_logs(
     )
 
     async with ctx.pool.acquire() as conn:
+        sources_by_ip = await load_smg_sources_by_ip(conn) if result.packets else {}
         async with conn.transaction():
-            if result.lines:
-                records = [
-                    (now_utc, line_no, byte_off, cfg.log_path, text)
-                    for line_no, byte_off, text in result.lines
-                ]
+            if result.packets:
+                records: list[tuple[Any, ...]] = []
+                for packet_no, byte_off, raw_pkt in result.packets:
+                    parsed = parse_parking_packet(raw_pkt, fallback_time_utc=now_utc)
+                    node_name, source_marker, smg_tz = resolve_smg_node_for_packet(
+                        parsed, sources_by_ip
+                    )
+                    records.append(
+                        (
+                            now_utc,
+                            packet_no,
+                            byte_off,
+                            cfg.log_path,
+                            parsed.raw_packet,
+                            parsed.packet_time_utc,
+                            node_name,
+                            source_marker,
+                            smg_tz,
+                            parsed.packet_type,
+                            parsed.src_ip,
+                            parsed.dst_ip,
+                            parsed.src_port,
+                            parsed.dst_port,
+                            parsed.user_name,
+                            parsed.calling_station_id,
+                            parsed.called_station_id,
+                            parsed.src_number_in,
+                            parsed.dst_number_in,
+                            parsed.src_number_out,
+                            parsed.dst_number_out,
+                            parsed.in_trunk,
+                            parsed.out_trunk,
+                            parsed.remote_id,
+                            parsed.call_origin,
+                            parsed.call_type,
+                            parsed.request_type,
+                            parsed.nas_ip_address,
+                            parsed.nas_port,
+                            parsed.nas_port_type,
+                            parsed.framed_ip_address,
+                            parsed.acct_session_id,
+                            parsed.h323_conf_id,
+                            parsed.h323_gw_id,
+                            parsed.h323_gw_address,
+                            parsed.eltex_avpair,
+                            parsed.unix_timestamp,
+                            json.dumps(list(parsed.attributes), ensure_ascii=False),
+                        )
+                    )
                 await conn.copy_records_to_table(
                     "log_entries",
                     schema_name="block_smg_parking",
@@ -308,7 +466,7 @@ async def collect_smg_parking_logs(
                 result.mtime_utc,
                 result.head_sha256,
                 result.head_len,
-                result.next_line_count,
+                result.next_packet_count,
                 initialized_at,
                 now_utc,
             )
@@ -326,10 +484,10 @@ async def collect_smg_parking_logs(
             result.new_offset,
             now_utc.isoformat(),
         )
-    elif result.lines:
+    elif result.packets:
         logger.info(
-            "Loaded %d new SMG Parking log line(s) from %s:%d%s (offset=%d/%d, rotated=%s, total=%d)",
-            len(result.lines),
+            "Loaded %d new SMG Parking RADIUS packet(s) from %s:%d%s (offset=%d/%d, rotated=%s, total=%d)",
+            len(result.packets),
             cfg.host,
             cfg.port,
             cfg.log_path,
@@ -339,5 +497,5 @@ async def collect_smg_parking_logs(
             total_rows,
         )
 
-    ctx.data_changed = bool(result.lines)
+    ctx.data_changed = bool(result.packets)
     return total_rows
