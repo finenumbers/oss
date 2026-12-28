@@ -19,6 +19,7 @@ from blocks.variables.masks_service import (
     generate_all_mask_records,
     generate_masks_for_length,
 )
+from blocks.variables.oprs_networks_block import VARIABLES_OPRS_NETWORKS_BLOCK
 from blocks.variables.tariffs_block import VARIABLES_TARIFFS_BLOCK
 from blocks.variables.tariffs_seed import INITIAL_TARIFF_RECORDS
 from blocks.variables.tariffs_service import (
@@ -103,12 +104,29 @@ def test_tariffs_seed_integrity_and_block_contracts() -> None:
         (VARIABLES_MARKING_BLOCK, "Маркировка"),
         (VARIABLES_MASKS_BLOCK, "Маски и типы"),
         (VARIABLES_TARIFFS_BLOCK, "Тарификация"),
+        (VARIABLES_OPRS_NETWORKS_BLOCK, "Сети ОПРС"),
     ):
         assert blk.group_id == "variables"
         assert blk.group == "Переменные"
         assert blk.export_xlsx_enabled is True
         assert blk.import_xlsx_enabled is True
         assert blk.title == expected_title
+
+    assert VARIABLES_OPRS_NETWORKS_BLOCK.order == 40
+    assert [c.label for c in VARIABLES_OPRS_NETWORKS_BLOCK.columns] == [
+        "Сеть",
+        "ИНН",
+        "Оператор связи",
+    ]
+    assert [c.import_xlsx_editable for c in VARIABLES_OPRS_NETWORKS_BLOCK.columns] == [
+        True,
+        True,
+        False,
+    ]
+    assert (
+        VARIABLES_OPRS_NETWORKS_BLOCK.columns[1].link_template
+        == "https://dadata.ru/find/party/{value}/"
+    )
 
     assert VARIABLES_MARKING_BLOCK.default_sort_column == "phone_number"
     assert VARIABLES_MARKING_BLOCK.default_sort_dir == "asc"
@@ -193,6 +211,10 @@ async def variables_client():
             saved_marking = await conn.fetch("SELECT * FROM block_variables.marking")
             saved_masks = await conn.fetch("SELECT * FROM block_variables.masks ORDER BY id ASC")
             saved_tariffs = await conn.fetch("SELECT * FROM block_variables.tariffs ORDER BY id ASC")
+            saved_oprs = await conn.fetch("SELECT * FROM block_variables.oprs_networks ORDER BY id ASC")
+            saved_dir_settings = await conn.fetch(
+                "SELECT * FROM core.block_group_settings WHERE group_id = 'directories'"
+            )
             saved_nr = await conn.fetch("SELECT * FROM block_directories.numbering_resource ORDER BY id ASC")
             saved_mgmt = await conn.fetch("SELECT * FROM block_management.rtu_numbers")
             saved_desc_manual = await conn.fetch("SELECT * FROM block_management.rtu_description_manual")
@@ -253,6 +275,28 @@ async def variables_client():
                                 columns=cols,
                             )
 
+                        await conn.execute("DELETE FROM block_variables.oprs_networks")
+                        if saved_oprs:
+                            cols = [c for c in saved_oprs[0].keys() if c != "id"]
+                            await conn.copy_records_to_table(
+                                "oprs_networks",
+                                schema_name="block_variables",
+                                records=[tuple(r[c] for c in cols) for r in saved_oprs],
+                                columns=cols,
+                            )
+
+                        await conn.execute(
+                            "DELETE FROM core.block_group_settings WHERE group_id = 'directories'"
+                        )
+                        if saved_dir_settings:
+                            cols = list(saved_dir_settings[0].keys())
+                            await conn.copy_records_to_table(
+                                "block_group_settings",
+                                schema_name="core",
+                                records=[tuple(r[c] for c in cols) for r in saved_dir_settings],
+                                columns=cols,
+                            )
+
                         await conn.execute("TRUNCATE TABLE block_directories.numbering_resource RESTART IDENTITY")
                         if saved_nr:
                             cols = [c for c in saved_nr[0].keys() if c != "id"]
@@ -299,14 +343,19 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
     client, app = variables_client
     pool = app.state.db.require_pool()
 
-    # 1. Verify group "Переменные" and all 3 sections in catalog
+    # 1. Verify group "Переменные" and all 4 sections in catalog
     catalog_resp = await client.get("/api/blocks")
     assert catalog_resp.status_code == 200
     catalog = catalog_resp.json()
     group_ids = [g["id"] for g in catalog["groups"]]
     assert "variables" in group_ids
     var_blocks = [b["id"] for b in catalog["blocks"] if b["group_id"] == "variables"]
-    assert var_blocks == ["variables_marking", "variables_masks", "variables_tariffs"]
+    assert var_blocks == [
+        "variables_marking",
+        "variables_masks",
+        "variables_tariffs",
+        "variables_oprs_networks",
+    ]
 
     # 2. Verify initial 13,500 masks seed + XLSX export/import (upsert + replace)
     masks_meta = (await client.get("/api/blocks/variables_masks/meta")).json()
@@ -612,3 +661,376 @@ def test_xlsx_zip_bomb_and_non_finite_guards() -> None:
         clean_xlsx_decimal(float("inf"), field_label="Цена", row_num=2)
     with pytest.raises(XlsxImportError):
         clean_xlsx_int(float("inf"), field_label="Премиум", row_num=2)
+
+
+def test_oprs_networks_xlsx_parser_and_dadata_extractor() -> None:
+    from app.core.xlsx_import import XlsxImportError
+    from blocks.variables.oprs_networks_service import (
+        extract_dadata_short_name,
+        parse_oprs_networks_xlsx_rows,
+    )
+
+    # Reads strictly Сеть & ИНН, ignores Оператор связи & extra columns, supports multiple rows per network
+    good_xlsx = _make_xlsx_bytes(
+        ["Сеть", "ИНН", "Оператор связи", "Лишний столбец"],
+        [
+            ["Сеть Альфа", "0000000001", "Ручной текст который игнорируется", "foo"],
+            ["Сеть Альфа", "0000000002", None, "bar"],
+            ["Сеть Бета", "0000 0000 0003", "Тоже игнорируется", None],
+            [None, None, "Только мусор в игнорируемом столбце", None],
+        ],
+    )
+    rows = parse_oprs_networks_xlsx_rows(good_xlsx)
+    assert rows == [
+        ("Сеть Альфа", "0000000001"),
+        ("Сеть Альфа", "0000000002"),
+        ("Сеть Бета", "000000000003"),
+    ]
+
+    # Missing required column rejected
+    missing_col_xlsx = _make_xlsx_bytes(["Сеть"], [["Сеть Альфа"]])
+    with pytest.raises(XlsxImportError, match="ИНН"):
+        parse_oprs_networks_xlsx_rows(missing_col_xlsx)
+
+    # Blank Сеть or blank ИНН rejected
+    blank_inn_xlsx = _make_xlsx_bytes(["Сеть", "ИНН"], [["Сеть Альфа", None]])
+    with pytest.raises(XlsxImportError, match="ИНН"):
+        parse_oprs_networks_xlsx_rows(blank_inn_xlsx)
+
+    blank_net_xlsx = _make_xlsx_bytes(["Сеть", "ИНН"], [[None, "0000000001"]])
+    with pytest.raises(XlsxImportError, match="Сеть"):
+        parse_oprs_networks_xlsx_rows(blank_net_xlsx)
+
+    # 9-digit INN (e.g. Excel stripped leading zero) gets helpful leading-zero hint
+    lost_zero_xlsx = _make_xlsx_bytes(["Сеть", "ИНН"], [["Сеть Альфа", 123456789]])
+    with pytest.raises(XlsxImportError, match="ведущий ноль"):
+        parse_oprs_networks_xlsx_rows(lost_zero_xlsx)
+
+    # Extractor prefers ACTIVE + MAIN short_with_opf
+    legal_payload = {
+        "suggestions": [
+            {
+                "value": 'ООО "СТАРОЕ"',
+                "data": {
+                    "branch_type": "MAIN",
+                    "state": {"status": "LIQUIDATED"},
+                    "name": {"short_with_opf": 'ООО "СТАРОЕ"'},
+                },
+            },
+            {
+                "value": 'ФИЛИАЛ ПАО "ТЕСТ"',
+                "data": {
+                    "branch_type": "BRANCH",
+                    "state": {"status": "ACTIVE"},
+                    "name": {"short_with_opf": 'ФИЛИАЛ ПАО "ТЕСТ"'},
+                },
+            },
+            {
+                "value": 'ПАО "ТЕСТ"',
+                "data": {
+                    "branch_type": "MAIN",
+                    "state": {"status": "ACTIVE"},
+                    "name": {
+                        "short_with_opf": 'ПАО "ТЕСТ"',
+                        "full_with_opf": 'ПУБЛИЧНОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО "ТЕСТ"',
+                    },
+                },
+            },
+        ]
+    }
+    assert extract_dadata_short_name(legal_payload) == 'ПАО "ТЕСТ"'
+
+    # Extractor falls back to value for ИП when short_with_opf is null
+    ip_payload = {
+        "suggestions": [
+            {
+                "value": "ИП Тестов Тест Тестович",
+                "data": {
+                    "type": "INDIVIDUAL",
+                    "branch_type": "MAIN",
+                    "state": {"status": "ACTIVE"},
+                    "name": {"short_with_opf": None, "full_with_opf": None},
+                },
+            }
+        ]
+    }
+    assert extract_dadata_short_name(ip_payload) == "ИП Тестов Тест Тестович"
+    assert extract_dadata_short_name({"suggestions": []}) is None
+
+
+@pytest.mark.asyncio
+async def test_oprs_networks_dadata_lookup_unit() -> None:
+    import json
+
+    import httpx
+
+    from app.core.xlsx_import import XlsxImportError
+    from blocks.variables.oprs_networks_service import (
+        DADATA_NOT_FOUND_LABEL,
+        lookup_operators_by_inns_dadata,
+    )
+
+    calls: list[dict[str, Any]] = []
+    retry_once = {"done": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Token valid-test-token"
+        payload = json.loads(request.content.decode("utf-8"))
+        calls.append(payload)
+        q = payload["query"]
+        if q == "0000000001":
+            if not retry_once["done"]:
+                retry_once["done"] = True
+                return httpx.Response(429, json={"detail": "rate limit"})
+            assert payload.get("branch_type") == "MAIN"
+            return httpx.Response(
+                200,
+                json={
+                    "suggestions": [
+                        {
+                            "value": 'ООО "ПЕРВЫЙ ОПЕРАТОР"',
+                            "data": {
+                                "branch_type": "MAIN",
+                                "state": {"status": "ACTIVE"},
+                                "name": {"short_with_opf": 'ООО "ПЕРВЫЙ ОПЕРАТОР"'},
+                            },
+                        }
+                    ]
+                },
+            )
+        if q == "000000000002":
+            assert "branch_type" not in payload
+            return httpx.Response(
+                200,
+                json={
+                    "suggestions": [
+                        {
+                            "value": "ИП Пример Примерович",
+                            "data": {
+                                "branch_type": "MAIN",
+                                "state": {"status": "ACTIVE"},
+                                "name": {"short_with_opf": None},
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"suggestions": []})
+
+    result = await lookup_operators_by_inns_dadata(
+        ["0000000001", "0000000001", "000000000002", "0000000099"],
+        "valid-test-token",
+        transport=httpx.MockTransport(handler),
+    )
+    assert result == {
+        "0000000001": 'ООО "ПЕРВЫЙ ОПЕРАТОР"',
+        "000000000002": "ИП Пример Примерович",
+        "0000000099": DADATA_NOT_FOUND_LABEL,
+    }
+    # 3 unique INNs + 1 retry on 429 = 4 requests (duplicate 0000000001 was deduplicated)
+    assert len(calls) == 4
+
+    with pytest.raises(XlsxImportError, match="Не задан API-ключ DaData"):
+        await lookup_operators_by_inns_dadata(["0000000001"], "")
+
+    with pytest.raises(XlsxImportError, match="HTTP 401"):
+        await lookup_operators_by_inns_dadata(
+            ["0000000001"],
+            "bad-token",
+            transport=httpx.MockTransport(lambda _req: httpx.Response(401, json={})),
+        )
+
+
+@pytest.mark.asyncio
+async def test_oprs_networks_xlsx_import_export_roundtrip(
+    variables_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import httpx
+    from openpyxl import load_workbook
+
+    from app.core.secrets_crypto import encrypt_secret
+    from app.core.xlsx_export import XLSX_EDITABLE_HEADER_BG_COLOR, XLSX_HEADER_BG_COLOR
+    from blocks.variables import oprs_networks_service
+    from blocks.variables.oprs_networks_service import DADATA_NOT_FOUND_LABEL
+
+    client, app = variables_client
+    pool = app.state.db.require_pool()
+
+    # Clear DaData key & OPRS table first
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_variables.oprs_networks")
+        await conn.execute(
+            """
+            DELETE FROM core.block_group_settings
+            WHERE group_id = 'directories' AND setting_key = 'dadata_api_key'
+            """
+        )
+
+    # 1. Verify metadata
+    meta_resp = await client.get("/api/blocks/variables_oprs_networks/meta")
+    assert meta_resp.status_code == 200
+    meta = meta_resp.json()
+    assert meta["title"] == "Сети ОПРС"
+    assert meta["export_xlsx_enabled"] is True
+    assert meta["import_xlsx_enabled"] is True
+    assert [c["label"] for c in meta["columns"]] == ["Сеть", "ИНН", "Оператор связи"]
+    assert meta["columns"][1]["link_template"] == "https://dadata.ru/find/party/{value}/"
+
+    # 2. Import fails cleanly with HTTP 400 when DaData API key is not configured
+    sample_xlsx = _make_xlsx_bytes(
+        ["Сеть", "ИНН", "Оператор связи"],
+        [
+            ["Сеть-А", "0100000001", "Поддельный оператор из Excel"],
+            ["Сеть-А", "0100000002", "Ещё один поддельный"],
+            ["Сеть-Б", "0100000001", "Повтор ИНН в другой сети"],
+            ["Сеть-В", "0100000099", "Несуществующий ИНН"],
+        ],
+    )
+    no_key_resp = await client.post(
+        "/api/blocks/variables_oprs_networks/import/xlsx",
+        files={
+            "file": (
+                "oprs.xlsx",
+                sample_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"mode": "replace"},
+    )
+    assert no_key_resp.status_code == 400
+    assert "DaData" in no_key_resp.json()["detail"]
+
+    # 3. Configure DaData API key in directories settings & mock DaData HTTP transport
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO core.block_group_settings (group_id, setting_key, value, is_secret)
+            VALUES ('directories', 'dadata_api_key', $1, TRUE)
+            ON CONFLICT (group_id, setting_key) DO UPDATE
+            SET value = EXCLUDED.value, is_secret = TRUE
+            """,
+            encrypt_secret("test-dadata-token-123"),
+        )
+
+    dadata_queries: list[str] = []
+
+    def mock_dadata(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Token test-dadata-token-123"
+        q = json.loads(request.content.decode("utf-8"))["query"]
+        dadata_queries.append(q)
+        mapping = {
+            "0100000001": 'ПАО "ТЕСТ ТЕЛЕКОМ"',
+            "0100000002": 'ООО "ВТОРОЙ ОПЕРАТОР"',
+            "010000000003": "ИП Тестовый Оператор",
+        }
+        if q in mapping:
+            return httpx.Response(
+                200,
+                json={
+                    "suggestions": [
+                        {
+                            "value": mapping[q],
+                            "data": {
+                                "branch_type": "MAIN",
+                                "state": {"status": "ACTIVE"},
+                                "name": {
+                                    "short_with_opf": mapping[q] if len(q) == 10 else None
+                                },
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"suggestions": []})
+
+    monkeypatch.setattr(
+        oprs_networks_service,
+        "_default_dadata_transport",
+        lambda: httpx.MockTransport(mock_dadata),
+    )
+
+    # 4. Import in replace mode: ignores manual Оператор связи, fills from DaData, marks missing
+    imp_replace = await client.post(
+        "/api/blocks/variables_oprs_networks/import/xlsx",
+        files={
+            "file": (
+                "oprs.xlsx",
+                sample_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"mode": "replace"},
+    )
+    assert imp_replace.status_code == 200, imp_replace.text
+    imp_body = imp_replace.json()
+    assert imp_body["row_count"] == 4
+    assert imp_body["unique_inns"] == 3
+    assert imp_body["not_found_inns"] == ["0100000099"]
+    assert "не найдено в DaData: 1" in imp_body["summary"]
+    assert len(dadata_queries) == 3  # 0100000001 queried only once across 2 rows
+
+    rows_after_replace = (
+        await client.post("/api/blocks/variables_oprs_networks/rows", json={"limit": 20})
+    ).json()["rows"]
+    assert [(r["network"], r["inn"], r["operator"]) for r in rows_after_replace] == [
+        ("Сеть-А", "0100000001", 'ПАО "ТЕСТ ТЕЛЕКОМ"'),
+        ("Сеть-А", "0100000002", 'ООО "ВТОРОЙ ОПЕРАТОР"'),
+        ("Сеть-Б", "0100000001", 'ПАО "ТЕСТ ТЕЛЕКОМ"'),
+        ("Сеть-В", "0100000099", DADATA_NOT_FOUND_LABEL),
+    ]
+
+    # 5. Append mode adds another INN (12-digit ИП) to existing network without deleting rows
+    append_xlsx = _make_xlsx_bytes(
+        ["Сеть", "ИНН"],
+        [["Сеть-А", "010000000003"]],
+    )
+    imp_append = await client.post(
+        "/api/blocks/variables_oprs_networks/import/xlsx",
+        files={
+            "file": (
+                "oprs_append.xlsx",
+                append_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"mode": "append"},
+    )
+    assert imp_append.status_code == 200
+    assert imp_append.json()["row_count"] == 5
+
+    # Global search works by operator name as well as network & INN
+    search_res = (
+        await client.post(
+            "/api/blocks/variables_oprs_networks/rows",
+            json={"global_search": "Тестовый"},
+        )
+    ).json()
+    assert search_res["filtered_total"] == 1
+    assert search_res["table_total"] == 5
+    assert search_res["rows"][0]["inn"] == "010000000003"
+    assert search_res["rows"][0]["operator"] == "ИП Тестовый Оператор"
+
+    # 6. Export XLSX highlights Сеть & ИНН headers green, keeps Оператор связи gray, preserves leading-zero INN text & link
+    exp_resp = await client.post("/api/blocks/variables_oprs_networks/export/xlsx", json={})
+    assert exp_resp.status_code == 200
+    wb = load_workbook(io.BytesIO(exp_resp.content))
+    try:
+        ws = wb[wb.sheetnames[0]]
+        headers = [ws.cell(1, c).value for c in range(1, 4)]
+        assert headers == ["Сеть", "ИНН", "Оператор связи"]
+
+        editable_rgb = XLSX_EDITABLE_HEADER_BG_COLOR.lstrip("#").upper()
+        default_rgb = XLSX_HEADER_BG_COLOR.lstrip("#").upper()
+        assert (ws.cell(1, 1).fill.fgColor.rgb or "").upper().endswith(editable_rgb)
+        assert (ws.cell(1, 2).fill.fgColor.rgb or "").upper().endswith(editable_rgb)
+        assert (ws.cell(1, 3).fill.fgColor.rgb or "").upper().endswith(default_rgb)
+
+        inn_cell = ws.cell(2, 2)
+        assert inn_cell.value == "0100000001"
+        assert inn_cell.hyperlink is not None
+        assert inn_cell.hyperlink.target == "https://dadata.ru/find/party/0100000001/"
+    finally:
+        wb.close()
