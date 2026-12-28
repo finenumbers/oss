@@ -22,7 +22,9 @@ from blocks.rtu_cdr.ftp_config import (
 from blocks.smg_cdr.scope import VIEW_KEY_FILES, rebuild_monthly_node_stats
 from blocks.smg_syslog.config import (
     SMG_SYSLOG_BLOCK_ID,
+    parse_antifraud_servers,
     parse_syslog_runtime_settings,
+    sync_antifraud_servers_table_in_tx,
 )
 
 SMG_CDR_GROUP_ID = "smg_cdr"
@@ -150,8 +152,9 @@ async def validate_smg_group_settings(
                             f"В источнике SMG #{idx} указан неизвестный часовой пояс: {tz_name!r}."
                         ) from exc
 
-    # Validate Syslog settings (IP whitelist & DB retention days)
+    # Validate Syslog settings (IP whitelist & DB retention days) and AntiFraud RADIUS servers
     parse_syslog_runtime_settings(final_settings)
+    parse_antifraud_servers(final_settings, strict=True)
 
 
 async def sync_smg_sources_table_in_tx(
@@ -231,6 +234,13 @@ async def sync_smg_sources_after_save(
     """Sync `block_smg_cdr.sources`, backfill `empty` files by IP, trigger SSE refresh, and re-queue `unknown_source`."""
     sources = parse_smg_sources(final_settings)
     await sync_smg_sources_table_in_tx(conn, sources)
+
+    # Sync configurable AntiFraud RADIUS server directory and refresh `cdr_details` delay/status columns
+    af_servers = parse_antifraud_servers(final_settings)
+    await sync_antifraud_servers_table_in_tx(conn, af_servers)
+    from blocks.smg_cdr.details_service import refresh_smg_cdr_antifraud_columns_in_tx
+
+    await refresh_smg_cdr_antifraud_columns_in_tx(conn)
     backfilled = await backfill_empty_files_by_ip_in_tx(conn)
     if backfilled > 0:
         has_stats = await conn.fetchval(

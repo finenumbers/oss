@@ -277,10 +277,14 @@ def test_smg_cdr_details_pure_transform_helpers() -> None:
         },
     )
     assert call_dt == t0
-    assert len(rec) == 23
+    assert len(rec) == 27
     assert rec[20] is None  # radius_acct_session_id
     assert rec[21] is None  # rejecting_radius_server
     assert rec[22] == "Нет"  # antifraud_status
+    assert rec[23] is None  # antifraud_attempt_status
+    assert rec[24] is None  # af_delay_dev
+    assert rec[25] is None  # af_delay_prod
+    assert rec[26] is None  # af_delay_parking
     assert rec[4] == t0.date()
     assert rec[5] == "17:10:00"
     assert rec[6] == "Входящий"
@@ -1132,11 +1136,15 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         "release_code",
         "release_side",
         "antifraud_status",
+        "antifraud_attempt_status",
+        "af_delay_dev",
+        "af_delay_prod",
+        "af_delay_parking",
     ]
     assert det_col_labels[4:8] == ["А-номер", "Сторона А", "Б-номер", "Сторона Б"]
-    assert det_col_labels[-1] == "Антифрод"
+    assert det_col_labels[-5:] == ["Антифрод", "Статус АнтиФрод", "Dev AF", "Prod AF", "Parking"]
     assert {"Минуты", "Стык", "E1 / CIC", "SIP Call-ID"}.isdisjoint(det_col_labels)
-    assert len(det_col_keys) == 16
+    assert len(det_col_keys) == 20
     det_node_opts = det_meta["toolbar_options"]["node"]
     assert ALL_FILES_NODE_VALUE not in [o["value"] for o in det_node_opts]
     assert [o["value"] for o in det_node_opts] == ["SMG-NSK-01", "SMG-MSK-01", "SMG-EKB-03"]
@@ -1311,7 +1319,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     ws_det = wb_det.active
     det_headers = [ws_det.cell(1, c).value for c in range(1, ws_det.max_column + 1)]
     assert det_headers == det_col_labels
-    assert len(det_headers) == 16
-    assert det_headers[-1] == "Антифрод"
+    assert len(det_headers) == 20
+    assert det_headers[-5:] == ["Антифрод", "Статус АнтиФрод", "Dev AF", "Prod AF", "Parking"]
     assert ws_det.max_row == 2  # 1 header + 1 Moscow curr-month row
     assert ws_det.cell(2, 6).value == "ООО Москва Клиент А"

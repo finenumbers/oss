@@ -9,15 +9,191 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+import asyncpg
+
 from app.config import settings
 from app.core.block_contract import ConnectionTestResult
 from app.core.settings_store import SettingsValidationError
 
 SMG_SYSLOG_BLOCK_ID = "smg_syslog"
 SMG_CDR_GROUP_ID = "smg_cdr"
+SMG_ANTIFRAUD_SERVERS_SETTING_KEY = "antifraud_servers"
 DEFAULT_SYSLOG_DB_RETENTION_DAYS = 7
 MIN_SYSLOG_DB_RETENTION_DAYS = 1
 MAX_SYSLOG_DB_RETENTION_DAYS = 3650
+
+ANTIFRAUD_SERVER_ROLE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("dev", "Dev AF"),
+    ("prod", "Prod AF"),
+    ("parking", "Parking"),
+    ("other", "Без колонки"),
+)
+
+_VALID_AF_SERVER_ROLES: frozenset[str] = frozenset(r for r, _ in ANTIFRAUD_SERVER_ROLE_OPTIONS)
+
+
+@dataclass(frozen=True, slots=True)
+class AntiFraudServerConfig:
+    name: str
+    address: str
+    role: str = "other"
+    sort_order: int = 0
+
+
+def normalize_radius_server_ip(raw: str | None) -> str:
+    """Extract normalized bare IP/host (no `:port`, no IPv4-mapped `::ffff:` prefix)."""
+    if not raw:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if text.startswith("["):
+        end_bracket = text.find("]")
+        if end_bracket > 1:
+            text = text[1:end_bracket].strip()
+    else:
+        # Strip trailing `:port` (and optional `:secret`) for IPv4 or hostname
+        if text.count(":") == 1:
+            host_part, port_part = text.rsplit(":", 1)
+            if port_part.isdigit():
+                text = host_part.strip()
+        elif text.count(":") >= 2 and not text.startswith("::"):
+            # Could be IPv4:port:secret or IPv6
+            parts = text.split(":")
+            if len(parts) >= 3 and parts[1].isdigit() and "." in parts[0]:
+                text = parts[0].strip()
+    if text.lower().startswith("::ffff:"):
+        text = text[7:]
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text.lower()
+
+
+def parse_antifraud_servers(
+    raw_settings: Mapping[str, Any],
+    *,
+    strict: bool = False,
+) -> tuple[AntiFraudServerConfig, ...]:
+    """Parse configured AntiFraud RADIUS server directory from `antifraud_servers` JSON setting."""
+    raw_json = str(raw_settings.get(SMG_ANTIFRAUD_SERVERS_SETTING_KEY) or "").strip()
+    if not raw_json:
+        return ()
+    try:
+        items = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        if strict:
+            raise SettingsValidationError("Некорректный формат списка серверов АнтиФрод.") from exc
+        return ()
+    if not isinstance(items, list):
+        if strict:
+            raise SettingsValidationError("Список серверов АнтиФрод должен быть массивом.")
+        return ()
+
+    result: list[AntiFraudServerConfig] = []
+    seen_addrs: set[str] = set()
+    seen_names: set[str] = set()
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        raw_addr = str(item.get("address") or "").strip()
+        role = str(item.get("role") or "other").strip().lower() or "other"
+        if not name or not raw_addr:
+            if strict:
+                raise SettingsValidationError(
+                    f"В сервере АнтиФрод #{idx} необходимо заполнить название и IP-адрес."
+                )
+            continue
+        addr = normalize_radius_server_ip(raw_addr)
+        if not addr:
+            if strict:
+                raise SettingsValidationError(
+                    f"В сервере АнтиФрод #{idx} указан некорректный адрес: {raw_addr!r}."
+                )
+            continue
+        if role not in _VALID_AF_SERVER_ROLES:
+            if strict:
+                raise SettingsValidationError(
+                    f"В сервере АнтиФрод #{idx} указана неизвестная роль колонки задержки: {role!r}."
+                )
+            role = "other"
+        if addr in seen_addrs:
+            if strict:
+                raise SettingsValidationError(
+                    f"IP-адрес сервера АнтиФрод {addr} указан более одного раза."
+                )
+            continue
+        if name.lower() in seen_names:
+            if strict:
+                raise SettingsValidationError(
+                    f"Название сервера АнтиФрод «{name}» указано более одного раза."
+                )
+            continue
+        seen_addrs.add(addr)
+        seen_names.add(name.lower())
+        result.append(
+            AntiFraudServerConfig(
+                name=name,
+                address=addr,
+                role=role,
+                sort_order=idx - 1,
+            )
+        )
+    return tuple(result)
+
+
+async def sync_antifraud_servers_table_in_tx(
+    conn: asyncpg.Connection,
+    servers: tuple[AntiFraudServerConfig, ...],
+) -> None:
+    """Sync `block_smg_syslog.antifraud_servers` with configured settings inside an active transaction."""
+    has_table = await conn.fetchval(
+        "SELECT to_regclass('block_smg_syslog.antifraud_servers') IS NOT NULL"
+    )
+    if not has_table:
+        return
+    await conn.execute("DELETE FROM block_smg_syslog.antifraud_servers")
+    if servers:
+        await conn.executemany(
+            """
+            INSERT INTO block_smg_syslog.antifraud_servers (
+                server_name, address, role, sort_order, updated_at
+            )
+            VALUES ($1, $2, $3, $4, NOW())
+            """,
+            [(s.name, s.address, s.role, s.sort_order) for s in servers],
+        )
+
+
+async def load_antifraud_servers_by_ip(
+    conn: asyncpg.Connection,
+) -> dict[str, AntiFraudServerConfig]:
+    """Load configured AntiFraud RADIUS servers keyed by normalized bare IP."""
+    has_table = await conn.fetchval(
+        "SELECT to_regclass('block_smg_syslog.antifraud_servers') IS NOT NULL"
+    )
+    if not has_table:
+        return {}
+    rows = await conn.fetch(
+        """
+        SELECT server_name, address, role, sort_order
+        FROM block_smg_syslog.antifraud_servers
+        ORDER BY sort_order ASC, server_name ASC
+        """
+    )
+    out: dict[str, AntiFraudServerConfig] = {}
+    for r in rows:
+        addr = normalize_radius_server_ip(r["address"])
+        if not addr:
+            continue
+        out[addr] = AntiFraudServerConfig(
+            name=str(r["server_name"]),
+            address=addr,
+            role=str(r["role"] or "other").strip().lower(),
+            sort_order=int(r["sort_order"] or 0),
+        )
+    return out
 
 
 @dataclass(frozen=True, slots=True)

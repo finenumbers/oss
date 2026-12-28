@@ -15,13 +15,16 @@ from blocks.smg_cdr.config import (
     validate_smg_group_settings,
 )
 from blocks.smg_syslog.config import (
+    ANTIFRAUD_SERVER_ROLE_OPTIONS,
     DEFAULT_SYSLOG_DB_RETENTION_DAYS,
     MAX_SYSLOG_DB_RETENTION_DAYS,
     MIN_SYSLOG_DB_RETENTION_DAYS,
+    SMG_ANTIFRAUD_SERVERS_SETTING_KEY,
     check_smg_syslog_receiver_connection,
 )
 
 _SOURCES_SECTION = "Источники SMG-1016M (Узлы связи)"
+_ANTIFRAUD_SERVERS_SECTION = "Серверы АнтиФрод (RADIUS)"
 _FTP_SECTION = "Приём CDR-файлов по FTP (сервер)"
 _CSV_SECTION = "Параметры разбора CDR-файлов (CSV)"
 _SYSLOG_SECTION = "Приём Syslog-данных (UDP-сервер)"
@@ -269,6 +272,57 @@ SMG_CDR_SETTINGS = GroupSettingsSpec(
                 "Сжатые 10-минутные архивы на диске и структурированные данные Антифрода хранятся бессрочно."
             ),
             section=_SYSLOG_SECTION,
+        ),
+        SettingFieldSpec(
+            key=SMG_ANTIFRAUD_SERVERS_SETTING_KEY,
+            label="RADIUS-серверы АнтиФрод",
+            type="items_list",
+            section=_ANTIFRAUD_SERVERS_SECTION,
+            section_description=(
+                "Сопоставление IP-адресов RADIUS-серверов АнтиФрод с человекочитаемыми названиями "
+                "(например, Dev Callhose, Prod Callhose, Parking) и колонками задержек ответа "
+                "(«Dev AF», «Prod AF», «Parking») в разделе «Трафик SMG → Детализация» и в карточке АнтиФрод."
+            ),
+            description=(
+                "При последовательном опросе нескольких серверов (failover / повторы) названия из этого списка "
+                "отображаются в сводке цепочки опросов, а миллисекунды ответов разносятся по колонкам задержек. "
+                "Неизвестные IP отображаются как адрес без названия."
+            ),
+            add_button_label="Добавить сервер АнтиФрод",
+            empty_list_text=(
+                "Серверы АнтиФрод не настроены. Нажмите «+ Добавить сервер АнтиФрод», "
+                "чтобы задать название, IP-адрес и колонку задержки."
+            ),
+            list_columns=(
+                SettingListColumnSpec(
+                    key="name",
+                    label="Название сервера",
+                    type="text",
+                    placeholder="Напр.: Dev Callhose",
+                    required=True,
+                    unique=True,
+                    unique_case_insensitive=True,
+                    width="1.35fr",
+                ),
+                SettingListColumnSpec(
+                    key="address",
+                    label="IP-адрес",
+                    type="text",
+                    placeholder="198.51.100.10",
+                    required=True,
+                    unique=True,
+                    width="1.15fr",
+                ),
+                SettingListColumnSpec(
+                    key="role",
+                    label="Колонка задержки",
+                    type="select",
+                    required=True,
+                    default="other",
+                    options=ANTIFRAUD_SERVER_ROLE_OPTIONS,
+                    width="1.1fr",
+                ),
+            ),
         ),
     ),
     connection_tests=(

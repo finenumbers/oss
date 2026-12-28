@@ -139,14 +139,48 @@ SMG_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
         key="antifraud_status",
         label="Антифрод",
         type="enum",
-        width=92,
-        min_width=80,
+        width=118,
+        min_width=95,
         align="center",
         cell_action="open_smg_antifraud",
     ),
+    ColumnSpec(
+        key="antifraud_attempt_status",
+        label="Статус АнтиФрод",
+        type="enum",
+        width=132,
+        min_width=105,
+    ),
+    ColumnSpec(
+        key="af_delay_dev",
+        label="Dev AF",
+        type="text",
+        width=76,
+        min_width=64,
+        align="right",
+        format="mono",
+    ),
+    ColumnSpec(
+        key="af_delay_prod",
+        label="Prod AF",
+        type="text",
+        width=76,
+        min_width=64,
+        align="right",
+        format="mono",
+    ),
+    ColumnSpec(
+        key="af_delay_parking",
+        label="Parking",
+        type="text",
+        width=76,
+        min_width=64,
+        align="right",
+        format="mono",
+    ),
 )
 
-assert len(SMG_CDR_DETAILS_COLUMNS) == 16
+assert len(SMG_CDR_DETAILS_COLUMNS) == 20
 
 SMG_CDR_DETAILS_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
     RowHighlightSpec(column="release_success", equals="false", tone="warning"),

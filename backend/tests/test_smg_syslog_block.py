@@ -582,8 +582,10 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     ).json()["rows"]
     assert len(det_rows) == 2
     by_a = {r["a_number"]: r for r in det_rows}
-    assert by_a["79991112233"]["antifraud_status"] == "Accept"
-    assert by_a["79994445566"]["antifraud_status"] == "Reject"
+    assert by_a["79991112233"]["antifraud_status"] == "Пропущен"
+    assert by_a["79991112233"]["antifraud_attempt_status"] == "С первой попытки"
+    assert by_a["79994445566"]["antifraud_status"] == "Заблокирован"
+    assert by_a["79994445566"]["antifraud_attempt_status"] == "С первой попытки"
 
     # 8. Open AntiFraud modal endpoint for the Rejected call
     rej_row = by_a["79994445566"]
@@ -827,3 +829,374 @@ def test_events_scope_where_adds_received_at_partition_pruning_and_seeded_archiv
     assert h.line_count == 43
     assert h.raw_bytes >= 4096
     mgr2.close_all_for_shutdown()
+
+
+def test_antifraud_multiserver_failover_retries_and_latency_rules() -> None:
+    """Verify 3-server failover, retries, UniqueTag inheritance, skipped servers, and exact latency rules."""
+    from blocks.smg_syslog.config import AntiFraudServerConfig
+    from blocks.smg_syslog.parser import (
+        AF_CATEGORY_BLOCKED,
+        AF_CATEGORY_PASSED,
+        AF_CATEGORY_REJECT_IGNORED,
+        AF_CATEGORY_RELEASED_NO_REPLY,
+        AF_EXCHANGE_FIRST_TRY,
+        AF_EXCHANGE_RETRY,
+        AF_EXCHANGE_WRONG_TYPE,
+        summarize_antifraud_exchange,
+    )
+
+    dev_ip = "198.51.100.10"
+    prod_ip = "198.51.100.11"
+    parking_ip = "203.0.113.10"
+    secret = "TestSecretPass99"
+    servers_by_ip = {
+        dev_ip: AntiFraudServerConfig(name="Dev Callhose", address=dev_ip, role="dev", sort_order=0),
+        prod_ip: AntiFraudServerConfig(name="Prod Callhose", address=prod_ip, role="prod", sort_order=1),
+        parking_ip: AntiFraudServerConfig(name="Parking", address=parking_ip, role="parking", sort_order=2),
+    }
+
+    t0 = datetime(2026, 12, 28, 14, 10, 0, tzinfo=timezone.utc)
+
+    def feed_all(lines: list[str], call_ctx: str = "C001F01") -> list[Any]:
+        agg = AntiFraudAggregator(completed_linger_seconds=0.0)
+        for i, body in enumerate(lines):
+            raw = f"<14> <smg1016m>  17:10:{i:02d}.100000  [INFO] [{call_ctx}] {body}"
+            parsed = parse_syslog_line(raw, received_at_utc=t0 + timedelta(seconds=i), source_timezone="Europe/Moscow")
+            agg.feed(parsed, node_key="SMG-MSK-01", source_marker="SMG-MSK-01", remote_ip="192.0.2.10")
+        return agg.drain_ready(force_all=True)
+
+    def to_dicts(txs: list[Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": idx + 1,
+                "event_time": tx.event_time,
+                "packet_kind": tx.packet_kind,
+                "request_id": tx.request_id,
+                "radius_server": tx.radius_server,
+                "request_type": tx.request_type,
+                "acct_session_id": tx.acct_session_id,
+                "h323_conf_id": tx.h323_conf_id,
+                "unique_tag": tx.unique_tag,
+                "reply_status": tx.reply_status,
+                "reply_time_ms": tx.reply_time_ms,
+                "release_cause": tx.release_cause,
+                "send_count": tx.send_count,
+                "attempts": tx.attempts,
+                "retries_exhausted": tx.retries_exhausted,
+                "call_released": tx.call_released,
+                "raw_lines": "\n".join(tx.raw_lines),
+            }
+            for idx, tx in enumerate(txs)
+        ]
+
+    # Case 1: Dev (2 attempts exhausted) -> Prod (079 + 080 exhausted, skipping Dev) -> Parking rejects in 55 ms
+    tag_spaced = "11000336 6ad22499 cb71df5e 013ba801"
+    txs_failover = feed_all(
+        [
+            f"Port SIPT:00da. Set UniqueTag: '{tag_spaced}'",
+            f"Access request ID[077]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "Request ID [077] is sent",
+            f"Access request ID[077]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "Request ID [077] is sent",
+            "Request ID[077]. Retries are exhausted",
+            f"Access request ID[078]. Group[0] Server[0]: {dev_ip}:1812:{secret} is timed out",
+            f"Request ID[078]. Skipping server[0]: {dev_ip}:1812:{secret}",
+            "Request ID[078]. Sequence number updated [078]->[079]",
+            f"Access request ID[079]. Group[0] Server[1]: {prod_ip}:1812:{secret}",
+            "Request ID [079] is sent",
+            "Request ID[079]. Resend request. Attempt 2 out of 2",
+            f"Access request ID[079]. Group[0] Server[0]: {dev_ip}:1812:{secret} is timed out",
+            f"Request ID[079]. Skipping server[0]: {dev_ip}:1812:{secret}",
+            "Request ID[079]. Sequence number updated [079]->[080]",
+            f"Access request ID[080]. Group[0] Server[1]: {prod_ip}:1812:{secret}",
+            "Request ID [080] is sent",
+            "Request ID[080]. Retries are exhausted",
+            f"Access request ID[081]. Group[0] Server[0]: {dev_ip}:1812:{secret} is timed out",
+            f"Access request ID[082]. Group[0] Server[1]: {prod_ip}:1812:{secret} is timed out",
+            f"Access request ID[083]. Group[0] Server[2]: {parking_ip}:1812:{secret}",
+            "Request ID [083] is sent",
+            "Request ID [083] got valid reply for accs (in 55 ms)",
+            "Request ID [083] Accs-Reply [reject]. Time [58:55]",
+            "Cause '0x0015'",
+            "Release local reason: RADIUS reject",
+        ]
+    )
+    # Skipped IDs 078, 081, 082 must NOT create phantom transactions; all 4 real IDs must inherit unique_tag!
+    assert [t.request_id for t in txs_failover] == ["077", "079", "080", "083"]
+    assert all(t.unique_tag == "110003366ad22499cb71df5e013ba801" for t in txs_failover)
+    assert all(secret not in "\n".join(t.raw_lines) for t in txs_failover)
+    assert txs_failover[-1].reply_time_ms == 55
+    assert txs_failover[-1].call_released is True
+
+    sum1 = summarize_antifraud_exchange(to_dicts(txs_failover), servers_by_ip)
+    assert sum1["category"] == AF_CATEGORY_BLOCKED
+    assert sum1["exchange_status"] == AF_EXCHANGE_RETRY
+    assert sum1["delays"] == {"dev": None, "prod": None, "parking": "55"}
+    assert [r["formatted_line"] for r in sum1["servers"]] == [
+        f"Dev Callhose {dev_ip} — нет ответа, повторы исчерпаны, запрос 077, попытка 1",
+        f"Dev Callhose {dev_ip} — нет ответа, повторы исчерпаны, запрос 077, попытка 2",
+        f"Prod Callhose {prod_ip} — нет ответа, повторы исчерпаны, запрос 079",
+        f"Prod Callhose {prod_ip} — нет ответа, повторы исчерпаны, запрос 080",
+        f"Parking {parking_ip} — Access-Reject, 55 мс, вызов снят, запрос 083",
+    ]
+
+    # Case 2: Same server replies twice (335 ms + retry 94 ms) -> comma-joined Dev AF "335, 94"
+    txs_retry = feed_all(
+        [
+            f"Access request ID[073]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "Request ID [073] is sent",
+            "Request ID [073] got valid reply for accs (in 335 ms)",
+            "Request ID [073] Accs-Reply [accept]. Time [336:335]",
+            f"Access request ID[074]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "Request ID [074] is sent",
+            "Request ID[074]. Resend request. Attempt 2 out of 2",
+            f"Access request ID[074]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "Request ID [074] is sent",
+            "Request ID [074] got valid reply for accs (in 94 ms)",
+            "Request ID [074] Accs-Reply [accept]. Time [101:94]",
+        ],
+        call_ctx="C001F02",
+    )
+    sum2 = summarize_antifraud_exchange(to_dicts(txs_retry), servers_by_ip)
+    assert sum2["category"] == AF_CATEGORY_PASSED
+    assert sum2["exchange_status"] == AF_EXCHANGE_RETRY
+    assert sum2["delays"] == {"dev": "335, 94", "prod": None, "parking": None}
+    assert [r["formatted_line"] for r in sum2["servers"]] == [
+        f"Dev Callhose {dev_ip} — Access-Accept, 335 мс, запрос 073",
+        f"Dev Callhose {dev_ip} — нет ответа, запрос 074, попытка 1",
+        f"Dev Callhose {dev_ip} — Access-Accept, 94 мс, запрос 074, попытка 2",
+    ]
+
+    # Case 3: Measured 0 ms preserved and `Time [a:b]` uses second number `b` when `got valid reply` omitted
+    txs_zero = feed_all(
+        [
+            f"Access request ID[001]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "Request ID [001] is sent",
+            "Request ID [001] Accs-Reply [accept]. Time [4:0]",
+        ],
+        call_ctx="C001F03",
+    )
+    sum_zero = summarize_antifraud_exchange(to_dicts(txs_zero), servers_by_ip)
+    assert sum_zero["delays"]["dev"] == "0"
+    assert sum_zero["exchange_status"] == AF_EXCHANGE_FIRST_TRY
+
+    # Case 4: Outgoing reject followed by timeout-continue (`RestrictOut[no restrict]`) -> `Отказ не применён`
+    txs_ign = feed_all(
+        [
+            "Access request ID[011]. Group[0] Server[0]: 198.51.100.99:1812",
+            "Request ID [011] is sent",
+            "Request ID [011] got valid reply for accs (in 10 ms)",
+            "Request ID [011] Accs-Reply [reject]",
+            "RADIUS: release call. Accs. Cause[timeout]. RestrictOut[no restrict]. Link[y]",
+        ],
+        call_ctx="C001F04",
+    )
+    sum_ign = summarize_antifraud_exchange(to_dicts(txs_ign), servers_by_ip)
+    assert sum_ign["category"] == AF_CATEGORY_REJECT_IGNORED
+    assert sum_ign["exchange_status"] == AF_EXCHANGE_FIRST_TRY
+    assert sum_ign["servers"][0]["formatted_line"] == "198.51.100.99 — Access-Reject, 10 мс, запрос 011"
+
+    # Case 5: All servers exhausted + RADIUS release -> `Снят без ответа`
+    txs_rel_nr = feed_all(
+        [
+            f"Access request ID[077]. Group[0] Server[0]: {dev_ip}:1812",
+            "Request ID [077] is sent",
+            "Request ID[077]. Retries are exhausted",
+            f"Access request ID[079]. Group[0] Server[1]: {prod_ip}:1812",
+            "Request ID [079] is sent",
+            "Request ID[079]. Retries are exhausted",
+            "RADIUS: release call",
+        ],
+        call_ctx="C001F05",
+    )
+    sum_rel_nr = summarize_antifraud_exchange(to_dicts(txs_rel_nr), servers_by_ip)
+    assert sum_rel_nr["category"] == AF_CATEGORY_RELEASED_NO_REPLY
+    assert sum_rel_nr["exchange_status"] == AF_EXCHANGE_RETRY
+
+    # Case 6: Wrong request type `save_call` -> `Не тип number`
+    txs_wrong = feed_all(
+        [
+            "-- RADIUS. Accs-Request [073] --",
+            "Cisco-AVPair                     = 'xpgk-request-type=save_call'",
+            f"Access request ID[073]. Group[0] Server[0]: {dev_ip}:1812",
+            "Request ID [073] is sent",
+            "Request ID [073] got valid reply for accs (in 12 ms)",
+            "Request ID [073] Accs-Reply [accept]",
+        ],
+        call_ctx="C001F06",
+    )
+    sum_wrong = summarize_antifraud_exchange(to_dicts(txs_wrong), servers_by_ip)
+    assert sum_wrong["category"] == AF_CATEGORY_PASSED
+    assert sum_wrong["exchange_status"] == AF_EXCHANGE_WRONG_TYPE
+
+
+@pytest.mark.asyncio
+async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_backfill(
+    smg_syslog_client: tuple[Any, AsyncClient],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end test: configure 3 RADIUS servers in settings, ingest CDR first, then late Syslog failover
+    (`Dev timeout -> Prod accept`), verify all 5 CDR columns update and modal returns named server timeline."""
+    app, client = smg_syslog_client
+    pool = app.state.db.require_pool()
+
+    archive_dir = tmp_path / "syslog_multiserver"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "oss_syslog_archive_dir", str(archive_dir))
+
+    dev_ip = "198.51.100.10"
+    prod_ip = "198.51.100.11"
+    parking_ip = "203.0.113.10"
+
+    # 1. Save SMG source + 3 named AntiFraud RADIUS servers in settings
+    save_res = await client.put(
+        f"/api/block-groups/{SMG_CDR_GROUP_ID}/settings",
+        json={
+            "values": {
+                "smg_sources": [
+                    {
+                        "node_name": "Москва",
+                        "address": "192.0.2.10",
+                        "marker": "SMG-MSK-01",
+                        "timezone": "Europe/Moscow",
+                    }
+                ],
+                "syslog_enabled": True,
+                "syslog_allowed_ips": "",
+                "syslog_db_retention_days": 7,
+                "antifraud_servers": [
+                    {"name": "Dev Callhose", "address": dev_ip, "role": "dev"},
+                    {"name": "Prod Callhose", "address": prod_ip, "role": "prod"},
+                    {"name": "Parking", "address": parking_ip, "role": "parking"},
+                ],
+            }
+        },
+    )
+    assert save_res.status_code == 200, save_res.text
+
+    # 2. Ingest CDR BEFORE Syslog arrives (tests late failover backfill `Timeout -> Пропущен`)
+    from blocks.rtu_cdr.ftp_config import CsvParseOptions
+    from blocks.smg_cdr.config import SmgSourceConfig
+
+    call_sid = "11000444 6ad22499 cb71df5e 013ba999"
+    headers = [f.csv_header for f in SMG_CDR_FIELDS]
+
+    def _row(overrides: dict[str, str]) -> list[str]:
+        vals = [""] * len(SMG_CDR_FIELDS)
+        idx = {f.key: i for i, f in enumerate(SMG_CDR_FIELDS)}
+        for k, v in overrides.items():
+            vals[idx[k]] = v
+        return vals
+
+    row_cdr = _row(
+        {
+            "device_sign": "SMG-MSK-01",
+            "setup_time": "2026-12-28 17:10:00",
+            "connect_time": "2026-12-28 17:10:02",
+            "disconnect_time": "2026-12-28 17:10:30",
+            "duration": "28",
+            "release_cause": "16",
+            "call_release_info": "normal clearing",
+            "release_side_mark": "calling",
+            "incoming_type": "trunk-SIP",
+            "incoming_description": "101_Moscow_RTU",
+            "outgoing_type": "trunk-SIP",
+            "outgoing_description": "202_Carrier_Out",
+            "incoming_cgpn": "79990001122",
+            "outgoing_cgpn": "79990001122",
+            "incoming_cdpn": "74950003344",
+            "outgoing_cdpn": "74950003344",
+            "sequence_number": "2001",
+            "radius_acct_session_id": call_sid,
+        }
+    )
+    cdr_path = tmp_path / "smg_multiserver_late.cdr"
+    cdr_bytes = (";".join(headers) + "\n" + ";".join(row_cdr) + "\n").encode("utf-8")
+    cdr_path.write_bytes(cdr_bytes)
+    file_id = await register_received_file(
+        pool,
+        filename=cdr_path.name,
+        spool_path=str(cdr_path),
+        remote_ip="192.0.2.10",
+        size_bytes=len(cdr_bytes),
+        sha256=hashlib.sha256(cdr_bytes).hexdigest(),
+    )
+    ing_res = await ingest_smg_file_record(
+        pool,
+        file_id,
+        CsvParseOptions(),
+        {"SMG-MSK-01": SmgSourceConfig("Москва", "192.0.2.10", "SMG-MSK-01", "Europe/Moscow", 0)},
+    )
+    assert ing_res["status"] == "loaded"
+
+    # 3. Now stream Syslog: FIRST Dev Callhose times out and flushes, THEN Prod Callhose answers Accept in 42 ms!
+    runtime = SmgSyslogRuntime(pool, archive_dir=archive_dir, udp_port=5514)
+    await runtime.reload_config()
+    t0 = datetime(2026, 12, 28, 14, 10, 0, tzinfo=timezone.utc)
+
+    first_batch = [
+        f"<14> <smg1016m>  17:10:00.100000  [INFO] [C0099AA] Port SIPT:0001. Set UniqueTag: '{call_sid}'",
+        f"<14> <smg1016m>  17:10:00.110000  [INFO] [C0099AA] Access request ID[077]. Group[0] Server[0]: {dev_ip}:1812:Sec1",
+        "<14> <smg1016m>  17:10:00.120000  [INFO] [C0099AA] Request ID [077] is sent",
+        "<14> <smg1016m>  17:10:01.120000  [INFO] [C0099AA] Request ID[077]. Retries are exhausted",
+    ]
+    for i, ln in enumerate(first_batch):
+        runtime.handle_datagram(ln.encode("utf-8"), "192.0.2.10", received_at=t0 + timedelta(milliseconds=i * 100))
+    await runtime.flush_once(force_antifraud=True)
+
+    # After first flush alone, CDR shows `Нет ответа`
+    det_mid = (
+        await client.post(
+            "/api/blocks/smg_cdr_details/rows",
+            json={"custom_filters": {"month": "2026-12", "node": "SMG-MSK-01"}},
+        )
+    ).json()["rows"]
+    assert det_mid[0]["antifraud_status"] == "Нет ответа"
+
+    # Now second server (Prod Callhose) replies Accept in 42 ms
+    second_batch = [
+        f"<14> <smg1016m>  17:10:01.200000  [INFO] [C0099AA] Port SIPT:0001. Set UniqueTag: '{call_sid}'",
+        f"<14> <smg1016m>  17:10:01.210000  [INFO] [C0099AA] Access request ID[079]. Group[0] Server[1]: {prod_ip}:1812:Sec1",
+        "<14> <smg1016m>  17:10:01.220000  [INFO] [C0099AA] Request ID [079] is sent",
+        "<14> <smg1016m>  17:10:01.262000  [INFO] [C0099AA] Request ID [079] got valid reply for accs (in 42 ms)",
+        "<14> <smg1016m>  17:10:01.263000  [INFO] [C0099AA] Request ID [079] Accs-Reply [accept]. Time [43:42]",
+    ]
+    for i, ln in enumerate(second_batch):
+        runtime.handle_datagram(ln.encode("utf-8"), "192.0.2.10", received_at=t0 + timedelta(seconds=1, milliseconds=200 + i * 20))
+    await runtime.flush_once(force_antifraud=True)
+
+    # 4. Verify `cdr_details` upgraded from `Нет ответа` -> `Пропущен`, `Повтор`, `Prod AF = "42"`!
+    det_after = (
+        await client.post(
+            "/api/blocks/smg_cdr_details/rows",
+            json={"custom_filters": {"month": "2026-12", "node": "SMG-MSK-01"}},
+        )
+    ).json()["rows"]
+    row = det_after[0]
+    assert row["antifraud_status"] == "Пропущен"
+    assert row["antifraud_attempt_status"] == "Повтор"
+    assert row["af_delay_dev"] is None
+    assert row["af_delay_prod"] == "42"
+    assert row["af_delay_parking"] is None
+
+    # 5. Verify AntiFraud modal API returns full `summary` with server names & chronological attempts
+    af_resp = await client.get(
+        f"/api/smg-syslog/antifraud/by-cdr/{row['id']}",
+        params={"call_time": f"{row['call_date']}T{row['call_hms']}"},
+    )
+    assert af_resp.status_code == 200
+    af_data = af_resp.json()
+    assert af_data["match_method"] == "session_id"
+    assert len(af_data["transactions"]) == 2
+    assert af_data["transactions"][0]["radius_server_name"] == "Dev Callhose"
+    assert af_data["transactions"][1]["radius_server_name"] == "Prod Callhose"
+    summary = af_data["summary"]
+    assert summary["category"] == "Пропущен"
+    assert summary["exchange_status"] == "Повтор"
+    assert summary["delays"] == {"dev": None, "prod": "42", "parking": None}
+    assert [s["formatted_line"] for s in summary["servers"]] == [
+        f"Dev Callhose {dev_ip} — нет ответа, повторы исчерпаны, запрос 077",
+        f"Prod Callhose {prod_ip} — Access-Accept, 42 мс, запрос 079",
+    ]
+    assert "Sec1" not in json.dumps(af_data)

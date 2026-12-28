@@ -33,15 +33,17 @@ from blocks.smg_syslog.archive import (
 from blocks.smg_syslog.config import (
     SMG_SYSLOG_BLOCK_ID,
     SyslogRuntimeConfig,
+    load_antifraud_servers_by_ip,
     parse_syslog_runtime_settings,
 )
 from blocks.smg_syslog.parser import (
     AntiFraudAggregator,
     AntiFraudTransaction,
     decode_syslog_datagram,
-    map_antifraud_reply_to_cdr_status,
+    normalize_unique_tag,
     parse_syslog_line,
     redact_syslog_secrets,
+    summarize_antifraud_exchange,
 )
 
 logger = logging.getLogger("oss.smg_syslog.receiver")
@@ -456,8 +458,11 @@ class SmgSyslogRuntime:
         cdr_updated = 0
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                sid_status_updates: list[tuple[str, str]] = []
+                affected_sids: set[str] = set()
+                affected_tags: set[str] = set()
                 for tx in txs:
+                    tx.finalize_attempts()
+                    norm_tag = tx.unique_tag or normalize_unique_tag(tx.h323_conf_id)
                     await conn.execute(
                         """
                         INSERT INTO block_smg_syslog.antifraud_transactions (
@@ -477,6 +482,7 @@ class SmgSyslogRuntime:
                             request_type,
                             acct_session_id,
                             h323_conf_id,
+                            unique_tag,
                             calling_station_id,
                             called_station_id,
                             in_trunk,
@@ -485,6 +491,10 @@ class SmgSyslogRuntime:
                             reply_time_ms,
                             reply_message,
                             release_cause,
+                            send_count,
+                            attempts,
+                            retries_exhausted,
+                            call_released,
                             request_attrs,
                             reply_attrs,
                             raw_lines,
@@ -493,7 +503,8 @@ class SmgSyslogRuntime:
                         VALUES (
                             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-                            $21, $22, $23, $24, $25::jsonb, $26::jsonb, $27, NOW()
+                            $21, $22, $23, $24, $25, $26, $27::jsonb, $28, $29,
+                            $30::jsonb, $31::jsonb, $32, NOW()
                         )
                         """,
                         tx.received_at,
@@ -512,6 +523,7 @@ class SmgSyslogRuntime:
                         tx.request_type,
                         tx.acct_session_id,
                         tx.h323_conf_id,
+                        norm_tag,
                         tx.calling_station_id,
                         tx.called_station_id,
                         tx.in_trunk,
@@ -520,51 +532,136 @@ class SmgSyslogRuntime:
                         tx.reply_time_ms,
                         tx.reply_message,
                         tx.release_cause,
+                        tx.send_count,
+                        json.dumps(tx.attempts, ensure_ascii=False),
+                        tx.retries_exhausted,
+                        tx.call_released,
                         json.dumps(tx.request_attrs, ensure_ascii=False),
                         json.dumps(tx.reply_attrs, ensure_ascii=False),
                         "\n".join(tx.raw_lines),
                     )
-                    cdr_label = map_antifraud_reply_to_cdr_status(tx.reply_status)
-                    if cdr_label != "Нет":
-                        if tx.h323_conf_id:
-                            sid_status_updates.append((tx.h323_conf_id, cdr_label))
-                        if tx.acct_session_id and tx.acct_session_id != tx.h323_conf_id:
-                            sid_status_updates.append((tx.acct_session_id, cdr_label))
+                    if tx.h323_conf_id:
+                        affected_sids.add(tx.h323_conf_id)
+                    if tx.acct_session_id:
+                        affected_sids.add(tx.acct_session_id)
+                    if norm_tag:
+                        affected_tags.add(norm_tag)
 
-                # Opportunistically backfill any already-loaded CDR details rows waiting on late Syslog
-                # Bounded by `call_time` so PostgreSQL prunes monthly partitions of `cdr_details`.
-                if sid_status_updates:
+                # Opportunistically backfill any already-loaded CDR details rows waiting on late Syslog,
+                # recomputing full multi-server summary across ALL transactions of each call so e.g.
+                # `Timeout -> Accept` or `Timeout -> Reject` updates all 5 AntiFraud columns accurately.
+                if affected_sids or affected_tags:
                     has_details = await conn.fetchval(
                         "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
                     )
                     if has_details:
-                        sids = [s for s, _ in sid_status_updates]
-                        labels = [lbl for _, lbl in sid_status_updates]
                         min_call_dt = min(tx.event_time for tx in txs) - timedelta(days=2)
                         max_call_dt = max(tx.event_time for tx in txs) + timedelta(days=2)
-                        upd_tag: str = await conn.execute(
+                        sids_list = sorted(affected_sids)
+                        tags_list = sorted(affected_tags)
+                        cdr_rows = await conn.fetch(
                             """
-                            UPDATE block_smg_cdr.cdr_details d
-                            SET antifraud_status = u.status_label
-                            FROM (
-                                SELECT DISTINCT ON (sid) sid, status_label
-                                FROM unnest($1::text[], $2::text[]) AS t(sid, status_label)
-                                ORDER BY sid, CASE status_label WHEN 'Reject' THEN 1 WHEN 'Accept' THEN 2 WHEN 'Timeout' THEN 3 ELSE 4 END
-                            ) u
-                            WHERE d.call_time >= $3
-                              AND d.call_time <= $4
-                              AND d.radius_acct_session_id = u.sid
-                              AND (d.antifraud_status = 'Нет' OR (u.status_label = 'Reject' AND d.antifraud_status <> 'Reject'))
+                            SELECT id, call_time, radius_acct_session_id, rejecting_radius_server
+                            FROM block_smg_cdr.cdr_details
+                            WHERE call_time >= $1
+                              AND call_time <= $2
+                              AND radius_acct_session_id IS NOT NULL
+                              AND (
+                                  radius_acct_session_id = ANY($3::text[])
+                                  OR lower(regexp_replace(radius_acct_session_id, '[^0-9a-fA-F]', '', 'g')) = ANY($4::text[])
+                              )
                             """,
-                            sids,
-                            labels,
                             min_call_dt,
                             max_call_dt,
+                            sids_list,
+                            tags_list,
                         )
-                        try:
-                            cdr_updated = int(upd_tag.split()[-1])
-                        except (IndexError, ValueError):
-                            cdr_updated = 0
+                        if cdr_rows:
+                            servers_by_ip = await load_antifraud_servers_by_ip(conn)
+                            cdr_sids = sorted(
+                                {
+                                    str(r["radius_acct_session_id"]).strip()
+                                    for r in cdr_rows
+                                    if r["radius_acct_session_id"]
+                                }
+                            )
+                            cdr_tags = sorted(
+                                {
+                                    t
+                                    for s in cdr_sids
+                                    if (t := normalize_unique_tag(s)) is not None
+                                }
+                            )
+                            all_tx_rows = await conn.fetch(
+                                """
+                                SELECT
+                                    id, event_time, packet_kind, request_id, radius_server,
+                                    request_type, acct_session_id, h323_conf_id, unique_tag,
+                                    reply_status, reply_time_ms, release_cause,
+                                    send_count, attempts, retries_exhausted, call_released, raw_lines
+                                FROM block_smg_syslog.antifraud_transactions
+                                WHERE h323_conf_id = ANY($1::text[])
+                                   OR acct_session_id = ANY($1::text[])
+                                   OR unique_tag = ANY($2::text[])
+                                ORDER BY event_time ASC, id ASC
+                                """,
+                                cdr_sids,
+                                cdr_tags,
+                            )
+                            txs_by_key: dict[str, list[Any]] = {}
+                            for tr in all_tx_rows:
+                                keys: set[str] = set()
+                                if tr["h323_conf_id"]:
+                                    keys.add(str(tr["h323_conf_id"]).strip())
+                                    nt = normalize_unique_tag(tr["h323_conf_id"])
+                                    if nt:
+                                        keys.add(nt)
+                                if tr["acct_session_id"]:
+                                    keys.add(str(tr["acct_session_id"]).strip())
+                                if tr["unique_tag"]:
+                                    keys.add(str(tr["unique_tag"]).strip().lower())
+                                for k in keys:
+                                    txs_by_key.setdefault(k, []).append(tr)
+
+                            for cr in cdr_rows:
+                                rsid = str(cr["radius_acct_session_id"]).strip()
+                                rtag = normalize_unique_tag(rsid)
+                                seen_ids: set[int] = set()
+                                matched: list[Any] = []
+                                for k in (rsid, rtag):
+                                    if not k:
+                                        continue
+                                    for tr in txs_by_key.get(k, ()):
+                                        tid = int(tr["id"])
+                                        if tid not in seen_ids:
+                                            seen_ids.add(tid)
+                                            matched.append(tr)
+                                matched.sort(key=lambda r: (r["event_time"], int(r["id"])))
+                                summary = summarize_antifraud_exchange(
+                                    matched,
+                                    servers_by_ip,
+                                    rejecting_radius_server=cr["rejecting_radius_server"],
+                                )
+                                delays = summary["delays"]
+                                await conn.execute(
+                                    """
+                                    UPDATE block_smg_cdr.cdr_details
+                                    SET antifraud_status = $1,
+                                        antifraud_attempt_status = $2,
+                                        af_delay_dev = $3,
+                                        af_delay_prod = $4,
+                                        af_delay_parking = $5
+                                    WHERE id = $6 AND call_time = $7
+                                    """,
+                                    summary["category"],
+                                    summary["exchange_status"],
+                                    delays["dev"],
+                                    delays["prod"],
+                                    delays["parking"],
+                                    int(cr["id"]),
+                                    cr["call_time"],
+                                )
+                                cdr_updated += 1
         if cdr_updated > 0:
             try:
                 await notify_smg_cdr_details_updated(self._pool)

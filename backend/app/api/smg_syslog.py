@@ -20,7 +20,16 @@ from blocks.smg_syslog.archive import (
     resolve_archive_file_path,
     sanitize_node_dir_name,
 )
-from blocks.smg_syslog.parser import floor_ten_minute_slot, redact_syslog_secrets
+from blocks.smg_syslog.config import (
+    load_antifraud_servers_by_ip,
+    normalize_radius_server_ip,
+)
+from blocks.smg_syslog.parser import (
+    floor_ten_minute_slot,
+    normalize_unique_tag,
+    redact_syslog_secrets,
+    summarize_antifraud_exchange,
+)
 
 router = APIRouter(prefix="/api/smg-syslog", tags=["smg-syslog"])
 
@@ -693,22 +702,41 @@ async def get_smg_cdr_antifraud_data(
 
         tx_rows: list[Any] = []
         match_method = "none"
+        servers_by_ip: dict[str, Any] = {}
 
         has_af = await conn.fetchval(
             "SELECT to_regclass('block_smg_syslog.antifraud_transactions') IS NOT NULL"
         )
         if has_af:
-            # 1. Exact 1:1 correlation by `h323_conf_id` OR `acct_session_id` == CDR `radius_acct_session_id`
+            servers_by_ip = await load_antifraud_servers_by_ip(conn)
+
+            # 1. Exact 1:1 correlation by `h323_conf_id`, `acct_session_id`, OR normalized `unique_tag`
             if radius_sid:
-                tx_rows = await conn.fetch(
-                    """
-                    SELECT *
-                    FROM block_smg_syslog.antifraud_transactions
-                    WHERE (h323_conf_id = $1 OR acct_session_id = $1)
-                    ORDER BY event_time ASC, id ASC
-                    """,
-                    radius_sid,
-                )
+                norm_tag = normalize_unique_tag(radius_sid)
+                if norm_tag:
+                    tx_rows = await conn.fetch(
+                        """
+                        SELECT *
+                        FROM block_smg_syslog.antifraud_transactions
+                        WHERE h323_conf_id = $1
+                           OR acct_session_id = $1
+                           OR unique_tag = $2
+                        ORDER BY event_time ASC, id ASC
+                        """,
+                        radius_sid,
+                        norm_tag,
+                    )
+                else:
+                    tx_rows = await conn.fetch(
+                        """
+                        SELECT *
+                        FROM block_smg_syslog.antifraud_transactions
+                        WHERE h323_conf_id = $1
+                           OR acct_session_id = $1
+                        ORDER BY event_time ASC, id ASC
+                        """,
+                        radius_sid,
+                    )
                 if tx_rows:
                     match_method = "session_id"
 
@@ -751,6 +779,45 @@ async def get_smg_cdr_antifraud_data(
                     )
                     if tx_rows:
                         match_method = "time_numbers"
+
+            # 3. Belt-and-suspenders sibling expansion for legacy multi-server rows sharing `(node_key, call_ctx)`
+            #    within ±60s (only including rows without a conflicting unique_tag/session_id).
+            if tx_rows:
+                call_ctxs = sorted({str(r["call_ctx"]) for r in tx_rows if r["call_ctx"]})
+                node_keys = sorted({str(r["node_key"]) for r in tx_rows if r["node_key"]})
+                if call_ctxs and node_keys:
+                    min_ev = min(r["event_time"] for r in tx_rows) - timedelta(seconds=60)
+                    max_ev = max(r["event_time"] for r in tx_rows) + timedelta(seconds=60)
+                    siblings = await conn.fetch(
+                        """
+                        SELECT *
+                        FROM block_smg_syslog.antifraud_transactions
+                        WHERE node_key = ANY($1::text[])
+                          AND call_ctx = ANY($2::text[])
+                          AND event_time >= $3
+                          AND event_time <= $4
+                        ORDER BY event_time ASC, id ASC
+                        LIMIT 40
+                        """,
+                        node_keys,
+                        call_ctxs,
+                        min_ev,
+                        max_ev,
+                    )
+                    base_tag = normalize_unique_tag(radius_sid)
+                    seen_ids = {int(r["id"]) for r in tx_rows}
+                    merged = list(tx_rows)
+                    for sib in siblings:
+                        sid_int = int(sib["id"])
+                        if sid_int in seen_ids:
+                            continue
+                        sib_tag = sib.get("unique_tag") or normalize_unique_tag(sib["h323_conf_id"])
+                        if base_tag and sib_tag and sib_tag != base_tag:
+                            continue
+                        seen_ids.add(sid_int)
+                        merged.append(sib)
+                    merged.sort(key=lambda r: (r["event_time"], int(r["id"])))
+                    tx_rows = merged
 
         # Find corresponding permanent 10-minute archive block(s) covering this call
         slot_start = floor_ten_minute_slot(call_dt)
@@ -803,6 +870,8 @@ async def get_smg_cdr_antifraud_data(
 
     transactions: list[dict[str, Any]] = []
     for tr in tx_rows:
+        srv_ip = normalize_radius_server_ip(tr["radius_server"])
+        srv_cfg = servers_by_ip.get(srv_ip) if srv_ip else None
         transactions.append(
             {
                 "id": int(tr["id"]),
@@ -814,6 +883,8 @@ async def get_smg_cdr_antifraud_data(
                 "packet_kind": str(tr["packet_kind"]),
                 "port_name": tr["port_name"],
                 "radius_server": tr["radius_server"],
+                "radius_server_name": srv_cfg.name if srv_cfg else None,
+                "radius_server_role": srv_cfg.role if srv_cfg else None,
                 "radius_group": tr["radius_group"],
                 "radius_server_idx": tr["radius_server_idx"],
                 "request_type": tr["request_type"],
@@ -827,11 +898,23 @@ async def get_smg_cdr_antifraud_data(
                 "reply_time_ms": tr["reply_time_ms"],
                 "reply_message": tr["reply_message"],
                 "release_cause": tr["release_cause"],
+                "send_count": int(tr.get("send_count") or 1),
+                "attempts": _decode_json_list(tr.get("attempts")),
+                "retries_exhausted": bool(tr.get("retries_exhausted")),
+                "call_released": bool(tr.get("call_released")),
                 "request_attrs": _decode_json_list(tr["request_attrs"]),
                 "reply_attrs": _decode_json_list(tr["reply_attrs"]),
                 "raw_lines": redact_syslog_secrets(str(tr["raw_lines"] or "")),
             }
         )
+
+    summary = summarize_antifraud_exchange(
+        tx_rows,
+        servers_by_ip,
+        rejecting_radius_server=rejecting_srv,
+    )
+    rej_ip = normalize_radius_server_ip(rejecting_srv)
+    rej_cfg = servers_by_ip.get(rej_ip) if rej_ip else None
 
     return {
         "call": {
@@ -857,10 +940,12 @@ async def get_smg_cdr_antifraud_data(
             "release_side": det["release_side"],
             "radius_acct_session_id": radius_sid,
             "rejecting_radius_server": rejecting_srv,
+            "rejecting_radius_server_name": rej_cfg.name if rej_cfg else None,
             "global_callref": raw["global_callref"] if raw else None,
             "antifraud_status": det["antifraud_status"],
         },
         "match_method": match_method,
+        "summary": summary,
         "transactions": transactions,
         "archive_blocks": archive_blocks,
     }

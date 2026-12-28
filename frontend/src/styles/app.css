@@ -2636,6 +2636,94 @@ dialog.oss-import-dialog {
   white-space: nowrap;
 }
 
+.oss-af-exchange-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.oss-af-exchange-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  font-size: var(--font-size-sm);
+}
+
+.oss-af-exchange-kv {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.oss-af-delay-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.oss-af-delay-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.oss-af-delay-pill strong {
+  color: var(--text-primary);
+}
+
+.oss-af-exchange-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: var(--font-size-sm);
+  line-height: 1.35;
+}
+
+.oss-af-srv-line {
+  color: var(--text-primary);
+}
+
+.oss-af-srv-name {
+  font-weight: 600;
+  color: #1d4ed8;
+}
+
+.oss-af-srv-muted {
+  color: var(--text-secondary);
+}
+
+.oss-af-tone-pass {
+  font-weight: 700;
+  color: #15803d;
+}
+
+.oss-af-tone-block {
+  font-weight: 700;
+  color: #b91c1c;
+}
+
+.oss-af-tone-warn {
+  font-weight: 700;
+  color: #b45309;
+}
+
 .oss-af-tabs-bar {
   display: flex;
   align-items: center;

@@ -272,11 +272,16 @@ const TableRow: React.FC<TableRowProps> = React.memo(
                 className={
                   cellAction === 'open_smg_antifraud'
                     ? `oss-cell-action-btn oss-af-cell-btn ${
-                        text === 'Accept'
+                        text === 'Пропущен' || text === 'Accept'
                           ? 'is-af-accept'
-                          : text === 'Reject'
+                          : text === 'Заблокирован' || text === 'Reject'
                             ? 'is-af-reject'
-                            : text === 'Timeout' || text === 'Ошибка'
+                            : text === 'Отказ не применён' ||
+                                text === 'Нет ответа' ||
+                                text === 'Снят без ответа' ||
+                                text === 'Timeout' ||
+                                text === 'Ошибка' ||
+                                text === 'Запрос'
                               ? 'is-af-warn'
                               : 'is-af-none'
                       }`

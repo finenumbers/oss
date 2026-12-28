@@ -7,6 +7,7 @@ import {
 import type {
   SmgAntifraudArchiveContextResponse,
   SmgAntifraudResponse,
+  SmgAntifraudServerLine,
   SmgAntifraudTransaction,
 } from '../api/types';
 import { formatIsoDateTimeToRu } from '../utils/dateFormat';
@@ -42,6 +43,36 @@ function formatStatusLabel(status: string): string {
   if (low === 'timeout') return 'Timeout';
   if (low === 'error') return 'Ошибка';
   return status;
+}
+
+function categoryToneClass(category: string): string {
+  if (category === 'Пропущен' || category === 'Accept') return 'oss-af-tone-pass';
+  if (category === 'Заблокирован' || category === 'Reject') return 'oss-af-tone-block';
+  if (
+    category === 'Отказ не применён' ||
+    category === 'Нет ответа' ||
+    category === 'Снят без ответа' ||
+    category === 'Ошибка'
+  ) {
+    return 'oss-af-tone-warn';
+  }
+  return '';
+}
+
+function formatServerDisplay(server: string | null, name?: string | null): string {
+  if (name && server) return `${name} (${server})`;
+  return name || server || '—';
+}
+
+function renderServerLineTail(row: SmgAntifraudServerLine): string {
+  const parts: string[] = [];
+  if (row.outcome === 'accept' || row.outcome === 'reject') {
+    if (row.reply_time_ms != null) parts.push(`${row.reply_time_ms} мс`);
+    if (row.outcome === 'reject' && row.released) parts.push('вызов снят');
+  }
+  parts.push(`запрос ${row.request_id}`);
+  if (row.show_attempt) parts.push(`попытка ${row.attempt}`);
+  return `, ${parts.join(', ')}`;
 }
 
 export const SmgAntifraudModal: React.FC<SmgAntifraudModalProps> = ({ target, onClose }) => {
@@ -216,13 +247,80 @@ export const SmgAntifraudModal: React.FC<SmgAntifraudModalProps> = ({ target, on
                   <span className="oss-af-k">Отклонивший RADIUS-сервер</span>
                   <span className="oss-af-v is-tabular">
                     {call.rejecting_radius_server ? (
-                      <span className="oss-af-badge is-reject">{call.rejecting_radius_server}</span>
+                      <span className="oss-af-badge is-reject">
+                        {formatServerDisplay(
+                          call.rejecting_radius_server,
+                          call.rejecting_radius_server_name,
+                        )}
+                      </span>
                     ) : (
                       '—'
                     )}
                   </span>
                 </div>
               </div>
+
+              {data.summary && (data.summary.servers.length > 0 || data.summary.category !== 'Нет') && (
+                <div className="oss-af-exchange-box">
+                  <div className="oss-af-exchange-head">
+                    <div className="oss-af-exchange-kv">
+                      <span>
+                        Результат:{' '}
+                        <strong className={categoryToneClass(data.summary.category)}>
+                          {data.summary.category}
+                        </strong>
+                      </span>
+                      {data.summary.exchange_status && (
+                        <span>
+                          Статус: <strong>{data.summary.exchange_status}</strong>
+                        </span>
+                      )}
+                    </div>
+                    {(data.summary.delays.dev ||
+                      data.summary.delays.prod ||
+                      data.summary.delays.parking) && (
+                      <div className="oss-af-delay-pills is-tabular">
+                        {data.summary.delays.dev && (
+                          <span className="oss-af-delay-pill">
+                            Dev AF: <strong>{data.summary.delays.dev} мс</strong>
+                          </span>
+                        )}
+                        {data.summary.delays.prod && (
+                          <span className="oss-af-delay-pill">
+                            Prod AF: <strong>{data.summary.delays.prod} мс</strong>
+                          </span>
+                        )}
+                        {data.summary.delays.parking && (
+                          <span className="oss-af-delay-pill">
+                            Parking: <strong>{data.summary.delays.parking} мс</strong>
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {data.summary.servers.length > 0 && (
+                    <div className="oss-af-exchange-lines is-tabular">
+                      {data.summary.servers.map((srv, sIdx) => (
+                        <div
+                          key={`${srv.server_ip ?? 'none'}-${srv.request_id}-${srv.attempt}-${sIdx}`}
+                          className="oss-af-srv-line"
+                        >
+                          <span className="oss-af-srv-name">{srv.server_label}</span>
+                          <span>{' — '}</span>
+                          {srv.outcome === 'accept' ? (
+                            <span className="oss-af-tone-pass">{srv.outcome_label}</span>
+                          ) : srv.outcome === 'reject' ? (
+                            <span className="oss-af-tone-block">{srv.outcome_label}</span>
+                          ) : (
+                            <span className="oss-af-srv-muted">{srv.outcome_label}</span>
+                          )}
+                          <span>{renderServerLineTail(srv)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="oss-af-tabs-bar">
                 <div className="oss-af-tabs" role="tablist">
@@ -279,9 +377,12 @@ export const SmgAntifraudModal: React.FC<SmgAntifraudModalProps> = ({ target, on
                             #{idx + 1} • {tx.packet_kind === 'accounting' ? 'Accounting-Request' : 'Access-Request'}
                             {tx.request_type ? ` (${tx.request_type})` : ''}
                             {tx.request_id ? ` [ID ${tx.request_id}]` : ''}
+                            {(tx.send_count ?? 1) > 1 ? ` • попыток: ${tx.send_count}` : ''}
                           </span>
                           <span className={`oss-af-badge ${statusBadgeClass(tx.reply_status)}`}>
-                            {formatStatusLabel(tx.reply_status)}
+                            {tx.retries_exhausted && tx.reply_status === 'timeout'
+                              ? 'Повторы исчерпаны'
+                              : formatStatusLabel(tx.reply_status)}
                             {tx.reply_time_ms != null ? ` • ${tx.reply_time_ms} мс` : ''}
                           </span>
                         </div>
@@ -290,7 +391,9 @@ export const SmgAntifraudModal: React.FC<SmgAntifraudModalProps> = ({ target, on
                           <span>Время SMG: {tx.event_time ? formatIsoDateTimeToRu(tx.event_time) : '—'}</span>
                           <span>Контекст: {tx.call_ctx ? `[${tx.call_ctx}]` : '—'}</span>
                           <span>Порт: {tx.port_name ?? '—'}</span>
-                          <span>RADIUS-сервер: {tx.radius_server ?? '—'}</span>
+                          <span>
+                            RADIUS-сервер: {formatServerDisplay(tx.radius_server, tx.radius_server_name)}
+                          </span>
                           {tx.reply_message && (
                             <span className="oss-af-highlight-err">Reply-Message: {tx.reply_message}</span>
                           )}

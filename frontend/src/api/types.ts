@@ -419,9 +419,52 @@ export interface SmgAntifraudTransaction {
   reply_time_ms: number | null;
   reply_message: string | null;
   release_cause: string | null;
+  radius_server_name?: string | null;
+  radius_server_role?: string | null;
+  send_count?: number;
+  attempts?: SmgAntifraudAttempt[];
+  retries_exhausted?: boolean;
+  call_released?: boolean;
   request_attrs: SmgAntifraudAttr[];
   reply_attrs: SmgAntifraudAttr[];
   raw_lines: string;
+}
+
+export interface SmgAntifraudAttempt {
+  attempt: number;
+  server: string | null;
+  ip: string;
+  outcome: string;
+  reply_time_ms: number | null;
+  exhausted: boolean;
+  closed: boolean;
+  released: boolean;
+}
+
+export interface SmgAntifraudServerLine {
+  server_name: string | null;
+  server_ip: string | null;
+  server_role: string | null;
+  server_label: string;
+  request_id: string;
+  attempt: number;
+  show_attempt: boolean;
+  outcome: 'accept' | 'reject' | 'exhausted' | 'no_reply' | 'pending' | 'error' | string;
+  outcome_label: string;
+  reply_time_ms: number | null;
+  released: boolean;
+  formatted_line: string;
+}
+
+export interface SmgAntifraudSummary {
+  category: string;
+  exchange_status: string | null;
+  delays: {
+    dev: string | null;
+    prod: string | null;
+    parking: string | null;
+  };
+  servers: SmgAntifraudServerLine[];
 }
 
 export interface SmgAntifraudArchiveRef {
@@ -462,10 +505,12 @@ export interface SmgAntifraudResponse {
     release_side: string | null;
     radius_acct_session_id: string | null;
     rejecting_radius_server: string | null;
+    rejecting_radius_server_name?: string | null;
     global_callref: string | null;
     antifraud_status: string | null;
   };
   match_method: string;
+  summary?: SmgAntifraudSummary;
   transactions: SmgAntifraudTransaction[];
   archive_blocks: SmgAntifraudArchiveRef[];
 }
