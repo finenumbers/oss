@@ -32,6 +32,7 @@ export interface ColumnSpec {
   sortable: boolean;
   format: string | null;
   link_template?: string | null;
+  cell_action?: string | null;
 }
 
 export interface ActionSpec {
@@ -61,7 +62,7 @@ export interface ToolbarOption {
 export interface RowHighlightSpec {
   column: string;
   equals: string;
-  tone: 'critical' | 'danger' | 'warning' | 'info' | 'success' | 'muted';
+  tone: 'critical' | 'danger' | 'warning' | 'info' | 'success' | 'muted' | 'dark';
 }
 
 export interface RowGapSpec {
@@ -312,4 +313,17 @@ export interface BlockUpdateEvent {
   last_error?: string | null;
   resync?: boolean;
   ts?: string;
+}
+
+export interface RtuStatusToggleResponse {
+  status: string;
+  action_id: number;
+  equipment_id: number;
+  equipment_name: string;
+  full_number: string;
+  enabled: boolean;
+  status_before: string | null;
+  status_after: string;
+  verified: boolean;
+  details: string;
 }

@@ -148,7 +148,7 @@ RTU_REGISTRATIONS_BLOCK = BlockDefinition(
         RowHighlightSpec(
             column="enabled",
             equals="false",
-            tone="muted",
+            tone="dark",
         ),
         RowHighlightSpec(
             column="state",

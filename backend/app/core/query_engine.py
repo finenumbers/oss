@@ -629,6 +629,10 @@ class QueryEngine:
             if rh.column not in seen:
                 select_cols.append(quote_ident(rh.column))
                 seen.add(rh.column)
+        for extra_col in block.extra_row_columns:
+            if extra_col not in seen:
+                select_cols.append(quote_ident(extra_col))
+                seen.add(extra_col)
         select_sql = ", ".join(select_cols)
 
         dir_sql = "DESC" if sort_dir == "desc" else "ASC"

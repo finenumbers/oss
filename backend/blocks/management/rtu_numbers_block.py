@@ -122,6 +122,7 @@ MANAGEMENT_RTU_NUMBERS_COLUMNS: tuple[ColumnSpec, ...] = (
         width=105,
         min_width=90,
         align="center",
+        cell_action="toggle_rtu_status",
     ),
 )
 
@@ -158,9 +159,10 @@ MANAGEMENT_RTU_NUMBERS_BLOCK = BlockDefinition(
         RowHighlightSpec(
             column="status",
             equals="Неактивно",
-            tone="muted",
+            tone="dark",
         ),
     ),
+    extra_row_columns=("equipment_id", "full_number"),
     actions=(
         ActionSpec(
             id="refresh",

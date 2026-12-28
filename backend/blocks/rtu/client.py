@@ -360,6 +360,40 @@ def agg_filter(operator: str, childs: Sequence[Mapping[str, Any]]) -> dict[str, 
     }
 
 
+def _prepare_soap_filter(filter_spec: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Adapt Python `cond_filter`/`agg_filter` dicts to Satel RTU WSDL v.2 `ns3:filter` XSD shape.
+
+    In the real Satel RTU MTT 2.2 WSDL, `ns3:filter` uses `<s:all>` with nillable fields and
+    `childs: ns3:filter_childs_arr(item: filter[])`. Passing a raw list for `childs` fails
+    zeep XSD validation with `Missing element item (p_filter.childs)`.
+    """
+    if filter_spec is None:
+        return None
+    f_type = str(filter_spec.get("type") or "").strip().lower()
+    if f_type == "agg":
+        raw_childs = filter_spec.get("childs")
+        if isinstance(raw_childs, Mapping) and "item" in raw_childs:
+            child_list = list(raw_childs["item"])
+        elif isinstance(raw_childs, Sequence) and not isinstance(raw_childs, (str, bytes)):
+            child_list = list(raw_childs)
+        else:
+            child_list = []
+        return {
+            "type": "agg",
+            "column": xsd.Nil,
+            "operator": filter_spec.get("operator"),
+            "value": xsd.Nil,
+            "childs": {"item": [_prepare_soap_filter(c) for c in child_list]},
+        }
+    return {
+        "type": f_type or "cond",
+        "column": filter_spec.get("column"),
+        "operator": filter_spec.get("operator"),
+        "value": filter_spec.get("value"),
+        "childs": xsd.Nil,
+    }
+
+
 def _as_list(value: Any) -> list[Any]:
     """Normalize SOAP XML responses where a 1-element sequence collapses into a single object."""
     if value is None:
@@ -560,7 +594,7 @@ class RtuMttSoapClient:
             resolve_dns=(self._transport is None),
         )
 
-        headers = {"User-Agent": "Finenumbers-OSS/0.1 (Satel-RTU-MTT-2.2-ReadOnly)"}
+        headers = {"User-Agent": self._user_agent()}
 
         def _guard_sync_wsdl_request(request: httpx.Request) -> None:
             validate_rtu_url_target(
@@ -615,7 +649,7 @@ class RtuMttSoapClient:
                 wsdl=wsdl_stream,
                 transport=zeep_transport,
                 settings=zeep_settings,
-                plugins=[_ReadOnlySoapGuardPlugin()],
+                plugins=self._create_soap_plugins(),
             )
 
             # Pin the SOAP service origin strictly to self.config.wsdl_url's scheme/host/port while
@@ -642,6 +676,12 @@ class RtuMttSoapClient:
         if self._wsdl_http_client is not None:
             self._wsdl_http_client.close()
             self._wsdl_http_client = None
+
+    def _user_agent(self) -> str:
+        return "Finenumbers-OSS/0.1 (Satel-RTU-MTT-2.2-ReadOnly)"
+
+    def _create_soap_plugins(self) -> list[Plugin]:
+        return [_ReadOnlySoapGuardPlugin()]
 
     def _require_soap(self) -> AsyncClient:
         if self._soap_client is None:
@@ -798,7 +838,12 @@ class RtuMttSoapClient:
         node: str | int | None = None,
     ) -> int:
         """Call `countRowset(p_table_hi, p_filter)` and return the integer row count."""
-        raw = await self.call_read_only("countRowset", table_hi, filter_spec, node=node)
+        raw = await self.call_read_only(
+            "countRowset",
+            table_hi,
+            _prepare_soap_filter(filter_spec),
+            node=node,
+        )
         return int(raw or 0)
 
     async def select_rowset(
@@ -849,7 +894,7 @@ class RtuMttSoapClient:
         raw = await self.call_read_only(
             "selectRowset",
             table_hi,
-            dict(filter_spec) if filter_spec is not None else None,
+            _prepare_soap_filter(filter_spec),
             sort_payload,
             limit,
             offset,
@@ -1022,4 +1067,475 @@ async def check_rtu_mtt_connection(
             ok=False,
             message=f"Ответ от {cfg.wsdl_url} не является корректным WSDL v.2 / SOAP XML ({exc}).",
             details={"wsdl_url": cfg.wsdl_url},
+        )
+
+
+RTU_TERMINAL_EQUIPMENT_TYPE = 6
+_EQUIPMENT_TOGGLE_SELECT_COLUMNS: tuple[str, ...] = (
+    "gateway_id",
+    "enable",
+    "equipment_type",
+    "endpoint_number",
+    "gateway_name",
+    "description",
+    "ts",
+)
+
+
+class RtuEquipmentToggleConflictError(RuntimeError):
+    """Raised when live RTU state conflicts with the requested terminal equipment toggle."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        actual_enabled: bool | None = None,
+        actual_updated_at_rtu: str | None = None,
+        equipment_name: str | None = None,
+        client_description: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.actual_enabled = actual_enabled
+        self.actual_updated_at_rtu = actual_updated_at_rtu
+        self.equipment_name = equipment_name
+        self.client_description = client_description
+
+
+class RtuEquipmentVerificationError(RuntimeError):
+    """Raised when the mandatory control read-after-write in RTU does not confirm the new status."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        affected_rows: int,
+        before_enabled: bool,
+        actual_enabled: bool | None = None,
+        actual_updated_at_rtu: str | None = None,
+        equipment_name: str | None = None,
+        client_description: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.affected_rows = affected_rows
+        self.before_enabled = before_enabled
+        self.actual_enabled = actual_enabled
+        self.actual_updated_at_rtu = actual_updated_at_rtu
+        self.equipment_name = equipment_name
+        self.client_description = client_description
+
+
+@dataclass(frozen=True, slots=True)
+class RtuEquipmentToggleResult:
+    """Verified outcome of toggling a single RTU terminal equipment `enable` flag."""
+
+    equipment_id: int
+    equipment_name: str
+    endpoint_number: str
+    client_description: str | None
+    before_enabled: bool
+    after_enabled: bool
+    target_enabled: bool
+    affected_rows: int
+    verified: bool
+    updated_at_rtu: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _AllowedEquipmentEnableUpdate:
+    table_hi: str
+    equipment_id: int
+    endpoint_number: str
+    target_value: str  # strictly "0" or "1"
+
+
+def _xml_children_by_localname(parent: etree._Element, localname: str) -> list[etree._Element]:
+    return [child for child in parent if isinstance(child.tag, str) and etree.QName(child).localname == localname]
+
+
+def _xml_first_child_text(parent: etree._Element, localname: str) -> str | None:
+    matches = _xml_children_by_localname(parent, localname)
+    if not matches:
+        return None
+    return (matches[0].text or "").strip()
+
+
+class _EquipmentEnableOnlySoapGuardPlugin(Plugin):
+    """Strict XML egress guard allowing ONLY read-only SOAP methods plus a single-row `enable` update.
+
+    Unconditionally blocks `deleteRowset`, `insertRowset`, `transaction`, `call`, `callContext`,
+    `callButton`, multi-row updates, any column other than `enable`, and any filter that does not
+    simultaneously constrain `gateway_id`, `equipment_type = 6`, and `endpoint_number`.
+    """
+
+    def __init__(self) -> None:
+        self._armed: _AllowedEquipmentEnableUpdate | None = None
+
+    def arm(self, spec: _AllowedEquipmentEnableUpdate) -> None:
+        if spec.target_value not in ("0", "1"):
+            raise RtuReadOnlyViolation(f"Недопустимое значение флага enable: {spec.target_value!r}.")
+        if spec.equipment_id <= 0 or not spec.table_hi.strip() or not spec.endpoint_number.strip():
+            raise RtuReadOnlyViolation("Некорректные параметры для точечного переключения enable в РТУ.")
+        self._armed = spec
+
+    def disarm(self) -> None:
+        self._armed = None
+
+    def egress(
+        self,
+        envelope: etree._Element,
+        http_headers: dict[str, str],
+        operation: Any,
+        binding_options: dict[str, Any],
+    ) -> tuple[etree._Element, dict[str, str]]:
+        op_name = (getattr(operation, "name", "") or "").strip()
+        body = envelope.find("{http://schemas.xmlsoap.org/soap/envelope/}Body")
+        if body is None:
+            body = envelope.find("{http://www.w3.org/2003/05/soap-envelope}Body")
+        if body is None or len(body) == 0:
+            raise RtuReadOnlyViolation("Пустое тело SOAP-запроса запрещено.")
+
+        body_el = body[0]
+        body_op = etree.QName(body_el).localname
+
+        if op_name in ALLOWED_READ_ONLY_OPERATIONS and body_op in ALLOWED_READ_ONLY_OPERATIONS:
+            return envelope, http_headers
+
+        if op_name != "updateRowset" or body_op != "updateRowset":
+            raise RtuReadOnlyViolation(
+                f"SOAP-операция {op_name or body_op!r} запрещена: разрешено только изменение флага enable "
+                "через updateRowset (удаление/создание/вызов процедур строго запрещены)."
+            )
+
+        spec = self._armed
+        if spec is None:
+            raise RtuReadOnlyViolation(
+                "Несанкционированный вызов updateRowset: XML-гвард не активирован для точечного переключения."
+            )
+
+        table_hi = _xml_first_child_text(body_el, "p_table_hi")
+        if table_hi != spec.table_hi:
+            raise RtuReadOnlyViolation(
+                f"updateRowset разрешён только для таблицы «Оборудование» ({spec.table_hi!r}), "
+                f"получено {table_hi!r}."
+            )
+
+        rowset_els = _xml_children_by_localname(body_el, "p_rowset")
+        if len(rowset_els) != 1:
+            raise RtuReadOnlyViolation("updateRowset должен содержать ровно один элемент p_rowset.")
+        row_els = _xml_children_by_localname(rowset_els[0], "item")
+        if len(row_els) != 1:
+            raise RtuReadOnlyViolation(
+                f"updateRowset разрешён строго для 1 объекта (строк в p_rowset: {len(row_els)})."
+            )
+        col_els = _xml_children_by_localname(row_els[0], "item")
+        if len(col_els) != 1:
+            raise RtuReadOnlyViolation(
+                f"updateRowset разрешает менять строго 1 колонку enable (передано колонок: {len(col_els)})."
+            )
+        col_name = _xml_first_child_text(col_els[0], "name")
+        col_val = _xml_first_child_text(col_els[0], "value")
+        if col_name != "enable" or col_val != spec.target_value:
+            raise RtuReadOnlyViolation(
+                f"Запрещённое изменение колонки в updateRowset: {col_name!r}={col_val!r} "
+                f"(разрешено строго enable={spec.target_value!r})."
+            )
+
+        filter_els = _xml_children_by_localname(body_el, "p_filter")
+        if len(filter_els) != 1:
+            raise RtuReadOnlyViolation("updateRowset без обязательного p_filter строго запрещён.")
+        flt_el = filter_els[0]
+        if _xml_first_child_text(flt_el, "type") != "agg" or _xml_first_child_text(flt_el, "operator") != "and":
+            raise RtuReadOnlyViolation("p_filter в updateRowset должен быть агрегирующим фильтром AND.")
+        childs_els = _xml_children_by_localname(flt_el, "childs")
+        if len(childs_els) != 1:
+            raise RtuReadOnlyViolation("p_filter в updateRowset должен содержать обязательные условия childs.")
+        cond_items = _xml_children_by_localname(childs_els[0], "item")
+        found_conds: set[tuple[str, str, str]] = set()
+        for cond_el in cond_items:
+            if _xml_first_child_text(cond_el, "type") != "cond":
+                raise RtuReadOnlyViolation("Все дочерние узлы p_filter должны иметь type='cond'.")
+            c_col = _xml_first_child_text(cond_el, "column") or ""
+            c_op = _xml_first_child_text(cond_el, "operator") or ""
+            c_val = _xml_first_child_text(cond_el, "value") or ""
+            found_conds.add((c_col, c_op, c_val))
+
+        expected_conds = {
+            ("gateway_id", "=", str(spec.equipment_id)),
+            ("equipment_type", "=", str(RTU_TERMINAL_EQUIPMENT_TYPE)),
+            ("endpoint_number", "=", spec.endpoint_number),
+        }
+        if len(cond_items) != 3 or found_conds != expected_conds:
+            raise RtuReadOnlyViolation(
+                "p_filter в updateRowset обязан точно ограничивать gateway_id, "
+                "equipment_type=6 и endpoint_number."
+            )
+
+        return envelope, http_headers
+
+
+class _RtuEquipmentToggleSoapClient(RtuMttSoapClient):
+    """Internal SOAP client restricted strictly to read-only calls + single-row `enable` toggle."""
+
+    def __init__(
+        self,
+        config: RtuMttConfig,
+        *,
+        timeout: httpx.Timeout | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sync_wsdl_transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._toggle_guard = _EquipmentEnableOnlySoapGuardPlugin()
+        super().__init__(
+            config,
+            timeout=timeout,
+            transport=transport,
+            sync_wsdl_transport=sync_wsdl_transport,
+        )
+
+    def _user_agent(self) -> str:
+        return "Finenumbers-OSS/0.1 (Satel-RTU-MTT-2.2-EnableToggle)"
+
+    def _create_soap_plugins(self) -> list[Plugin]:
+        return [self._toggle_guard]
+
+    async def update_single_terminal_enable(
+        self,
+        *,
+        table_hi: str,
+        equipment_id: int,
+        endpoint_number: str,
+        target_enabled: bool,
+        node: str | int | None = None,
+    ) -> int:
+        """Invoke `updateRowset` strictly for `enable` on a single terminal equipment row."""
+        service = self._require_soap_service()
+        target_val = "1" if target_enabled else "0"
+        spec = _AllowedEquipmentEnableUpdate(
+            table_hi=table_hi,
+            equipment_id=equipment_id,
+            endpoint_number=endpoint_number,
+            target_value=target_val,
+        )
+        rowset_payload = {
+            "item": [
+                {
+                    "item": [
+                        {"name": "enable", "value": target_val},
+                    ]
+                }
+            ]
+        }
+        filter_payload = _prepare_soap_filter(
+            agg_filter(
+                "and",
+                [
+                    cond_filter("gateway_id", "=", str(equipment_id)),
+                    cond_filter("equipment_type", "=", str(RTU_TERMINAL_EQUIPMENT_TYPE)),
+                    cond_filter("endpoint_number", "=", endpoint_number),
+                ],
+            )
+        )
+        soap_headers = build_soap_headers(self.config.login, self.config.password, node=node)
+        self._toggle_guard.arm(spec)
+        try:
+            raw = await service.updateRowset(
+                table_hi,
+                rowset_payload,
+                filter_payload,
+                _soapheaders=soap_headers,
+            )
+            return int(raw or 0)
+        except ZeepFault as exc:
+            raise RtuSoapFaultError(
+                f"SOAP Fault при вызове updateRowset: {exc.message}",
+                code=getattr(exc, "code", None),
+                detail=getattr(exc, "detail", None),
+            ) from exc
+        finally:
+            self._toggle_guard.disarm()
+
+
+def _resolve_equipment_table_hi(objects: Sequence[Mapping[str, Any]]) -> str:
+    tables = [obj for obj in objects if (obj.get("type") or "").strip().lower() == "table"]
+    for obj in tables:
+        path = (obj.get("path") or "").strip().lower()
+        if path in ("оборудование;оборудование", "equipment;equipment") and obj.get("object_id"):
+            return str(obj["object_id"]).strip()
+    for obj in tables:
+        title = (obj.get("title") or "").strip().lower()
+        if title in ("оборудование", "equipment") and obj.get("object_id"):
+            return str(obj["object_id"]).strip()
+    raise RuntimeError(
+        "Не удалось найти таблицу «Оборудование» в каталоге объектов РТУ МТТ 2.2 (getObjects)."
+    )
+
+
+def _parse_rtu_enable_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    s = "" if raw is None else str(raw).strip().lower()
+    return s in ("1", "true", "yes", "да", "on")
+
+
+async def set_rtu_terminal_equipment_enabled(
+    config: RtuMttConfig,
+    *,
+    equipment_id: int,
+    endpoint_number: str,
+    target_enabled: bool,
+    timeout: httpx.Timeout | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    sync_wsdl_transport: httpx.BaseTransport | None = None,
+) -> RtuEquipmentToggleResult:
+    """Safely toggle `enable` on a single RTU terminal equipment object with pre-flight & control reads.
+
+    1. Live pre-flight `selectRowset` verifying exact row identity, `equipment_type == 6`, and `endpoint_number`.
+    2. Single-column `updateRowset` (`enable` only) guarded at XML egress by `_EquipmentEnableOnlySoapGuardPlugin`.
+    3. Mandatory control read-after-write `selectRowset` confirming that `enable` in RTU equals `target_enabled`.
+    """
+    if equipment_id <= 0:
+        raise ValueError("Некорректный идентификатор оборудования РТУ (equipment_id).")
+    clean_number = endpoint_number.strip()
+    if not clean_number:
+        raise ValueError("Не указан номер оконечного оборудования (endpoint_number).")
+
+    eff_timeout = timeout or httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0)
+    async with _RtuEquipmentToggleSoapClient(
+        config,
+        timeout=eff_timeout,
+        transport=transport,
+        sync_wsdl_transport=sync_wsdl_transport,
+    ) as client:
+        objects = await client.get_objects()
+        equipment_hi = _resolve_equipment_table_hi(objects)
+
+        # 1. Pre-flight live read directly from RTU
+        before_rows = await client.select_rowset(
+            equipment_hi,
+            filter_spec=cond_filter("gateway_id", "=", str(equipment_id)),
+            columns=_EQUIPMENT_TOGGLE_SELECT_COLUMNS,
+        )
+        if len(before_rows) == 0:
+            raise RtuEquipmentToggleConflictError(
+                f"Оборудование с ID {equipment_id} не найдено в РТУ МТТ 2.2.",
+                code="not_found",
+            )
+        if len(before_rows) > 1:
+            raise RtuEquipmentToggleConflictError(
+                f"РТУ вернул неоднозначный результат ({len(before_rows)} записей) для ID {equipment_id}.",
+                code="ambiguous",
+            )
+
+        before_row = before_rows[0]
+        raw_type = str(before_row.get("equipment_type") or "").strip()
+        try:
+            live_type = int(raw_type)
+        except ValueError:
+            live_type = -1
+        live_name = str(before_row.get("gateway_name") or "").strip()
+        live_desc = str(before_row.get("description") or "").strip() or None
+        live_ts = str(before_row.get("ts") or "").strip() or None
+        before_enabled = _parse_rtu_enable_bool(before_row.get("enable"))
+
+        if live_type != RTU_TERMINAL_EQUIPMENT_TYPE:
+            raise RtuEquipmentToggleConflictError(
+                f"Операция запрещена: объект ID {equipment_id} в РТУ имеет тип {raw_type!r}, "
+                "а переключение разрешено строго для оконечного оборудования (тип 6).",
+                code="wrong_type",
+                actual_enabled=before_enabled,
+                actual_updated_at_rtu=live_ts,
+                equipment_name=live_name,
+                client_description=live_desc,
+            )
+
+        live_number = str(before_row.get("endpoint_number") or "").strip()
+        if live_number != clean_number:
+            raise RtuEquipmentToggleConflictError(
+                f"Номер оборудования ID {equipment_id} в РТУ изменился "
+                f"(в РТУ: {live_number or '—'}, ожидался: {clean_number}). Обновите данные оборудования.",
+                code="number_mismatch",
+                actual_enabled=before_enabled,
+                actual_updated_at_rtu=live_ts,
+                equipment_name=live_name,
+                client_description=live_desc,
+            )
+
+        if before_enabled == target_enabled:
+            state_label = "Активно" if before_enabled else "Неактивно"
+            raise RtuEquipmentToggleConflictError(
+                f"Оборудование {live_name or f'ID {equipment_id}'} ({clean_number}) в РТУ уже находится "
+                f"в статусе «{state_label}».",
+                code="already_in_target_state",
+                actual_enabled=before_enabled,
+                actual_updated_at_rtu=live_ts,
+                equipment_name=live_name,
+                client_description=live_desc,
+            )
+
+        # 2. Single-column updateRowset (enable only)
+        affected_rows = await client.update_single_terminal_enable(
+            table_hi=equipment_hi,
+            equipment_id=equipment_id,
+            endpoint_number=clean_number,
+            target_enabled=target_enabled,
+        )
+
+        # 3. Mandatory control read-after-write directly from RTU
+        after_rows = await client.select_rowset(
+            equipment_hi,
+            filter_spec=cond_filter("gateway_id", "=", str(equipment_id)),
+            columns=_EQUIPMENT_TOGGLE_SELECT_COLUMNS,
+        )
+        if len(after_rows) != 1:
+            raise RtuEquipmentVerificationError(
+                f"Контрольный запрос к РТУ после обновления вернул {len(after_rows)} записей "
+                f"для ID {equipment_id} (ожидалась 1).",
+                affected_rows=affected_rows,
+                before_enabled=before_enabled,
+                actual_enabled=None,
+                equipment_name=live_name,
+                client_description=live_desc,
+            )
+
+        after_row = after_rows[0]
+        after_enabled = _parse_rtu_enable_bool(after_row.get("enable"))
+        after_type = str(after_row.get("equipment_type") or "").strip()
+        after_number = str(after_row.get("endpoint_number") or "").strip()
+        after_ts = str(after_row.get("ts") or "").strip() or live_ts
+        after_name = str(after_row.get("gateway_name") or "").strip() or live_name
+        after_desc = str(after_row.get("description") or "").strip() or live_desc
+
+        if (
+            affected_rows != 1
+            or after_enabled != target_enabled
+            or after_type != str(RTU_TERMINAL_EQUIPMENT_TYPE)
+            or after_number != clean_number
+        ):
+            expected_label = "Активно" if target_enabled else "Неактивно"
+            actual_label = "Активно" if after_enabled else "Неактивно"
+            raise RtuEquipmentVerificationError(
+                f"Контрольная проверка в РТУ не подтвердила изменение статуса "
+                f"(updateRowset={affected_rows}, ожидалось «{expected_label}», "
+                f"фактически в РТУ «{actual_label}»).",
+                affected_rows=affected_rows,
+                before_enabled=before_enabled,
+                actual_enabled=after_enabled,
+                actual_updated_at_rtu=after_ts,
+                equipment_name=after_name,
+                client_description=after_desc,
+            )
+
+        return RtuEquipmentToggleResult(
+            equipment_id=equipment_id,
+            equipment_name=after_name,
+            endpoint_number=clean_number,
+            client_description=after_desc,
+            before_enabled=before_enabled,
+            after_enabled=after_enabled,
+            target_enabled=target_enabled,
+            affected_rows=affected_rows,
+            verified=True,
+            updated_at_rtu=after_ts,
         )

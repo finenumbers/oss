@@ -36,6 +36,7 @@ interface DataTableProps {
   onChangeSort: (sort: SortSpec | null) => void;
   onLoadMore: () => void;
   onPopoverLockChange: (locked: boolean) => void;
+  onCellAction?: (actionId: string, row: RowRecord, col: ColumnSpec) => void;
 }
 
 const groupedNumberFmt = new Intl.NumberFormat('ru-RU');
@@ -205,14 +206,16 @@ interface TableRowProps {
   tone: RowHighlightSpec['tone'] | null;
   highlightSearch: string;
   hasSplitPhoneCols: boolean;
+  onCellAction?: (actionId: string, row: RowRecord, col: ColumnSpec) => void;
 }
 
 const TableRow: React.FC<TableRowProps> = React.memo(
-  ({ row, columns, hasGapAfter, tone, highlightSearch, hasSplitPhoneCols }) => (
+  ({ row, columns, hasGapAfter, tone, highlightSearch, hasSplitPhoneCols, onCellAction }) => (
     <tr className={`oss-tr${hasGapAfter ? ' has-gap-after' : ''}${tone ? ` is-tone-${tone}` : ''}`}>
       {columns.map((col) => {
         const text = formatCellValue(row[col.key], col);
         const href = buildCellHref(row[col.key], col.link_template);
+        const cellAction = col.cell_action && onCellAction && text ? col.cell_action : null;
         let content: React.ReactNode = text;
         if (highlightSearch && col.searchable && text) {
           const ranges =
@@ -263,6 +266,22 @@ const TableRow: React.FC<TableRowProps> = React.memo(
               >
                 {content}
               </a>
+            ) : cellAction ? (
+              <button
+                type="button"
+                className={`oss-cell-action-btn ${text === 'Неактивно' ? 'is-inactive' : 'is-active'}`}
+                onClick={() => onCellAction?.(cellAction, row, col)}
+                title={
+                  text === 'Активно'
+                    ? 'Нажмите, чтобы выключить оборудование в РТУ'
+                    : text === 'Неактивно'
+                      ? 'Нажмите, чтобы включить оборудование в РТУ'
+                      : text
+                }
+                aria-haspopup="dialog"
+              >
+                {content}
+              </button>
             ) : (
               content
             )}
@@ -297,6 +316,7 @@ export const DataTable: React.FC<DataTableProps> = ({
   onChangeSort,
   onLoadMore,
   onPopoverLockChange,
+  onCellAction,
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const theadRef = useRef<HTMLTableSectionElement | null>(null);
@@ -560,6 +580,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                 tone={rowTone}
                 highlightSearch={activeHighlight}
                 hasSplitPhoneCols={hasSplitPhoneCols}
+                onCellAction={onCellAction}
               />
             );
           })}

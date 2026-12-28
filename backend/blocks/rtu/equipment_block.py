@@ -92,7 +92,7 @@ _DISABLED_EQUIPMENT_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
     RowHighlightSpec(
         column="enabled",
         equals="false",
-        tone="muted",
+        tone="dark",
     ),
 )
 

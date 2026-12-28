@@ -8,6 +8,7 @@ import type {
   FilterMap,
   GroupSettingsResponse,
   ImportXlsxResponse,
+  RtuStatusToggleResponse,
   SortSpec,
   TableRowsResponse,
 } from './types';
@@ -218,6 +219,23 @@ export async function executeBlockAction(
     {
       method: 'POST',
       body: JSON.stringify({ payload }),
+    },
+  );
+}
+
+export async function toggleManagementRtuStatus(
+  equipmentId: number,
+  payload: {
+    target_enabled: boolean;
+    expected_enabled: boolean;
+    confirm_number: string;
+  },
+): Promise<RtuStatusToggleResponse> {
+  return requestJson<RtuStatusToggleResponse>(
+    `/api/management/rtu-numbers/${encodeURIComponent(String(equipmentId))}/status`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
     },
   );
 }

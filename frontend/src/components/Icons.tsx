@@ -271,6 +271,36 @@ export const DatabaseIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
+export const HistoryIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M2.5 8a5.5 5.5 0 1 0 1.3-3.6M2.5 2.6v2.7h2.7"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M8 5v3.2l2.2 1.4"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const PowerIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M8 2.2v5.2M5.2 4.1a5 5 0 1 0 5.6 0"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
 export function renderBlockIcon(name: string): React.ReactNode {
   switch (name) {
     case 'phone':
@@ -293,6 +323,8 @@ export function renderBlockIcon(name: string): React.ReactNode {
       return <CoinsIcon />;
     case 'sliders':
       return <SlidersIcon />;
+    case 'history':
+      return <HistoryIcon />;
     default:
       return <TableIcon />;
   }

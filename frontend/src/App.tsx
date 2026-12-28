@@ -7,13 +7,18 @@ import {
   setUnauthorizedHandler,
 } from './api/client';
 import { subscribeAllBlockEvents } from './api/sse';
-import type { ActionSpec, BlockGroupSummary, BlockSummary, SyncStatus } from './api/types';
+import type { ActionSpec, BlockGroupSummary, BlockSummary, ColumnSpec, RowRecord, SyncStatus } from './api/types';
 import { AuthScreen } from './components/AuthScreen';
 import { BlockSettingsModal } from './components/BlockSettingsModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { DataTable } from './components/DataTable';
 import { EmptyWorkspace } from './components/EmptyWorkspace';
 import { ImportXlsxModal } from './components/ImportXlsxModal';
+import {
+  RtuStatusToggleModal,
+  formatRtuDisplayNumber,
+  type RtuStatusToggleTarget,
+} from './components/RtuStatusToggleModal';
 import { Sidebar } from './components/Sidebar';
 import { Toolbar } from './components/Toolbar';
 import { useBlockTable } from './state/useBlockTable';
@@ -31,6 +36,8 @@ export const App: React.FC = () => {
   const [authCheckNonce, setAuthCheckNonce] = useState(0);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [rtuToggleTarget, setRtuToggleTarget] = useState<RtuStatusToggleTarget | null>(null);
+  const [popoverLocked, setPopoverLocked] = useState(false);
 
   const [blocks, setBlocks] = useState<BlockSummary[]>([]);
   const [groups, setGroups] = useState<BlockGroupSummary[]>([]);
@@ -55,6 +62,7 @@ export const App: React.FC = () => {
     setAuthUser(null);
     setPasswordModalOpen(false);
     setImportModalOpen(false);
+    setRtuToggleTarget(null);
     setSettingsModalGroupId(null);
     setActiveBlockId(null);
     setActiveViewId(null);
@@ -289,6 +297,7 @@ export const App: React.FC = () => {
   const handleSelectBlock = useCallback((id: string) => {
     setSettingsModalGroupId(null);
     setImportModalOpen(false);
+    setRtuToggleTarget(null);
     setActiveBlockId(id);
     setActiveViewId(null);
     const nextHash = formatBlockHash(id);
@@ -374,9 +383,40 @@ export const App: React.FC = () => {
     }
   }, [authPhase, activeBlockId, activeViewId, table.meta]);
 
-  const { runAction: runTableAction } = table;
+  const { runAction: runTableAction, setInteractionLocked, manualRefresh } = table;
   const customMonth = table.customFilters.month;
   const customNode = table.customFilters.node;
+
+  useEffect(() => {
+    setInteractionLocked(popoverLocked || rtuToggleTarget !== null);
+  }, [popoverLocked, rtuToggleTarget, setInteractionLocked]);
+
+  const handleCellAction = useCallback(
+    (actionId: string, row: RowRecord, _col: ColumnSpec) => {
+      if (actionId !== 'toggle_rtu_status') return;
+      const rawEqId = row.equipment_id;
+      const eqId = typeof rawEqId === 'number' ? rawEqId : Number(rawEqId);
+      const fullNumber = typeof row.full_number === 'string' ? row.full_number.trim() : '';
+      const eqName = typeof row.equipment_name === 'string' ? row.equipment_name.trim() : '';
+      const statusText = typeof row.status === 'string' ? row.status.trim() : '';
+      if (!Number.isInteger(eqId) || eqId <= 0 || !fullNumber) return;
+      if (statusText !== 'Активно' && statusText !== 'Неактивно') return;
+
+      setRtuToggleTarget({
+        equipmentId: eqId,
+        fullNumber,
+        displayNumber: formatRtuDisplayNumber(row.abc, row.local_number, fullNumber),
+        equipmentName: eqName || `ID ${eqId}`,
+        client: typeof row.client === 'string' && row.client.trim() ? row.client.trim() : null,
+        currentEnabled: statusText === 'Активно',
+      });
+    },
+    [],
+  );
+
+  const handleRtuToggled = useCallback(() => {
+    manualRefresh();
+  }, [manualRefresh]);
 
   const handleRunAction = useCallback(
     (action: ActionSpec) => {
@@ -506,7 +546,8 @@ export const App: React.FC = () => {
               onApplyFilter={table.setColumnFilter}
               onChangeSort={table.setSort}
               onLoadMore={table.loadMore}
-              onPopoverLockChange={table.setInteractionLocked}
+              onPopoverLockChange={setPopoverLocked}
+              onCellAction={handleCellAction}
             />
           </>
         ) : (
@@ -527,6 +568,11 @@ export const App: React.FC = () => {
         open={passwordModalOpen}
         username={authUser ?? ''}
         onClose={() => setPasswordModalOpen(false)}
+      />
+      <RtuStatusToggleModal
+        target={rtuToggleTarget}
+        onClose={() => setRtuToggleTarget(null)}
+        onToggled={handleRtuToggled}
       />
     </div>
   );

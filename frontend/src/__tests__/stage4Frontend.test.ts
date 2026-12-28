@@ -4,11 +4,16 @@ import { subscribeBlockEvents, type SseConnectionState } from '../api/sse';
 import { computePopoverPosition, formatFacetValue } from '../components/ColumnPopover';
 import {
   computeVirtualRange,
+  resolveRowTone,
   TABLE_ROW_HEIGHT,
   VIRTUALIZE_MIN_ROWS,
 } from '../components/DataTable';
 import { normalizeIpOrCidr } from '../components/IpLookupInput';
 import { applyPhoneMaskPaste, normalizePhoneMask } from '../components/PhoneMaskInput';
+import {
+  formatRtuDisplayNumber,
+  isExactPhoneConfirmation,
+} from '../components/RtuStatusToggleModal';
 import {
   DEFAULT_COLLAPSED_GROUPS,
   parseCollapsedGroups,
@@ -297,6 +302,10 @@ describe('CSS tokens and Stage 4 styling invariants', () => {
     expect(appCss).toContain('.oss-tr.is-tone-critical .oss-td');
     expect(appCss).toContain('.oss-tr.is-tone-critical:hover .oss-td');
     expect(appCss).toContain('.oss-tr.is-tone-critical .oss-td.is-bold-black');
+    expect(appCss).toContain('.oss-tr.is-tone-dark .oss-td');
+    expect(appCss).toContain('.oss-tr.is-tone-dark:hover .oss-td');
+    expect(appCss).toContain('.oss-tr.is-tone-dark .oss-td.is-bold-black');
+    expect(appCss).toContain('.oss-cell-action-btn');
     expect(appCss).toContain('.oss-tr.is-tone-warning .oss-td');
     expect(appCss).toContain('.oss-tr.is-tone-warning:hover .oss-td');
     expect(appCss).toContain('.oss-toolbar-toggle.tone-warning.is-active');
@@ -348,5 +357,32 @@ describe('Sidebar collapsible group state helpers', () => {
     const afterExpand = toggleCollapsedGroup(afterSecond, 'numbering');
     expect(afterExpand.has('numbering')).toBe(false);
     expect(afterExpand.has('directories')).toBe(true);
+  });
+});
+
+describe('RTU status toggle modal helpers and dark disabled row highlight', () => {
+  it('enforces strict Variant B exact phone confirmation without leniency', () => {
+    expect(isExactPhoneConfirmation('74951234567', '74951234567')).toBe(true);
+    expect(isExactPhoneConfirmation('+74951234567', '74951234567')).toBe(false);
+    expect(isExactPhoneConfirmation('+7 (495) 123-45-67', '74951234567')).toBe(false);
+    expect(isExactPhoneConfirmation(' 74951234567 ', '74951234567')).toBe(false);
+    expect(isExactPhoneConfirmation('84951234567', '74951234567')).toBe(false);
+    expect(isExactPhoneConfirmation('7495123456', '74951234567')).toBe(false);
+    expect(isExactPhoneConfirmation('', '')).toBe(false);
+  });
+
+  it('formats RTU display number and prioritizes critical red over dark disabled tone', () => {
+    expect(formatRtuDisplayNumber('+7 (495)', '123-45-67', '74951234567')).toBe('+7 (495) 123-45-67');
+    expect(formatRtuDisplayNumber(null, null, '74951234567')).toBe('74951234567');
+
+    const rules = [
+      { column: 'operator', equals: 'Нет в реестре МинЦифры', tone: 'critical' as const },
+      { column: 'status', equals: 'Неактивно', tone: 'dark' as const },
+    ];
+    expect(resolveRowTone({ operator: 'ООО Тест', status: 'Активно' }, rules)).toBeNull();
+    expect(resolveRowTone({ operator: 'ООО Тест', status: 'Неактивно' }, rules)).toBe('dark');
+    expect(
+      resolveRowTone({ operator: 'Нет в реестре МинЦифры', status: 'Неактивно' }, rules),
+    ).toBe('critical');
   });
 });

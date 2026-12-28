@@ -45,10 +45,13 @@ class ColumnSpec:
     sortable: bool = True
     format: str | None = None
     link_template: str | None = None
+    cell_action: str | None = None
     tz_aware: bool = False
 
     def __post_init__(self) -> None:
         validate_identifier(self.key, "column key")
+        if self.cell_action is not None:
+            validate_identifier(self.cell_action, "column cell_action")
 
     @property
     def effective_align(self) -> AlignType:
@@ -74,6 +77,7 @@ class ColumnSpec:
             "sortable": self.sortable,
             "format": self.format,
             "link_template": self.link_template,
+            "cell_action": self.cell_action,
         }
 
 
@@ -130,7 +134,7 @@ class RowHighlightSpec:
 
     column: str
     equals: str
-    tone: Literal["critical", "danger", "warning", "info", "success", "muted"] = "danger"
+    tone: Literal["critical", "danger", "warning", "info", "success", "muted", "dark"] = "danger"
 
     def __post_init__(self) -> None:
         validate_identifier(self.column, "row_highlight column")
@@ -522,6 +526,7 @@ class BlockDefinition:
     toolbar_options_loader: ToolbarOptionsLoader | None = None
     row_gap: RowGapSpec | None = None
     row_highlights: tuple[RowHighlightSpec, ...] = ()
+    extra_row_columns: tuple[str, ...] = ()
     scope_where_builder: ExtraWhereBuilder | None = None
     scoped_total_count_loader: ScopedTotalCountLoader | None = None
     extra_where_builder: ExtraWhereBuilder | None = None
@@ -613,6 +618,8 @@ class BlockDefinition:
                     )
         for col_name in self.global_search_extra_columns:
             validate_identifier(col_name, "global_search_extra_columns")
+        for col_name in self.extra_row_columns:
+            validate_identifier(col_name, "extra_row_columns")
         if self.views:
             view_ids = [v.id for v in self.views]
             if len(view_ids) != len(set(view_ids)):
@@ -745,6 +752,7 @@ class BlockDefinition:
                 if selected.row_highlights is not None
                 else self.row_highlights
             ),
+            extra_row_columns=self.extra_row_columns if same_table else (),
             scope_where_builder=(
                 selected.scope_where_builder
                 if selected.scope_where_builder is not None

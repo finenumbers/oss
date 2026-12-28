@@ -3,13 +3,16 @@ from __future__ import annotations
 import io
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 import xlsxwriter
 from httpx import ASGITransport, AsyncClient
+from lxml import etree
 
 from app.main import create_app
 from blocks.directories.numbering_collector import replace_numbering_table
+from blocks.management.rtu_actions_block import MANAGEMENT_RTU_ACTIONS_BLOCK
 from blocks.management.rtu_numbers_block import MANAGEMENT_RTU_NUMBERS_BLOCK
 from blocks.management.rtu_numbers_service import (
     MISSING_MINTSIFRY_LABEL,
@@ -19,6 +22,18 @@ from blocks.management.rtu_numbers_service import (
     map_tariff_type_to_mask_category,
     resolve_effective_region,
     resolve_tariff_city_region,
+)
+from blocks.management.rtu_toggle_service import toggle_rtu_terminal_equipment_status
+from blocks.rtu.client import (
+    RtuMttConfig,
+    RtuReadOnlyViolation,
+    _AllowedEquipmentEnableUpdate,
+    _EquipmentEnableOnlySoapGuardPlugin,
+    _RtuEquipmentToggleSoapClient,
+    _prepare_soap_filter,
+    agg_filter,
+    cond_filter,
+    set_rtu_terminal_equipment_enabled,
 )
 from blocks.rtu.equipment_collector import load_rtu_equipment_into_db
 from blocks.variables.masks_service import generate_masks_for_length
@@ -193,6 +208,12 @@ async def management_client():
             saved_tariffs = await conn.fetch("SELECT * FROM block_variables.tariffs ORDER BY id ASC")
             saved_nr = await conn.fetch("SELECT * FROM block_directories.numbering_resource ORDER BY id ASC")
             saved_mgmt = await conn.fetch("SELECT * FROM block_management.rtu_numbers")
+            saved_actions = await conn.fetch("SELECT * FROM block_management.rtu_actions ORDER BY id ASC")
+            saved_regs = await conn.fetch("SELECT * FROM block_rtu.registrations")
+            saved_purchased = await conn.fetch("SELECT * FROM block_numbering.purchased_numbers")
+            saved_rtu_settings = await conn.fetch(
+                "SELECT group_id, setting_key, value, is_secret FROM core.block_group_settings WHERE group_id = 'rtu'"
+            )
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -269,6 +290,49 @@ async def management_client():
                                 columns=cols,
                             )
 
+                        await conn.execute("TRUNCATE TABLE block_management.rtu_actions RESTART IDENTITY")
+                        if saved_actions:
+                            cols = [c for c in saved_actions[0].keys() if c != "id"]
+                            await conn.copy_records_to_table(
+                                "rtu_actions",
+                                schema_name="block_management",
+                                records=[tuple(r[c] for c in cols) for r in saved_actions],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_rtu.registrations")
+                        if saved_regs:
+                            cols = list(saved_regs[0].keys())
+                            await conn.copy_records_to_table(
+                                "registrations",
+                                schema_name="block_rtu",
+                                records=[tuple(r[c] for c in cols) for r in saved_regs],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_numbering.purchased_numbers")
+                        if saved_purchased:
+                            cols = list(saved_purchased[0].keys())
+                            await conn.copy_records_to_table(
+                                "purchased_numbers",
+                                schema_name="block_numbering",
+                                records=[tuple(r[c] for c in cols) for r in saved_purchased],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM core.block_group_settings WHERE group_id = 'rtu'")
+                        for r in saved_rtu_settings:
+                            await conn.execute(
+                                """
+                                INSERT INTO core.block_group_settings (group_id, setting_key, value, is_secret)
+                                VALUES ($1, $2, $3, $4)
+                                """,
+                                r["group_id"],
+                                r["setting_key"],
+                                r["value"],
+                                r["is_secret"],
+                            )
+
 
 @pytest.mark.asyncio
 async def test_management_group_order_enrichment_sorting_and_auto_sync(management_client) -> None:
@@ -325,11 +389,20 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert cols_by_key["local_number"]["align"] == "right"
     assert cols_by_key["local_number"]["format"] == "mono_bold"
     assert cols_by_key["status"]["align"] == "center"
+    assert cols_by_key["status"]["cell_action"] == "toggle_rtu_status"
     assert meta["row_highlights"] == [
         {"column": "operator", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
         {"column": "geography", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
-        {"column": "status", "equals": "Неактивно", "tone": "muted"},
+        {"column": "status", "equals": "Неактивно", "tone": "dark"},
     ]
+
+    # Verify new "Действия" section is registered under Управление
+    assert MANAGEMENT_RTU_ACTIONS_BLOCK.group_id == "management"
+    actions_meta = (await client.get("/api/blocks/management_rtu_actions/meta")).json()
+    assert actions_meta["title"] == "Действия"
+    assert actions_meta["group"] == "Управление"
+    assert actions_meta["order"] == 20
+    assert actions_meta["default_sort"] == {"column": "created_at", "direction": "desc"}
 
     # Verify bold key-column formats across all 8 configured sections
     expected_bold: list[tuple[str, str | None, tuple[str, ...]]] = [
@@ -475,7 +548,506 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert rows[7]["geography"] == MISSING_MINTSIFRY_LABEL
     assert rows[7]["status"] == "Неактивно"
 
-    # 7. Verify XLSX export works
+    # 7. Verify XLSX export works and rows include extra equipment_id & full_number metadata
+    assert all(isinstance(r.get("equipment_id"), int) and isinstance(r.get("full_number"), str) for r in rows)
     exp = await client.post("/api/blocks/management_rtu_numbers/export/xlsx", json={})
     assert exp.status_code == 200
     assert int(exp.headers["x-export-row-count"]) == 8
+
+
+MOCK_RTU_TOGGLE_WSDL_V2 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<definitions name="RtuApiV2"
+    targetNamespace="http://satel.org/voip/service/soap"
+    xmlns:tns="http://satel.org/voip/service/soap"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+    xmlns:s="http://www.w3.org/2001/XMLSchema"
+    xmlns="http://schemas.xmlsoap.org/wsdl/">
+  <types>
+    <s:schema targetNamespace="http://satel.org/voip/service/soap">
+      <s:complexType name="object_descriptor">
+        <s:sequence>
+          <s:element name="object_id" type="s:string" minOccurs="0"/>
+          <s:element name="title" type="s:string" minOccurs="0"/>
+          <s:element name="path" type="s:string" minOccurs="0"/>
+          <s:element name="type" type="s:string" minOccurs="0"/>
+        </s:sequence>
+      </s:complexType>
+      <s:complexType name="object_list">
+        <s:sequence>
+          <s:element name="item" type="tns:object_descriptor" minOccurs="0" maxOccurs="unbounded"/>
+        </s:sequence>
+      </s:complexType>
+      <s:complexType name="column">
+        <s:all>
+          <s:element name="name" type="s:string"/>
+          <s:element name="value" type="s:string"/>
+        </s:all>
+      </s:complexType>
+      <s:complexType name="row">
+        <s:sequence>
+          <s:element name="item" type="tns:column" maxOccurs="unbounded"/>
+        </s:sequence>
+      </s:complexType>
+      <s:complexType name="rowset">
+        <s:sequence>
+          <s:element name="item" type="tns:row" maxOccurs="unbounded"/>
+        </s:sequence>
+      </s:complexType>
+      <s:complexType name="filter_childs_arr">
+        <s:sequence>
+          <s:element name="item" type="tns:filter" maxOccurs="unbounded"/>
+        </s:sequence>
+      </s:complexType>
+      <s:complexType name="filter">
+        <s:all>
+          <s:element name="type" type="s:string"/>
+          <s:element name="column" type="s:string" nillable="true"/>
+          <s:element name="operator" type="s:string" nillable="true"/>
+          <s:element name="value" type="s:string" nillable="true"/>
+          <s:element name="childs" type="tns:filter_childs_arr" nillable="true"/>
+        </s:all>
+      </s:complexType>
+    </s:schema>
+  </types>
+
+  <message name="getObjectsRequest">
+    <part name="p_types" type="s:anyType"/>
+    <part name="p_parent_id" type="s:string"/>
+  </message>
+  <message name="getObjectsResponse">
+    <part name="return" type="tns:object_list"/>
+  </message>
+
+  <message name="selectRowsetRequest">
+    <part name="p_table_hi" type="s:string"/>
+    <part name="p_filter" type="tns:filter"/>
+    <part name="p_sort" type="s:anyType"/>
+    <part name="p_limit" type="s:int"/>
+    <part name="p_offset" type="s:int"/>
+    <part name="p_columns" type="s:anyType"/>
+  </message>
+  <message name="selectRowsetResponse">
+    <part name="return" type="tns:rowset"/>
+  </message>
+
+  <message name="updateRowsetRequest">
+    <part name="p_table_hi" type="s:string"/>
+    <part name="p_rowset" type="tns:rowset"/>
+    <part name="p_filter" type="tns:filter"/>
+  </message>
+  <message name="updateRowsetResponse">
+    <part name="result" type="s:integer"/>
+  </message>
+
+  <message name="deleteRowsetRequest">
+    <part name="p_table_hi" type="s:string"/>
+    <part name="p_filter" type="tns:filter"/>
+  </message>
+  <message name="deleteRowsetResponse">
+    <part name="result" type="s:integer"/>
+  </message>
+
+  <portType name="RtuPortType">
+    <operation name="getObjects">
+      <input message="tns:getObjectsRequest"/>
+      <output message="tns:getObjectsResponse"/>
+    </operation>
+    <operation name="selectRowset">
+      <input message="tns:selectRowsetRequest"/>
+      <output message="tns:selectRowsetResponse"/>
+    </operation>
+    <operation name="updateRowset">
+      <input message="tns:updateRowsetRequest"/>
+      <output message="tns:updateRowsetResponse"/>
+    </operation>
+    <operation name="deleteRowset">
+      <input message="tns:deleteRowsetRequest"/>
+      <output message="tns:deleteRowsetResponse"/>
+    </operation>
+  </portType>
+
+  <binding name="RtuBinding" type="tns:RtuPortType">
+    <soap:binding style="rpc" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="getObjects">
+      <soap:operation soapAction=""/>
+      <input><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></input>
+      <output><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></output>
+    </operation>
+    <operation name="selectRowset">
+      <soap:operation soapAction=""/>
+      <input><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></input>
+      <output><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></output>
+    </operation>
+    <operation name="updateRowset">
+      <soap:operation soapAction=""/>
+      <input><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></input>
+      <output><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></output>
+    </operation>
+    <operation name="deleteRowset">
+      <soap:operation soapAction=""/>
+      <input><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></input>
+      <output><soap:body use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" namespace="http://satel.org/soap"/></output>
+    </operation>
+  </binding>
+
+  <service name="RtuService">
+    <port name="RtuPort" binding="tns:RtuBinding">
+      <soap:address location="https://rtu.local:8445/service/service.php?soap_v2"/>
+    </port>
+  </service>
+</definitions>
+"""
+
+
+def _soap_resp(body_xml: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" '
+        'xmlns:ns1="http://satel.org/voip/service/soap">'
+        f"<SOAP-ENV:Body>{body_xml}</SOAP-ENV:Body>"
+        "</SOAP-ENV:Envelope>"
+    ).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_rtu_equipment_enable_xml_guard_strictly_blocks_deletes_and_unauthorized_updates() -> None:
+    cfg = RtuMttConfig(
+        api_url="https://rtu.local:8445",
+        wsdl_url="https://rtu.local:8445/service/?wsdl_v2",
+        login="test_user",
+        password="test_password",
+        verify_ssl=True,
+    )
+    called_ops: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, content=MOCK_RTU_TOGGLE_WSDL_V2)
+        root = etree.fromstring(request.content)
+        body = root.find("{http://schemas.xmlsoap.org/soap/envelope/}Body")
+        assert body is not None and len(body) > 0
+        called_ops.append(etree.QName(body[0]).localname)
+        return httpx.Response(200, content=_soap_resp("<ns1:updateRowsetResponse><result>1</result></ns1:updateRowsetResponse>"))
+
+    transport = httpx.MockTransport(handler)
+
+    async with _RtuEquipmentToggleSoapClient(cfg, transport=transport) as client:
+        service = client._require_soap_service()
+
+        # 1. deleteRowset is unconditionally blocked even inside the toggle client
+        with pytest.raises(RtuReadOnlyViolation):
+            await service.deleteRowset("02.2201.01", _prepare_soap_filter(cond_filter("gateway_id", "=", "11")))
+
+        # 2. Unarmed updateRowset is blocked
+        valid_filter = _prepare_soap_filter(
+            agg_filter(
+                "and",
+                [
+                    cond_filter("gateway_id", "=", "11"),
+                    cond_filter("equipment_type", "=", "6"),
+                    cond_filter("endpoint_number", "=", "73832003444"),
+                ],
+            )
+        )
+        with pytest.raises(RtuReadOnlyViolation):
+            await service.updateRowset(
+                "02.2201.01",
+                {"item": [{"item": [{"name": "enable", "value": "0"}]}]},
+                valid_filter,
+            )
+
+        # 3. Armed for specific row, but attempting extra column (description) is blocked at XML egress
+        client._toggle_guard.arm(
+            _AllowedEquipmentEnableUpdate(
+                table_hi="02.2201.01",
+                equipment_id=11,
+                endpoint_number="73832003444",
+                target_value="0",
+            )
+        )
+        try:
+            with pytest.raises(RtuReadOnlyViolation):
+                await service.updateRowset(
+                    "02.2201.01",
+                    {
+                        "item": [
+                            {
+                                "item": [
+                                    {"name": "enable", "value": "0"},
+                                    {"name": "description", "value": "HACKED"},
+                                ]
+                            }
+                        ]
+                    },
+                    valid_filter,
+                )
+
+            # 4. Wrong table is blocked
+            with pytest.raises(RtuReadOnlyViolation):
+                await service.updateRowset(
+                    "99.9999.99",
+                    {"item": [{"item": [{"name": "enable", "value": "0"}]}]},
+                    valid_filter,
+                )
+
+            # 5. Incomplete filter (missing equipment_type=6) is blocked
+            with pytest.raises(RtuReadOnlyViolation):
+                await service.updateRowset(
+                    "02.2201.01",
+                    {"item": [{"item": [{"name": "enable", "value": "0"}]}]},
+                    _prepare_soap_filter(
+                        agg_filter(
+                            "and",
+                            [
+                                cond_filter("gateway_id", "=", "11"),
+                                cond_filter("endpoint_number", "=", "73832003444"),
+                            ],
+                        )
+                    ),
+                )
+        finally:
+            client._toggle_guard.disarm()
+
+    assert called_ops == []
+
+
+@pytest.mark.asyncio
+async def test_management_rtu_status_toggle_end_to_end_verification_cascade_and_actions_log(
+    management_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, app = management_client
+    pool = app.state.db.require_pool()
+
+    # Configure synthetic RTU settings in DB
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.block_group_settings WHERE group_id = 'rtu'")
+        for k, v, is_sec in (
+            ("rtu_api_url", "https://rtu.local:8445", False),
+            ("rtu_api_login", "test_rtu_user", False),
+            ("rtu_api_password", "test_rtu_secret", True),
+            ("rtu_verify_ssl", "true", False),
+        ):
+            await conn.execute(
+                """
+                INSERT INTO core.block_group_settings (group_id, setting_key, value, is_secret)
+                VALUES ('rtu', $1, $2, $3)
+                """,
+                k,
+                v,
+                is_sec,
+            )
+
+    def _eq_row(eq_id: int, enabled: bool, name: str, desc: str | None, eq_type: int, ep: str | None):
+        return (
+            eq_id, enabled, name, desc, eq_type, "Оконечное оборудование" if eq_type == 6 else "Шлюз",
+            ep, True, True, 1, "SIP", True, "external", None, None, None, None, None,
+            None, None, None, 4, ep, "pw", None, "2026-10-10 10:00:00",
+        )
+
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(1, True, "GW_CORE", "Шлюз", 1, None),
+            _eq_row(21, True, "PBX_74951234567_MAIN", "Основной клиент", 6, "74951234567"),
+            _eq_row(22, False, "PBX_74951234567_BACKUP", "Резервный клиент", 6, "74951234567"),
+        ],
+    )
+
+    # Seed registration + purchased_numbers row for cascade verification
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO block_rtu.registrations (
+                row_key, gateway_id, phone_number, capacity, description, state, enabled
+            )
+            VALUES ('gw:21', 21, '74951234567', 4, 'Основной клиент', 'Зарегистрирован', TRUE)
+            ON CONFLICT (row_key) DO UPDATE SET enabled = EXCLUDED.enabled
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO block_numbering.purchased_numbers (
+                sort_key, source, full_number, client, local_number
+            )
+            VALUES ('TestSrc|74951234567', 'TestSrc', '74951234567', 'Основной клиент', '123-45-67')
+            ON CONFLICT (sort_key) DO UPDATE SET client = EXCLUDED.client
+            """
+        )
+
+    # Simulated live RTU state
+    rtu_state: dict[int, dict[str, str]] = {
+        21: {
+            "gateway_id": "21",
+            "enable": "1",
+            "equipment_type": "6",
+            "endpoint_number": "74951234567",
+            "gateway_name": "PBX_74951234567_MAIN",
+            "description": "Основной клиент",
+            "ts": "2026-10-10 10:00:00",
+        },
+        22: {
+            "gateway_id": "22",
+            "enable": "0",
+            "equipment_type": "6",
+            "endpoint_number": "74951234567",
+            "gateway_name": "PBX_74951234567_BACKUP",
+            "description": "Резервный клиент",
+            "ts": "2026-10-10 10:00:00",
+        },
+    }
+    soap_trace: list[str] = []
+    simulate_verify_mismatch = {"enabled": False}
+
+    def rtu_mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, content=MOCK_RTU_TOGGLE_WSDL_V2)
+        root = etree.fromstring(request.content)
+        body = root.find("{http://schemas.xmlsoap.org/soap/envelope/}Body")
+        assert body is not None and len(body) > 0
+        op_el = body[0]
+        op_name = etree.QName(op_el).localname
+        soap_trace.append(op_name)
+
+        if op_name == "getObjects":
+            return httpx.Response(
+                200,
+                content=_soap_resp(
+                    "<ns1:getObjectsResponse><return>"
+                    "<item><object_id>02.2201.01</object_id><title>Оборудование</title>"
+                    "<path>Оборудование;Оборудование</path><type>table</type></item>"
+                    "</return></ns1:getObjectsResponse>"
+                ),
+            )
+
+        if op_name == "selectRowset":
+            val_els = [el for el in op_el.iter() if etree.QName(el).localname == "value"]
+            gw_id = int((val_els[0].text or "0").strip())
+            row = rtu_state.get(gw_id)
+            if row is None:
+                return httpx.Response(200, content=_soap_resp("<ns1:selectRowsetResponse><return/></ns1:selectRowsetResponse>"))
+            cells = "".join(f"<item><name>{k}</name><value>{v}</value></item>" for k, v in row.items())
+            return httpx.Response(
+                200,
+                content=_soap_resp(f"<ns1:selectRowsetResponse><return><item>{cells}</item></return></ns1:selectRowsetResponse>"),
+            )
+
+        if op_name == "updateRowset":
+            # Verify strictly single column 'enable'
+            col_names = [el.text for el in op_el.iter() if etree.QName(el).localname == "name"]
+            assert col_names == ["enable"]
+            rowset_el = next(ch for ch in op_el if etree.QName(ch).localname == "p_rowset")
+            new_val = next(el.text for el in rowset_el.iter() if etree.QName(el).localname == "value")
+            flt_el = next(ch for ch in op_el if etree.QName(ch).localname == "p_filter")
+            conds = {}
+            for item_el in flt_el.iter():
+                if etree.QName(item_el).localname == "item":
+                    col_n = next((c.text for c in item_el if etree.QName(c).localname == "column"), None)
+                    val_n = next((c.text for c in item_el if etree.QName(c).localname == "value"), None)
+                    if col_n:
+                        conds[col_n] = val_n
+            gw_id = int(conds["gateway_id"])
+            assert conds["equipment_type"] == "6"
+            assert conds["endpoint_number"] == rtu_state[gw_id]["endpoint_number"]
+            if not simulate_verify_mismatch["enabled"]:
+                rtu_state[gw_id]["enable"] = str(new_val)
+                rtu_state[gw_id]["ts"] = "2026-10-10 12:34:56"
+            return httpx.Response(
+                200,
+                content=_soap_resp("<ns1:updateRowsetResponse><result>1</result></ns1:updateRowsetResponse>"),
+            )
+
+        raise AssertionError(f"Unexpected SOAP op: {op_name}")
+
+    mock_transport = httpx.MockTransport(rtu_mock_handler)
+
+    async def _patched_set_enabled(cfg, **kwargs):
+        kwargs["transport"] = mock_transport
+        return await set_rtu_terminal_equipment_enabled(cfg, **kwargs)
+
+    monkeypatch.setattr(
+        "blocks.management.rtu_toggle_service.set_rtu_terminal_equipment_enabled",
+        _patched_set_enabled,
+    )
+
+    # 1. Gateway (type 1) is rejected with 403 without calling RTU
+    gw_res = await client.post(
+        "/api/management/rtu-numbers/1/status",
+        json={"target_enabled": False, "expected_enabled": True, "confirm_number": "74951234567"},
+    )
+    assert gw_res.status_code == 403
+    assert soap_trace == []
+
+    # 2. Strict Variant B: formatted phone number (+7 (495) 123-45-67) is rejected with 400
+    bad_confirm = await client.post(
+        "/api/management/rtu-numbers/21/status",
+        json={"target_enabled": False, "expected_enabled": True, "confirm_number": "+7 (495) 123-45-67"},
+    )
+    assert bad_confirm.status_code == 400
+    assert soap_trace == []
+
+    # 3. Disable equipment 21 with exact 11 digits -> pre-flight, updateRowset, control selectRowset
+    disable_res = await client.post(
+        "/api/management/rtu-numbers/21/status",
+        json={"target_enabled": False, "expected_enabled": True, "confirm_number": "74951234567"},
+    )
+    assert disable_res.status_code == 200
+    dbody = disable_res.json()
+    assert dbody["verified"] is True
+    assert dbody["enabled"] is False
+    assert dbody["status_before"] == "Активно"
+    assert dbody["status_after"] == "Неактивно"
+    assert soap_trace == ["getObjects", "selectRowset", "updateRowset", "selectRowset"]
+
+    # Local tables updated immediately
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT enabled FROM block_rtu.equipment WHERE id = 21") is False
+        assert await conn.fetchval("SELECT status FROM block_management.rtu_numbers WHERE equipment_id = 21") == "Неактивно"
+        assert await conn.fetchval("SELECT enabled FROM block_rtu.registrations WHERE gateway_id = 21") is False
+
+    # 4. Re-enable equipment 22 -> purchased_numbers.client switches to enabled equipment 22!
+    soap_trace.clear()
+    enable22_res = await client.post(
+        "/api/management/rtu-numbers/22/status",
+        json={"target_enabled": True, "expected_enabled": False, "confirm_number": "74951234567"},
+    )
+    assert enable22_res.status_code == 200
+    assert enable22_res.json()["status_after"] == "Активно"
+    assert soap_trace == ["getObjects", "selectRowset", "updateRowset", "selectRowset"]
+
+    async with pool.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT client FROM block_numbering.purchased_numbers WHERE sort_key = 'TestSrc|74951234567'"
+            )
+            == "Резервный клиент"
+        )
+
+    # 5. Control read mismatch -> returns 502, records error in actions table, keeps actual RTU state in DB
+    soap_trace.clear()
+    simulate_verify_mismatch["enabled"] = True
+    mismatch_res = await client.post(
+        "/api/management/rtu-numbers/22/status",
+        json={"target_enabled": False, "expected_enabled": True, "confirm_number": "74951234567"},
+    )
+    assert mismatch_res.status_code == 502
+    assert soap_trace == ["getObjects", "selectRowset", "updateRowset", "selectRowset"]
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT status FROM block_management.rtu_numbers WHERE equipment_id = 22") == "Активно"
+
+    # 6. Verify all 3 attempts are recorded in "Управление -> Действия" (newest first)
+    actions_rows_res = await client.post(
+        "/api/blocks/management_rtu_actions/rows",
+        json={"filters": {}, "offset": 0, "limit": 20},
+    )
+    assert actions_rows_res.status_code == 200
+    actions_rows = actions_rows_res.json()["rows"]
+    assert len(actions_rows) == 3
+    assert [r["result"] for r in actions_rows] == ["Ошибка", "Выполнено", "Выполнено"]
+    assert [r["action"] for r in actions_rows] == ["Выключение", "Включение", "Выключение"]
+    assert actions_rows[0]["status_after"] == "Активно"
+    assert actions_rows[1]["equipment_id"] == 22
+    assert actions_rows[2]["equipment_id"] == 21
+    assert all(r["full_number"] == "74951234567" for r in actions_rows)
+    assert all(r["actor"] for r in actions_rows)

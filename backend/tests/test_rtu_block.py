@@ -1166,7 +1166,7 @@ async def test_rtu_registrations_meta_query_facets_and_xlsx(rtu_api_client: Asyn
         {
             "column": "enabled",
             "equals": "false",
-            "tone": "muted",
+            "tone": "dark",
         },
         {
             "column": "state",
@@ -1175,11 +1175,11 @@ async def test_rtu_registrations_meta_query_facets_and_xlsx(rtu_api_client: Asyn
         },
     ]
 
-    # Equipment views expose muted highlight for disabled rows (except incoming_groups)
+    # Equipment views expose dark highlight for disabled rows (except incoming_groups)
     for eq_view in ("gateways", "reg_trunks", "noreg_trunks"):
         eq_meta = (await rtu_api_client.get(f"/api/blocks/rtu_equipment/meta?view={eq_view}")).json()
         assert eq_meta["row_highlights"] == [
-            {"column": "enabled", "equals": "false", "tone": "muted"}
+            {"column": "enabled", "equals": "false", "tone": "dark"}
         ]
         eq_rows = (
             await rtu_api_client.post(
