@@ -108,6 +108,7 @@ export interface UseBlockTableResult {
 
 export interface UseBlockTableOptions {
   requestedView?: string | null;
+  skipRowFetches?: boolean;
   onBlockStateHint?: (
     blockId: string,
     syncStatus: SyncStatus,
@@ -178,6 +179,9 @@ export function useBlockTable(
   const customFiltersStateRef = useRef<CustomFilterMap>(EMPTY_CUSTOM_FILTERS);
   const lastSyncedAtRef = useRef<string | null>(null);
   const lastErrorRef = useRef<string | null>(null);
+  const skipRowFetches = Boolean(options?.skipRowFetches);
+  const skipRowFetchesRef = useRef(skipRowFetches);
+  skipRowFetchesRef.current = skipRowFetches;
   const onBlockStateHintRef = useRef(options?.onBlockStateHint);
   const onInvalidViewRef = useRef(options?.onInvalidView);
   onBlockStateHintRef.current = options?.onBlockStateHint;
@@ -340,6 +344,13 @@ export function useBlockTable(
       const currentMeta = metaRef.current;
       if (!blockId || !currentMeta || currentMeta.id !== blockId) return;
       if (requestedView !== null && currentMeta.active_view !== requestedView) return;
+      if (skipRowFetchesRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+        setPendingUpdate(false);
+        pendingUpdateRef.current = false;
+        return;
+      }
 
       activeAbortRef.current?.abort();
       // Always cancel any in-flight loadMore so loadingMore can never stay stuck true after requestSeq increments
@@ -482,10 +493,16 @@ export function useBlockTable(
     const currentMeta = metaRef.current;
     if (!blockId || !currentMeta || currentMeta.id !== blockId) return;
     if (requestedView !== null && currentMeta.active_view !== requestedView) return;
+    if (skipRowFetches) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
     void executeFetch('initial');
   }, [
     blockId,
     requestedView,
+    skipRowFetches,
     metaLoadToken,
     debouncedSearch,
     filters,
@@ -575,6 +592,15 @@ export function useBlockTable(
           onBlockStateHintRef.current?.(blockId, ev.sync_status, effectiveLastSynced, nextLastError);
         }
         if (ev.status_only) return;
+        if (skipRowFetchesRef.current) {
+          if (autoUpdateRef.current && !interactionLockedRef.current && document.visibilityState === 'visible') {
+            setDataVersion((prev) => (typeof ev.version === 'number' ? ev.version : prev + 1));
+          } else {
+            pendingUpdateRef.current = true;
+            setPendingUpdate(true);
+          }
+          return;
+        }
         scheduleAutoRefreshRef.current();
       },
     });

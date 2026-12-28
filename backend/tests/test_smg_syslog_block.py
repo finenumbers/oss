@@ -22,7 +22,11 @@ from blocks.smg_syslog.archive import (
     compress_log_file_sync,
     resolve_archive_file_path,
 )
-from blocks.smg_syslog.config import SMG_SYSLOG_BLOCK_ID, parse_syslog_runtime_settings
+from blocks.smg_syslog.config import (
+    DEFAULT_SYSLOG_DB_RETENTION_DAYS,
+    SMG_SYSLOG_BLOCK_ID,
+    parse_syslog_runtime_settings,
+)
 from blocks.smg_syslog.parser import (
     STREAM_ACCESS,
     STREAM_CONFIG,
@@ -110,7 +114,29 @@ def test_smg_syslog_parser_streams_timezones_and_secret_redaction() -> None:
     assert parsed_cfg.subsystem == "CONFIG"
     assert parsed_cfg.app_tag == "userlog"
 
-    # 5. CP1251 fallback decode & secret helper
+    # 5. `<pa_sip>` auxiliary process trace lines (error `!.` vs continuation `  .`)
+    pa_err_raw = (
+        "<11><pa_sip>2026-12-28 15:16:30.929              ipc.c     thread_1 "
+        "!.PBXIPC: Decode ie 'ka_type'(169) failed (pos 118, len 120)"
+    )
+    parsed_pa_err = parse_syslog_line(pa_err_raw, received_at_utc=recv_utc, source_timezone="UTC")
+    assert parsed_pa_err.stream_type == STREAM_TRACES
+    assert parsed_pa_err.subsystem == "SIP"
+    assert parsed_pa_err.app_tag == "pa_sip"
+    assert parsed_pa_err.severity_label == "ERR"
+    assert parsed_pa_err.event_time == datetime(2026, 12, 28, 15, 16, 30, 929000)
+
+    pa_info_raw = (
+        "<11><pa_sip>2026-12-28 15:16:30.930              ipc.c     thread_1  "
+        ".PBXIPC-SIP. TX. keep-alive-req"
+    )
+    parsed_pa_info = parse_syslog_line(pa_info_raw, received_at_utc=recv_utc, source_timezone="UTC")
+    assert parsed_pa_info.stream_type == STREAM_TRACES
+    assert parsed_pa_info.subsystem == "SIP"
+    assert parsed_pa_info.app_tag == "pa_sip"
+    assert parsed_pa_info.severity_label == "INFO"
+
+    # 6. CP1251 fallback decode & secret helper
     cp1251_bytes = "Тестовое сообщение".encode("cp1251")
     assert decode_syslog_datagram(cp1251_bytes) == "Тестовое сообщение"
     assert redact_syslog_secrets("Server[1]: 198.51.100.20:1812:MyPass") == "Server[1]: 198.51.100.20:1812:***"
@@ -255,20 +281,21 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
                 ],
                 "syslog_enabled": True,
                 "syslog_allowed_ips": "192.0.2.0/24",
-                "syslog_db_retention_days": 90,
+                "syslog_db_retention_days": 7,
             }
         },
     )
     assert save_res.status_code == 200, save_res.text
+    assert DEFAULT_SYSLOG_DB_RETENTION_DAYS == 7
     cfg_check = parse_syslog_runtime_settings(
         {
             "syslog_enabled": "true",
             "syslog_allowed_ips": "192.0.2.0/24",
-            "syslog_db_retention_days": "90",
+            "syslog_db_retention_days": "",
         }
     )
     assert cfg_check.enabled is True
-    assert cfg_check.db_retention_days == 90
+    assert cfg_check.db_retention_days == 7
 
     # 3. Feed synthetic UDP Syslog packets into SmgSyslogRuntime
     runtime = SmgSyslogRuntime(pool, archive_dir=archive_dir, udp_port=5514)
@@ -357,11 +384,13 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert tree_nsk["selected"]["hour"] == 21
     assert tree_nsk["blocks"][0]["interval_label"] == "21:10–21:20"
 
-    # Download active uncompressed `.log` block
+    # Download active uncompressed `.log` block (must mask RADIUS shared secret on disk too!)
     dl_active = await client.get(f"/api/smg-syslog/archives/blocks/{blk['id']}/download")
     assert dl_active.status_code == 200
     assert ".log" in dl_active.headers["content-disposition"]
     assert msk_accept_sid in dl_active.text
+    assert "HiddenSecret99" not in dl_active.text
+    assert "198.51.100.10:1812:***" in dl_active.text
 
     # 5. Rotate expired 10-min slot -> becomes `.log.gz` and downloadable in both `.gz` and `.log`
     rotated = await runtime.rotate_expired_slots(now_utc=t_msk_acc + timedelta(minutes=11))
@@ -375,7 +404,9 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
 
     dl_gz = await client.get(f"/api/smg-syslog/archives/blocks/{blk_gz['id']}/download")
     assert dl_gz.status_code == 200
-    assert gzip.decompress(dl_gz.content).decode("utf-8").count("\n") == len(msk_lines)
+    gz_text = gzip.decompress(dl_gz.content).decode("utf-8")
+    assert gz_text.count("\n") == len(msk_lines)
+    assert "HiddenSecret99" not in gz_text
 
     dl_unpacked = await client.get(
         f"/api/smg-syslog/archives/blocks/{blk_gz['id']}/download",
@@ -383,6 +414,7 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     )
     assert dl_unpacked.status_code == 200
     assert msk_reject_sid in dl_unpacked.text
+    assert "HiddenSecret99" not in dl_unpacked.text
 
     # Download entire hour range
     dl_hour = await client.get(
@@ -531,16 +563,25 @@ async def test_smg_syslog_end_to_end_archives_events_and_antifraud(
     assert ctx_data["line_count"] >= 8
     assert all("HiddenSecret99" not in ln for ln in ctx_data["lines"])
 
-    # 10. Verify 90-day partition retention drops old daily event partitions while keeping archives & AntiFraud intact
-    old_ts = datetime.now(timezone.utc) - timedelta(days=120)
+    # 10. Verify 7-day partition retention & optimized index set (migration 002)
+    old_ts = datetime.now(timezone.utc) - timedelta(days=10)
     async with pool.acquire() as conn:
+        # Bloated GIN trigram & low-cardinality B-tree indexes must be absent after migration 002
+        for dropped_idx in (
+            "block_smg_syslog.idx_smg_syslog_events_message_trgm",
+            "block_smg_syslog.idx_smg_syslog_events_node_stream",
+            "block_smg_syslog.idx_smg_syslog_events_node_subsystem",
+            "block_smg_syslog.idx_smg_syslog_events_node_severity",
+        ):
+            assert await conn.fetchval("SELECT to_regclass($1) IS NULL", dropped_idx) is True
+
         old_part = await conn.fetchval(
             "SELECT block_smg_syslog.ensure_events_partition($1::timestamptz)",
             old_ts,
         )
         assert old_part.startswith("events_")
         dropped = await conn.fetchval(
-            "SELECT block_smg_syslog.drop_expired_events_partitions(90)"
+            "SELECT block_smg_syslog.drop_expired_events_partitions(7)"
         )
         assert int(dropped) >= 1
         assert await conn.fetchval("SELECT to_regclass($1) IS NULL", f"block_smg_syslog.{old_part}") is True
@@ -652,3 +693,61 @@ async def test_smg_syslog_ignores_unconfigured_nodes_even_with_empty_whitelist(
     tree_empty = (await client.get("/api/smg-syslog/archives/tree")).json()
     assert tree_empty["nodes"] == []
     assert tree_empty["blocks"] == []
+
+
+def test_events_scope_where_adds_received_at_partition_pruning_and_seeded_archive_stats(tmp_path: Path) -> None:
+    from blocks.smg_syslog.block import _build_events_scope_where
+
+    params_slot: list[Any] = []
+    clauses_slot = _build_events_scope_where(
+        {"node": "SMG-MSK-01", "slot": "2026-12-28T17:10:00"},
+        lambda v: (params_slot.append(v), f"${len(params_slot)}")[1],
+    )
+    assert any('"received_at" >=' in c for c in clauses_slot)
+    assert any('"received_at" <' in c for c in clauses_slot)
+    assert any('"slot_local_start" =' in c for c in clauses_slot)
+
+    params_month: list[Any] = []
+    clauses_month = _build_events_scope_where(
+        {"node": "__all__", "month": "2026-12"},
+        lambda v: (params_month.append(v), f"${len(params_month)}")[1],
+    )
+    assert any('"received_at" >=' in c for c in clauses_month)
+    assert any('"received_at" <' in c for c in clauses_month)
+    assert any('"event_time" >=' in c for c in clauses_month)
+
+    # Verify seed_existing_slot_stats preserves pre-restart line_count without rescanning
+    slot_dt = datetime(2026, 12, 28, 17, 30, 0)
+    slot_utc = datetime(2026, 12, 28, 14, 30, 0, tzinfo=timezone.utc)
+    mgr1 = TenMinuteArchiveManager(tmp_path)
+    mgr1.write_line(
+        node_key="SMG-MSK-01",
+        source_marker="SMG-MSK-01",
+        source_node_name="Москва",
+        source_address="192.0.2.10",
+        source_timezone="Europe/Moscow",
+        remote_ip="192.0.2.10",
+        slot_local_start=slot_dt,
+        slot_utc_start=slot_utc,
+        received_at=slot_utc,
+        raw_line="<14> first",
+    )
+    mgr1.close_all_for_shutdown()
+
+    mgr2 = TenMinuteArchiveManager(tmp_path)
+    mgr2.seed_existing_slot_stats({("SMG-MSK-01", slot_dt): (42, 4096, slot_utc)})
+    h = mgr2.write_line(
+        node_key="SMG-MSK-01",
+        source_marker="SMG-MSK-01",
+        source_node_name="Москва",
+        source_address="192.0.2.10",
+        source_timezone="Europe/Moscow",
+        remote_ip="192.0.2.10",
+        slot_local_start=slot_dt,
+        slot_utc_start=slot_utc,
+        received_at=slot_utc + timedelta(seconds=5),
+        raw_line="<14> second",
+    )
+    assert h.line_count == 43
+    assert h.raw_bytes >= 4096
+    mgr2.close_all_for_shutdown()

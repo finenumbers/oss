@@ -21,6 +21,7 @@ from app.core.ftp_receiver import ip_matches_networks
 from app.core.settings_store import get_group_settings_raw
 from app.db import BLOCK_UPDATED_CHANNEL, Database
 from blocks.smg_cdr.config import SMG_CDR_GROUP_ID, SmgSourceConfig, parse_smg_sources
+from blocks.smg_cdr.details_service import notify_smg_cdr_details_updated
 from blocks.smg_syslog.archive import (
     ActiveSlotHandle,
     ClosedSlotRecord,
@@ -40,6 +41,7 @@ from blocks.smg_syslog.parser import (
     decode_syslog_datagram,
     map_antifraud_reply_to_cdr_status,
     parse_syslog_line,
+    redact_syslog_secrets,
 )
 
 logger = logging.getLogger("oss.smg_syslog.receiver")
@@ -48,9 +50,10 @@ _FLUSH_INTERVAL_SECONDS = 1.5
 _ROTATE_INTERVAL_SECONDS = 5.0
 _CONFIG_POLL_INTERVAL_SECONDS = 20.0
 _HOUSEKEEPING_INTERVAL_SECONDS = 3600.0
-_NOTIFY_THROTTLE_SECONDS = 10.0
+_NOTIFY_THROTTLE_SECONDS = 30.0
 _MAX_EVENT_QUEUE = 100_000
-_EVENTS_BATCH_SIZE = 2_000
+_EVENTS_BATCH_SIZE = 5_000
+_MAX_EVENT_BATCHES_PER_FLUSH = 10
 
 _EVENT_COPY_COLUMNS: tuple[str, ...] = (
     "received_at",
@@ -116,6 +119,7 @@ class SmgSyslogRuntime:
         self._last_packet_at: datetime | None = None
         self._last_notify_mono: float = 0.0
         self._pending_notify: bool = False
+        self._force_notify: bool = False
 
     def health_snapshot(self) -> dict[str, Any]:
         return {
@@ -200,7 +204,7 @@ class SmgSyslogRuntime:
                 received_at_utc=now_utc,
                 source_timezone=source_timezone,
             )
-            # 1. Always write 100% verbatim line to active 10-min disk archive
+            # 1. Write verbatim line (with RADIUS shared secret masked) to active 10-min disk archive
             try:
                 self._archive.write_line(
                     node_key=node_key,
@@ -212,7 +216,7 @@ class SmgSyslogRuntime:
                     slot_local_start=parsed.slot_local_start,
                     slot_utc_start=parsed.slot_utc_start,
                     received_at=now_utc,
-                    raw_line=parsed.raw_line,
+                    raw_line=redact_syslog_secrets(parsed.raw_line),
                 )
             except OSError:
                 logger.exception("Failed to append Syslog line to archive for node=%s", node_key)
@@ -397,50 +401,59 @@ class SmgSyslogRuntime:
             )
 
     async def _flush_events_db(self) -> int:
-        if not self._event_queue:
-            return 0
-        batch: list[tuple[Any, ...]] = []
-        while self._event_queue and len(batch) < _EVENTS_BATCH_SIZE:
-            batch.append(self._event_queue.popleft())
-        if not batch:
-            return 0
+        total_flushed = 0
+        for batch_idx in range(_MAX_EVENT_BATCHES_PER_FLUSH):
+            if not self._event_queue:
+                break
+            batch: list[tuple[Any, ...]] = []
+            while self._event_queue and len(batch) < _EVENTS_BATCH_SIZE:
+                batch.append(self._event_queue.popleft())
+            if not batch:
+                break
 
-        try:
-            # Ensure daily partitions exist before bulk COPY
-            needed_days: dict[str, datetime] = {}
-            for row in batch:
-                ts: datetime = row[0]
-                day_key = ts.astimezone(timezone.utc).strftime("%Y-%m-%d")
-                if day_key not in self._ensured_event_days:
-                    needed_days[day_key] = ts
+            try:
+                # Ensure daily partitions exist before bulk COPY
+                needed_days: dict[str, datetime] = {}
+                for row in batch:
+                    ts: datetime = row[0]
+                    day_key = ts.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                    if day_key not in self._ensured_event_days:
+                        needed_days[day_key] = ts
 
-            async with self._pool.acquire() as conn:
-                for day_key, sample_ts in needed_days.items():
-                    await conn.execute(
-                        "SELECT block_smg_syslog.ensure_events_partition($1::timestamptz)",
-                        sample_ts,
+                async with self._pool.acquire() as conn:
+                    for day_key, sample_ts in needed_days.items():
+                        await conn.execute(
+                            "SELECT block_smg_syslog.ensure_events_partition($1::timestamptz)",
+                            sample_ts,
+                        )
+                        self._ensured_event_days.add(day_key)
+
+                    await conn.copy_records_to_table(
+                        "events",
+                        schema_name="block_smg_syslog",
+                        records=batch,
+                        columns=_EVENT_COPY_COLUMNS,
                     )
-                    self._ensured_event_days.add(day_key)
-
-                await conn.copy_records_to_table(
-                    "events",
-                    schema_name="block_smg_syslog",
-                    records=batch,
-                    columns=_EVENT_COPY_COLUMNS,
-                )
-            return len(batch)
-        except Exception:
-            self._db_errors += 1
-            # Re-queue batch at front if capacity permits so transient DB restarts don't drop events
-            if len(self._event_queue) + len(batch) <= _MAX_EVENT_QUEUE:
-                for item in reversed(batch):
-                    self._event_queue.appendleft(item)
-            logger.exception("Failed to flush %d Syslog event(s) to PostgreSQL", len(batch))
-            return 0
+                total_flushed += len(batch)
+                if len(batch) < _EVENTS_BATCH_SIZE:
+                    break
+                if batch_idx + 1 < _MAX_EVENT_BATCHES_PER_FLUSH and self._event_queue:
+                    # Yield to the event loop between batches so UDP datagrams keep draining
+                    await asyncio.sleep(0)
+            except Exception:
+                self._db_errors += 1
+                # Re-queue batch at front if capacity permits so transient DB restarts don't drop events
+                if len(self._event_queue) + len(batch) <= _MAX_EVENT_QUEUE:
+                    for item in reversed(batch):
+                        self._event_queue.appendleft(item)
+                logger.exception("Failed to flush %d Syslog event(s) to PostgreSQL", len(batch))
+                break
+        return total_flushed
 
     async def _persist_antifraud_transactions(self, txs: list[AntiFraudTransaction]) -> int:
         if not txs:
             return 0
+        cdr_updated = 0
         async with self._pool.acquire() as conn:
             async with conn.transaction():
                 sid_status_updates: list[tuple[str, str]] = []
@@ -519,6 +532,7 @@ class SmgSyslogRuntime:
                             sid_status_updates.append((tx.acct_session_id, cdr_label))
 
                 # Opportunistically backfill any already-loaded CDR details rows waiting on late Syslog
+                # Bounded by `call_time` so PostgreSQL prunes monthly partitions of `cdr_details`.
                 if sid_status_updates:
                     has_details = await conn.fetchval(
                         "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
@@ -526,7 +540,9 @@ class SmgSyslogRuntime:
                     if has_details:
                         sids = [s for s, _ in sid_status_updates]
                         labels = [lbl for _, lbl in sid_status_updates]
-                        await conn.execute(
+                        min_call_dt = min(tx.event_time for tx in txs) - timedelta(days=2)
+                        max_call_dt = max(tx.event_time for tx in txs) + timedelta(days=2)
+                        upd_tag: str = await conn.execute(
                             """
                             UPDATE block_smg_cdr.cdr_details d
                             SET antifraud_status = u.status_label
@@ -535,12 +551,25 @@ class SmgSyslogRuntime:
                                 FROM unnest($1::text[], $2::text[]) AS t(sid, status_label)
                                 ORDER BY sid, CASE status_label WHEN 'Reject' THEN 1 WHEN 'Accept' THEN 2 WHEN 'Timeout' THEN 3 ELSE 4 END
                             ) u
-                            WHERE d.radius_acct_session_id = u.sid
+                            WHERE d.call_time >= $3
+                              AND d.call_time <= $4
+                              AND d.radius_acct_session_id = u.sid
                               AND (d.antifraud_status = 'Нет' OR (u.status_label = 'Reject' AND d.antifraud_status <> 'Reject'))
                             """,
                             sids,
                             labels,
+                            min_call_dt,
+                            max_call_dt,
                         )
+                        try:
+                            cdr_updated = int(upd_tag.split()[-1])
+                        except (IndexError, ValueError):
+                            cdr_updated = 0
+        if cdr_updated > 0:
+            try:
+                await notify_smg_cdr_details_updated(self._pool)
+            except Exception:
+                logger.debug("Non-fatal error notifying smg_cdr_details after late AntiFraud backfill", exc_info=True)
         return len(txs)
 
     async def flush_once(self, *, force_antifraud: bool = False) -> dict[str, int]:
@@ -566,8 +595,11 @@ class SmgSyslogRuntime:
                 logger.exception("Failed to persist %d AntiFraud transaction(s)", len(ready_af))
 
         now_mono = time.monotonic()
-        if self._pending_notify and (now_mono - self._last_notify_mono) >= _NOTIFY_THROTTLE_SECONDS:
+        if self._force_notify or (
+            self._pending_notify and (now_mono - self._last_notify_mono) >= _NOTIFY_THROTTLE_SECONDS
+        ):
             self._pending_notify = False
+            self._force_notify = False
             self._last_notify_mono = now_mono
             await self._notify_syslog_block_updated()
 
@@ -597,10 +629,11 @@ class SmgSyslogRuntime:
                 logger.exception("Failed to archive expired Syslog slot %s", handle.rel_path)
         if rotated:
             self._pending_notify = True
+            self._force_notify = True
         return rotated
 
     async def recover_unclosed_past_slots(self) -> int:
-        """On startup, compress any past active `.log` archive blocks left open before restart."""
+        """On startup, compress past active `.log` blocks and seed stats for current open active slots."""
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=10, seconds=5)
         try:
             async with self._pool.acquire() as conn:
@@ -609,6 +642,27 @@ class SmgSyslogRuntime:
                 )
                 if not has_table:
                     return 0
+                current_rows = await conn.fetch(
+                    """
+                    SELECT node_key, slot_local_start, line_count, raw_bytes, first_received_at
+                    FROM block_smg_syslog.archive_blocks
+                    WHERE is_active = TRUE
+                      AND is_compressed = FALSE
+                      AND slot_utc_start > $1
+                    """,
+                    cutoff,
+                )
+                if current_rows:
+                    self._archive.seed_existing_slot_stats(
+                        {
+                            (str(r["node_key"]), r["slot_local_start"]): (
+                                int(r["line_count"] or 0),
+                                int(r["raw_bytes"] or 0),
+                                r["first_received_at"],
+                            )
+                            for r in current_rows
+                        }
+                    )
                 rows = await conn.fetch(
                     """
                     SELECT

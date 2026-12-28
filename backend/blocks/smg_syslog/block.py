@@ -207,12 +207,20 @@ def _build_events_scope_where(custom_filters: dict[str, Any], add_param: Any) ->
 
     if slot_dt is not None:
         p_slot = add_param(slot_dt)
+        p_recv_start = add_param((slot_dt - timedelta(days=1)).replace(tzinfo=timezone.utc))
+        p_recv_end = add_param((slot_dt + timedelta(days=1, minutes=10)).replace(tzinfo=timezone.utc))
+        clauses.append(f'"received_at" >= {p_recv_start}')
+        clauses.append(f'"received_at" < {p_recv_end}')
         clauses.append(f'"slot_local_start" = {p_slot}')
     else:
         year, month, _key = parse_month_key(custom_filters.get(MONTH_CONTROL_ID))
         start, end = month_bounds_naive_utc(year, month)
+        p_recv_start = add_param((start - timedelta(days=1)).replace(tzinfo=timezone.utc))
+        p_recv_end = add_param((end + timedelta(days=1)).replace(tzinfo=timezone.utc))
         p_start = add_param(start)
         p_end = add_param(end)
+        clauses.append(f'"received_at" >= {p_recv_start}')
+        clauses.append(f'"received_at" < {p_recv_end}')
         clauses.append(f'"event_time" >= {p_start}')
         clauses.append(f'"event_time" < {p_end}')
 
@@ -300,7 +308,7 @@ SMG_SYSLOG_BLOCK = BlockDefinition(
     order=30,
     description=(
         "Приём, бессрочное архивирование (10-минутные блоки .log / .log.gz в локальном времени каждого SMG) "
-        "и индексированный анализ (90 дней) Syslog-данных цифровых шлюзов Eltex SMG-1016M (UDP 5514)."
+        "и индексированный анализ (по умолчанию 7 дней) Syslog-данных цифровых шлюзов Eltex SMG-1016M (UDP 5514)."
     ),
     schema_name="block_smg_syslog",
     table_name="archive_blocks_view",
@@ -330,14 +338,14 @@ SMG_SYSLOG_BLOCK = BlockDefinition(
         ),
         BlockViewSpec(
             id=VIEW_KEY_EVENTS,
-            label="События (индекс 90 дн.)",
+            label="События (индекс 7 дн.)",
             table_name="events_view",
             columns=SMG_SYSLOG_EVENTS_COLUMNS,
             pk_column="id",
             default_sort_column="event_time",
             default_sort_dir="desc",
             description=(
-                "Индексированные события Syslog за последние 90 дней по всем 3 потокам SMG-1016M "
+                "Индексированные события Syslog за последние 7 дней (срок настраивается) по всем 3 потокам SMG-1016M "
                 "(Трассировки, Конфигурация, Доступ) с фильтрацией и поиском."
             ),
             row_highlights=SMG_SYSLOG_EVENTS_HIGHLIGHTS,

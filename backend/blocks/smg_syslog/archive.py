@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator, Mapping
 
 logger = logging.getLogger("oss.smg_syslog.archive")
 
@@ -223,6 +223,14 @@ class TenMinuteArchiveManager:
         self._root.mkdir(parents=True, exist_ok=True)
         self._grace_seconds = max(0.0, float(grace_seconds))
         self._active: dict[tuple[str, datetime], ActiveSlotHandle] = {}
+        self._seeded_stats: dict[tuple[str, datetime], tuple[int, int, datetime]] = {}
+
+    def seed_existing_slot_stats(
+        self,
+        stats: Mapping[tuple[str, datetime], tuple[int, int, datetime]],
+    ) -> None:
+        """Pre-load `(line_count, raw_bytes, first_received_at)` for open active slots from DB on startup."""
+        self._seeded_stats.update(stats)
 
     @property
     def root(self) -> Path:
@@ -255,8 +263,18 @@ class TenMinuteArchiveManager:
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             existing_lines = 0
             existing_bytes = 0
+            first_recv = received_at
             if abs_path.is_file():
-                existing_lines, existing_bytes = count_file_lines_and_bytes_sync(abs_path)
+                seeded = self._seeded_stats.pop(key, None)
+                disk_size = abs_path.stat().st_size
+                if seeded is not None:
+                    existing_lines = seeded[0]
+                    existing_bytes = max(seeded[1], disk_size)
+                    first_recv = min(seeded[2], received_at)
+                else:
+                    existing_bytes = disk_size
+                    if disk_size <= 262_144:
+                        existing_lines, existing_bytes = count_file_lines_and_bytes_sync(abs_path)
             fh = abs_path.open("ab", buffering=65536)
             handle = ActiveSlotHandle(
                 node_key=node_key,
@@ -272,7 +290,7 @@ class TenMinuteArchiveManager:
                 fh=fh,
                 line_count=existing_lines,
                 raw_bytes=existing_bytes,
-                first_received_at=received_at,
+                first_received_at=first_recv,
                 last_received_at=received_at,
                 dirty=True,
             )

@@ -68,6 +68,17 @@ _SMG_TRACE_RE = re.compile(
     r"(?P<msg>.*)$"
 )
 
+# Eltex SMG-1016M auxiliary process traces (e.g. `<pa_sip>2026-12-28 15:16:30.929 ipc.c thread_1 ...`):
+_SMG_ISO_PROC_RE = re.compile(
+    r"^<(?P<app>[A-Za-z0-9_.-]+)>\s*"
+    r"(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})\s+"
+    r"(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})(?:\.(?P<us>\d{1,6}))?\s+"
+    r"(?P<msg>.*)$"
+)
+
+_PA_ERR_MARKER_RE = re.compile(r"\s!\.")
+_PA_INFO_MARKER_RE = re.compile(r"\s{2}\.")
+
 # BSD RFC 3164 stream (authlog / userlog / OS daemons):
 # `Dec 28 17:10:04 webspp[26439]: SEC: User ...`
 _RFC3164_RE = re.compile(
@@ -241,7 +252,11 @@ def _classify_stream_and_subsystem(
             return STREAM_ACCESS, "WEB"
         return STREAM_ACCESS, "AUTH"
 
-    if is_smg_trace or app_low.startswith("smg"):
+    if is_smg_trace or app_low.startswith(("smg", "pa_")):
+        if app_low.startswith("pa_sip") or "pbxipc-sip" in msg_low or "pbxipc:" in msg_low:
+            return STREAM_TRACES, "SIP"
+        if app_low.startswith(("pa_rtp", "pa_media")):
+            return STREAM_TRACES, "MEDIA"
         if (
             "radius" in msg_low
             or "antifraud" in msg_low
@@ -360,23 +375,47 @@ def parse_syslog_line(
             call_ctx = m_smg.group("ctx").upper()
         message = m_smg.group("msg")
     else:
-        m_bsd = _RFC3164_NOHOST_RE.match(rest) or _RFC3164_RE.match(rest)
-        if m_bsd:
-            mon = _MONTH_ABBR.get(m_bsd.group("mon").lower())
-            if mon is not None:
-                try:
-                    event_time = _resolve_local_month_day_time(
-                        recv_local_naive,
-                        mon,
-                        int(m_bsd.group("day")),
-                        int(m_bsd.group("h")),
-                        int(m_bsd.group("m")),
-                        int(m_bsd.group("s")),
-                    )
-                except ValueError:
-                    event_time = recv_local_naive
-            app_tag = m_bsd.group("tag")
-            message = m_bsd.group("msg")
+        m_iso = _SMG_ISO_PROC_RE.match(rest)
+        if m_iso:
+            is_smg_trace = True
+            app_tag = m_iso.group("app")
+            us_raw = m_iso.group("us") or "0"
+            us = int(us_raw.ljust(6, "0")[:6])
+            try:
+                event_time = datetime(
+                    int(m_iso.group("y")),
+                    int(m_iso.group("mo")),
+                    int(m_iso.group("d")),
+                    int(m_iso.group("h")),
+                    int(m_iso.group("m")),
+                    int(m_iso.group("s")),
+                    us,
+                )
+            except ValueError:
+                event_time = recv_local_naive
+            message = m_iso.group("msg")
+            if _PA_ERR_MARKER_RE.search(message):
+                severity, severity_label = 3, "ERR"
+            elif _PA_INFO_MARKER_RE.search(message):
+                severity, severity_label = 6, "INFO"
+        else:
+            m_bsd = _RFC3164_NOHOST_RE.match(rest) or _RFC3164_RE.match(rest)
+            if m_bsd:
+                mon = _MONTH_ABBR.get(m_bsd.group("mon").lower())
+                if mon is not None:
+                    try:
+                        event_time = _resolve_local_month_day_time(
+                            recv_local_naive,
+                            mon,
+                            int(m_bsd.group("day")),
+                            int(m_bsd.group("h")),
+                            int(m_bsd.group("m")),
+                            int(m_bsd.group("s")),
+                        )
+                    except ValueError:
+                        event_time = recv_local_naive
+                app_tag = m_bsd.group("tag")
+                message = m_bsd.group("msg")
 
     stream_type, subsystem = _classify_stream_and_subsystem(
         facility=facility,

@@ -370,8 +370,10 @@ export const App: React.FC = () => {
   );
 
   const effectiveBlockId = authPhase === 'authenticated' ? activeBlockId : null;
+  const skipTableRowFetches = effectiveBlockId === 'smg_syslog' && activeViewId !== 'events';
   const table = useBlockTable(effectiveBlockId, {
     requestedView: activeViewId,
+    skipRowFetches: skipTableRowFetches,
     onBlockStateHint: handleBlockStateHint,
     onInvalidView: handleInvalidView,
   });

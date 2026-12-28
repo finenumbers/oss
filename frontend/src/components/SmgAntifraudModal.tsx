@@ -290,7 +290,7 @@ export const SmgAntifraudModal: React.FC<SmgAntifraudModalProps> = ({ target, on
                           <span>Время SMG: {tx.event_time ? formatIsoDateTimeToRu(tx.event_time) : '—'}</span>
                           <span>Контекст: {tx.call_ctx ? `[${tx.call_ctx}]` : '—'}</span>
                           <span>Порт: {tx.port_name ?? '—'}</span>
-                          <span>УВр сервер: {tx.radius_server ?? '—'}</span>
+                          <span>RADIUS-сервер: {tx.radius_server ?? '—'}</span>
                           {tx.reply_message && (
                             <span className="oss-af-highlight-err">Reply-Message: {tx.reply_message}</span>
                           )}
