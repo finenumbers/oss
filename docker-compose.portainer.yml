@@ -87,9 +87,10 @@ services:
     container_name: finenumbers-oss-spool-init
     user: "0:0"
     restart: "no"
-    command: ["sh", "-c", "mkdir -p /var/lib/oss/cdr_spool && chown -R 10001:10001 /var/lib/oss/cdr_spool"]
+    command: ["sh", "-c", "mkdir -p /var/lib/oss/cdr_spool /var/lib/oss/syslog_archive && chown -R 10001:10001 /var/lib/oss/cdr_spool /var/lib/oss/syslog_archive"]
     volumes:
       - oss_cdr_spool:/var/lib/oss/cdr_spool
+      - oss_syslog_archive:/var/lib/oss/syslog_archive
     deploy:
       resources:
         limits:
@@ -140,9 +141,17 @@ services:
       OSS_FTP_PASV_MIN: ${OSS_FTP_PASV_MIN:-30000}
       OSS_FTP_PASV_MAX: ${OSS_FTP_PASV_MAX:-30019}
       OSS_FTP_PUBLIC_HOST: ${OSS_FTP_PUBLIC_HOST:-}
+      OSS_SYSLOG_INTERNAL_HOST: syslog
+      OSS_SYSLOG_PORT: ${OSS_SYSLOG_PORT:-5514}
+      OSS_SYSLOG_HEALTH_PORT: ${OSS_SYSLOG_HEALTH_PORT:-8091}
+      OSS_SYSLOG_ARCHIVE_DIR: /var/lib/oss/syslog_archive
+    volumes:
+      - oss_syslog_archive:/var/lib/oss/syslog_archive:ro
     depends_on:
       db:
         condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
       interval: 10s
@@ -184,8 +193,10 @@ services:
       OSS_GEOIP_LOCAL_DIR: ${OSS_GEOIP_LOCAL_DIR:-}
       OSS_SETTINGS_ENCRYPTION_KEY: ${OSS_SETTINGS_ENCRYPTION_KEY:-}
       OSS_FTP_SPOOL_DIR: /var/lib/oss/cdr_spool
+      OSS_SYSLOG_ARCHIVE_DIR: /var/lib/oss/syslog_archive
     volumes:
       - oss_cdr_spool:/var/lib/oss/cdr_spool
+      - oss_syslog_archive:/var/lib/oss/syslog_archive
     depends_on:
       db:
         condition: service_healthy
@@ -263,6 +274,55 @@ services:
     networks:
       - oss_internal
 
+  syslog:
+    image: ghcr.io/finenumbers/oss-backend:${OSS_IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: finenumbers-oss-syslog
+    command: ["python", "-m", "blocks.smg_syslog.receiver"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-oss}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Portainer stack env}@db:5432/${POSTGRES_DB:-finenumbers_oss}
+      OSS_LOG_LEVEL: ${OSS_LOG_LEVEL:-INFO}
+      OSS_SETTINGS_ENCRYPTION_KEY: ${OSS_SETTINGS_ENCRYPTION_KEY:-}
+      OSS_SYSLOG_BIND_HOST: 0.0.0.0
+      OSS_SYSLOG_PORT: ${OSS_SYSLOG_PORT:-5514}
+      OSS_SYSLOG_HEALTH_PORT: ${OSS_SYSLOG_HEALTH_PORT:-8091}
+      OSS_SYSLOG_ARCHIVE_DIR: /var/lib/oss/syslog_archive
+      OSS_SYSLOG_RECV_BUFFER_BYTES: ${OSS_SYSLOG_RECV_BUFFER_BYTES:-33554432}
+    ports:
+      - "${OSS_SYSLOG_PORT:-5514}:${OSS_SYSLOG_PORT:-5514}/udp"
+    volumes:
+      - oss_syslog_archive:/var/lib/oss/syslog_archive
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      spool-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f\"http://127.0.0.1:{os.environ.get('OSS_SYSLOG_HEALTH_PORT', '8091')}/healthz\", timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "${OSS_SYSLOG_CPUS:-0.5}"
+          memory: "${OSS_SYSLOG_MEMORY:-384m}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - oss_internal
+
   web:
     image: ghcr.io/finenumbers/oss-web:${OSS_IMAGE_TAG:-latest}
     pull_policy: always
@@ -301,6 +361,8 @@ volumes:
     name: oss_pg_data
   oss_cdr_spool:
     name: oss_cdr_spool
+  oss_syslog_archive:
+    name: oss_syslog_archive
 
 networks:
   oss_internal:

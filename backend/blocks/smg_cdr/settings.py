@@ -14,10 +14,17 @@ from blocks.smg_cdr.config import (
     sync_smg_sources_after_save,
     validate_smg_group_settings,
 )
+from blocks.smg_syslog.config import (
+    DEFAULT_SYSLOG_DB_RETENTION_DAYS,
+    MAX_SYSLOG_DB_RETENTION_DAYS,
+    MIN_SYSLOG_DB_RETENTION_DAYS,
+    check_smg_syslog_receiver_connection,
+)
 
 _SOURCES_SECTION = "Источники SMG-1016M (Узлы связи)"
 _FTP_SECTION = "Приём CDR-файлов по FTP (сервер)"
 _CSV_SECTION = "Параметры разбора CDR-файлов (CSV)"
+_SYSLOG_SECTION = "Приём Syslog-данных (UDP-сервер)"
 
 SMG_CDR_SETTINGS = GroupSettingsSpec(
     group_id=SMG_CDR_GROUP_ID,
@@ -216,6 +223,53 @@ SMG_CDR_SETTINGS = GroupSettingsSpec(
             ),
             section=_CSV_SECTION,
         ),
+        SettingFieldSpec(
+            key="syslog_enabled",
+            label="Включить приём Syslog (UDP)",
+            type="boolean",
+            default=False,
+            description=(
+                "Активирует приём всех трёх потоков Syslog (Трассировки, История конфигурации, Доступ) "
+                "от шлюзов Eltex SMG-1016M на единый UDP-порт 5514. Принимаются данные строго от шлюзов, "
+                "добавленных в список «Шлюзы SMG-1016M» (по совпадению IP-адреса); все пакеты с "
+                "недобавленных адресов полностью игнорируются и не сохраняются."
+            ),
+            section=_SYSLOG_SECTION,
+            section_description=(
+                "Параметры встроенного UDP Syslog-приёмника (порт 5514/udp, буфер 32 МБ). "
+                "Входящие данные сохраняются в полном объёме в 10-минутные блоки (.log для текущего блока, "
+                ".log.gz для закрытых, хранение бессрочно), а также индексируются в БД для анализа "
+                "и извлечения АнтиФрод RADIUS-данных для раздела «Детализация»."
+            ),
+            layout="checkbox_inline",
+        ),
+        SettingFieldSpec(
+            key="syslog_allowed_ips",
+            label="Разрешённые IP / CIDR для Syslog",
+            type="text",
+            placeholder="Например: 192.0.2.10, 198.51.100.20/32",
+            description=(
+                "Дополнительный белый список IP-адресов или подсетей через запятую. "
+                "Даже если поле пустое, приёмник обрабатывает данные ТОЛЬКО с IP-адресов шлюзов, "
+                "добавленных в список «Шлюзы SMG-1016M»; пакеты с любых остальных IP полностью "
+                "игнорируются и не сохраняются."
+            ),
+            section=_SYSLOG_SECTION,
+        ),
+        SettingFieldSpec(
+            key="syslog_db_retention_days",
+            label="Срок хранения индекса Syslog в БД (дней)",
+            type="number",
+            default=DEFAULT_SYSLOG_DB_RETENTION_DAYS,
+            min_value=MIN_SYSLOG_DB_RETENTION_DAYS,
+            max_value=MAX_SYSLOG_DB_RETENTION_DAYS,
+            step=1,
+            description=(
+                "Сколько дней хранить проиндексированные события Syslog в таблице БД (по умолчанию 90 дней). "
+                "Сжатые 10-минутные архивы на диске и структурированные данные Антифрода хранятся бессрочно."
+            ),
+            section=_SYSLOG_SECTION,
+        ),
     ),
     connection_tests=(
         ConnectionTestSpec(
@@ -226,6 +280,16 @@ SMG_CDR_SETTINGS = GroupSettingsSpec(
             description=(
                 "Подключается к встроенному FTP-серверу на порту 2233 с учётными данными SMG "
                 "и проверяет пассивный режим (PASV) и доступность каталога выгрузки."
+            ),
+        ),
+        ConnectionTestSpec(
+            id="smg_syslog_selfcheck",
+            section=_SYSLOG_SECTION,
+            handler=check_smg_syslog_receiver_connection,
+            label="Проверить Syslog-приёмник",
+            description=(
+                "Проверяет статус контейнера finenumbers-oss-syslog, активность UDP-сокета "
+                "на порту 5514, размер приёмного буфера и статистику принятых пакетов."
             ),
         ),
     ),

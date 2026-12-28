@@ -20,6 +20,10 @@ from blocks.rtu_cdr.ftp_config import (
     parse_ftp_runtime_settings,
 )
 from blocks.smg_cdr.scope import VIEW_KEY_FILES, rebuild_monthly_node_stats
+from blocks.smg_syslog.config import (
+    SMG_SYSLOG_BLOCK_ID,
+    parse_syslog_runtime_settings,
+)
 
 SMG_CDR_GROUP_ID = "smg_cdr"
 SMG_CDR_DETAILS_BLOCK_ID = "smg_cdr_details"
@@ -145,6 +149,9 @@ async def validate_smg_group_settings(
                         raise SettingsValidationError(
                             f"В источнике SMG #{idx} указан неизвестный часовой пояс: {tz_name!r}."
                         ) from exc
+
+    # Validate Syslog settings (IP whitelist & DB retention days)
+    parse_syslog_runtime_settings(final_settings)
 
 
 async def sync_smg_sources_table_in_tx(
@@ -278,7 +285,7 @@ async def sync_smg_sources_after_save(
     )
     if has_state:
         now = datetime.now(timezone.utc)
-        for target_block_id in (SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID):
+        for target_block_id in (SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID, SMG_SYSLOG_BLOCK_ID):
             state_row = await conn.fetchrow(
                 """
                 INSERT INTO core.block_state (

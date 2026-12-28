@@ -20,6 +20,8 @@ import {
   type RtuStatusToggleTarget,
 } from './components/RtuStatusToggleModal';
 import { Sidebar } from './components/Sidebar';
+import { SmgAntifraudModal, type SmgAntifraudTarget } from './components/SmgAntifraudModal';
+import { SmgSyslogArchivesView } from './components/SmgSyslogArchivesView';
 import { Toolbar } from './components/Toolbar';
 import { useBlockTable } from './state/useBlockTable';
 import { formatBlockHash, parseLocationHash } from './utils/urlHash';
@@ -37,6 +39,9 @@ export const App: React.FC = () => {
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [rtuToggleTarget, setRtuToggleTarget] = useState<RtuStatusToggleTarget | null>(null);
+  const [antifraudTarget, setAntifraudTarget] = useState<SmgAntifraudTarget | null>(null);
+  const [syslogArchiveRefreshNonce, setSyslogArchiveRefreshNonce] = useState(0);
+  const pendingSyslogEventScopeRef = useRef<{ nodeKey: string; slotLocalStart: string } | null>(null);
   const [popoverLocked, setPopoverLocked] = useState(false);
 
   const [blocks, setBlocks] = useState<BlockSummary[]>([]);
@@ -63,6 +68,7 @@ export const App: React.FC = () => {
     setPasswordModalOpen(false);
     setImportModalOpen(false);
     setRtuToggleTarget(null);
+    setAntifraudTarget(null);
     setSettingsModalGroupId(null);
     setActiveBlockId(null);
     setActiveViewId(null);
@@ -298,6 +304,7 @@ export const App: React.FC = () => {
     setSettingsModalGroupId(null);
     setImportModalOpen(false);
     setRtuToggleTarget(null);
+    setAntifraudTarget(null);
     setActiveBlockId(id);
     setActiveViewId(null);
     const nextHash = formatBlockHash(id);
@@ -388,11 +395,62 @@ export const App: React.FC = () => {
   const customNode = table.customFilters.node;
 
   useEffect(() => {
-    setInteractionLocked(popoverLocked || rtuToggleTarget !== null);
-  }, [popoverLocked, rtuToggleTarget, setInteractionLocked]);
+    setInteractionLocked(popoverLocked || rtuToggleTarget !== null || antifraudTarget !== null);
+  }, [popoverLocked, rtuToggleTarget, antifraudTarget, setInteractionLocked]);
+
+  // Apply pending 10-min archive block -> events view filter once events view metadata loads
+  useEffect(() => {
+    const pending = pendingSyslogEventScopeRef.current;
+    if (!pending) return;
+    if (table.meta?.id !== 'smg_syslog' || table.meta?.active_view !== 'events') return;
+    pendingSyslogEventScopeRef.current = null;
+    table.setCustomFilter('node', pending.nodeKey);
+    table.setCustomFilter('month', pending.slotLocalStart.slice(0, 7));
+    table.setCustomFilter('slot', pending.slotLocalStart);
+  }, [table.meta?.id, table.meta?.active_view, table.setCustomFilter]);
+
+  const handleOpenSyslogBlockEvents = useCallback(
+    (nodeKey: string, slotLocalStart: string) => {
+      pendingSyslogEventScopeRef.current = { nodeKey, slotLocalStart };
+      handleChangeView('events');
+    },
+    [handleChangeView],
+  );
+
+  const handleManualRefresh = useCallback(() => {
+    if (activeBlockId === 'smg_syslog' && table.meta?.active_view === 'archives') {
+      setSyslogArchiveRefreshNonce((n) => n + 1);
+    }
+    manualRefresh();
+  }, [activeBlockId, table.meta?.active_view, manualRefresh]);
+
+  const handleCustomFilterChange = useCallback(
+    (controlId: string, value: string) => {
+      if (activeBlockId === 'smg_syslog' && (controlId === 'month' || controlId === 'node') && table.customFilters.slot) {
+        table.setCustomFilter('slot', '');
+      }
+      table.setCustomFilter(controlId, value);
+    },
+    [activeBlockId, table.customFilters.slot, table.setCustomFilter],
+  );
 
   const handleCellAction = useCallback(
     (actionId: string, row: RowRecord, _col: ColumnSpec) => {
+      if (actionId === 'open_smg_antifraud') {
+        const rawId = row.id;
+        const detailId = typeof rawId === 'number' ? rawId : Number(rawId);
+        if (!Number.isInteger(detailId) || detailId <= 0) return;
+        const callDate = typeof row.call_date === 'string' ? row.call_date.trim() : '';
+        const callHms = typeof row.call_hms === 'string' ? row.call_hms.trim() : '';
+        const callTime = callDate && callHms ? `${callDate}T${callHms}` : null;
+        setAntifraudTarget({
+          detailId,
+          callTime,
+          aNumber: typeof row.a_number === 'string' ? row.a_number : null,
+          bNumber: typeof row.b_number === 'string' ? row.b_number : null,
+        });
+        return;
+      }
       if (actionId !== 'toggle_rtu_status') return;
       const rawEqId = row.equipment_id;
       const eqId = typeof rawEqId === 'number' ? rawEqId : Number(rawEqId);
@@ -495,7 +553,16 @@ export const App: React.FC = () => {
         ) : table.meta && table.meta.id === activeBlockId ? (
           <>
             <Toolbar
-              meta={table.meta}
+              meta={
+                table.meta.id === 'smg_syslog' && table.meta.active_view === 'archives'
+                  ? {
+                      ...table.meta,
+                      toolbar_controls: [],
+                      global_search_enabled: false,
+                      export_xlsx_enabled: false,
+                    }
+                  : table.meta
+              }
               globalSearch={table.globalSearch}
               filters={table.filters}
               customFilters={table.customFilters}
@@ -514,10 +581,10 @@ export const App: React.FC = () => {
               runningActionId={table.runningActionId}
               exportingXlsx={table.exportingXlsx}
               onGlobalSearchChange={table.setGlobalSearch}
-              onCustomFilterChange={table.setCustomFilter}
+              onCustomFilterChange={handleCustomFilterChange}
               onClearColumnFilter={(key) => table.setColumnFilter(key, null)}
               onClearAllFilters={table.clearAllFilters}
-              onManualRefresh={table.manualRefresh}
+              onManualRefresh={handleManualRefresh}
               onToggleAutoUpdate={table.toggleAutoUpdate}
               onRunAction={handleRunAction}
               onExportXlsx={() => void table.exportXlsx()}
@@ -532,23 +599,49 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            <DataTable
-              meta={table.meta}
-              rows={table.rows}
-              loading={table.loading}
-              loadingMore={table.loadingMore}
-              hasMore={table.hasMore}
-              globalSearch={table.globalSearch}
-              highlightSearch={table.meta.global_search_enabled !== false ? table.appliedGlobalSearch : ''}
-              filters={table.filters}
-              customFilters={table.customFilters}
-              sort={table.sort}
-              onApplyFilter={table.setColumnFilter}
-              onChangeSort={table.setSort}
-              onLoadMore={table.loadMore}
-              onPopoverLockChange={setPopoverLocked}
-              onCellAction={handleCellAction}
-            />
+            {table.meta.id === 'smg_syslog' && table.meta.active_view === 'archives' ? (
+              <SmgSyslogArchivesView
+                refreshToken={syslogArchiveRefreshNonce + (table.dataVersion ?? 0)}
+                onOpenBlockEvents={handleOpenSyslogBlockEvents}
+              />
+            ) : (
+              <>
+                {table.meta.id === 'smg_syslog' &&
+                  table.meta.active_view === 'events' &&
+                  table.customFilters.slot && (
+                    <div className="oss-syslog-slot-banner">
+                      <span>
+                        Показаны события 10-минутного блока:{' '}
+                        <strong className="is-tabular">{table.customFilters.slot.replace('T', ' ')}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        className="oss-btn"
+                        onClick={() => table.setCustomFilter('slot', '')}
+                      >
+                        Сбросить 10-мин фильтр
+                      </button>
+                    </div>
+                  )}
+                <DataTable
+                  meta={table.meta}
+                  rows={table.rows}
+                  loading={table.loading}
+                  loadingMore={table.loadingMore}
+                  hasMore={table.hasMore}
+                  globalSearch={table.globalSearch}
+                  highlightSearch={table.meta.global_search_enabled !== false ? table.appliedGlobalSearch : ''}
+                  filters={table.filters}
+                  customFilters={table.customFilters}
+                  sort={table.sort}
+                  onApplyFilter={table.setColumnFilter}
+                  onChangeSort={table.setSort}
+                  onLoadMore={table.loadMore}
+                  onPopoverLockChange={setPopoverLocked}
+                  onCellAction={handleCellAction}
+                />
+              </>
+            )}
           </>
         ) : (
           <div className="oss-table-status">
@@ -573,6 +666,10 @@ export const App: React.FC = () => {
         target={rtuToggleTarget}
         onClose={() => setRtuToggleTarget(null)}
         onToggled={handleRtuToggled}
+      />
+      <SmgAntifraudModal
+        target={antifraudTarget}
+        onClose={() => setAntifraudTarget(null)}
       />
     </div>
   );

@@ -277,7 +277,10 @@ def test_smg_cdr_details_pure_transform_helpers() -> None:
         },
     )
     assert call_dt == t0
-    assert len(rec) == 20
+    assert len(rec) == 23
+    assert rec[20] is None  # radius_acct_session_id
+    assert rec[21] is None  # rejecting_radius_server
+    assert rec[22] == "Нет"  # antifraud_status
     assert rec[4] == t0.date()
     assert rec[5] == "17:10:00"
     assert rec[6] == "Входящий"
@@ -551,8 +554,8 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     assert group_ids.index("smg_cdr") == group_ids.index("rtu_cdr") + 1
     assert group_ids.index("numbering") == group_ids.index("smg_cdr") + 1
     smg_blocks = [b for b in catalog["blocks"] if b["group_id"] == "smg_cdr"]
-    assert [b["id"] for b in smg_blocks] == [SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID]
-    assert [b["title"] for b in smg_blocks] == ["Детализация", "Сырые данные"]
+    assert [b["id"] for b in smg_blocks] == [SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_RAW_BLOCK_ID, "smg_syslog"]
+    assert [b["title"] for b in smg_blocks] == ["Детализация", "Сырые данные", "Syslog"]
 
     # 2. Settings API: structured list field + validation (duplicate node_name/marker, FTP login collision)
     s_get = await client.get("/api/block-groups/smg_cdr/settings")
@@ -567,7 +570,10 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         "marker",
         "timezone",
     ]
-    assert [ct["id"] for ct in s_data["connection_tests"]] == ["smg_cdr_ftp_selfcheck"]
+    assert [ct["id"] for ct in s_data["connection_tests"]] == [
+        "smg_cdr_ftp_selfcheck",
+        "smg_syslog_selfcheck",
+    ]
 
     # Duplicate marker rejected
     bad_dup = await client.put(
@@ -1125,10 +1131,12 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         "out_trunk",
         "release_code",
         "release_side",
+        "antifraud_status",
     ]
     assert det_col_labels[4:8] == ["А-номер", "Сторона А", "Б-номер", "Сторона Б"]
+    assert det_col_labels[-1] == "Антифрод"
     assert {"Минуты", "Стык", "E1 / CIC", "SIP Call-ID"}.isdisjoint(det_col_labels)
-    assert len(det_col_keys) == 15
+    assert len(det_col_keys) == 16
     det_node_opts = det_meta["toolbar_options"]["node"]
     assert ALL_FILES_NODE_VALUE not in [o["value"] for o in det_node_opts]
     assert [o["value"] for o in det_node_opts] == ["SMG-NSK-01", "SMG-MSK-01", "SMG-EKB-03"]
@@ -1303,6 +1311,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     ws_det = wb_det.active
     det_headers = [ws_det.cell(1, c).value for c in range(1, ws_det.max_column + 1)]
     assert det_headers == det_col_labels
-    assert len(det_headers) == 15
+    assert len(det_headers) == 16
+    assert det_headers[-1] == "Антифрод"
     assert ws_det.max_row == 2  # 1 header + 1 Moscow curr-month row
     assert ws_det.cell(2, 6).value == "ООО Москва Клиент А"

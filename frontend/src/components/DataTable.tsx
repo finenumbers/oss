@@ -269,14 +269,28 @@ const TableRow: React.FC<TableRowProps> = React.memo(
             ) : cellAction ? (
               <button
                 type="button"
-                className={`oss-cell-action-btn ${text === 'Неактивно' ? 'is-inactive' : 'is-active'}`}
+                className={
+                  cellAction === 'open_smg_antifraud'
+                    ? `oss-cell-action-btn oss-af-cell-btn ${
+                        text === 'Accept'
+                          ? 'is-af-accept'
+                          : text === 'Reject'
+                            ? 'is-af-reject'
+                            : text === 'Timeout' || text === 'Ошибка'
+                              ? 'is-af-warn'
+                              : 'is-af-none'
+                      }`
+                    : `oss-cell-action-btn ${text === 'Неактивно' ? 'is-inactive' : 'is-active'}`
+                }
                 onClick={() => onCellAction?.(cellAction, row, col)}
                 title={
-                  text === 'Активно'
-                    ? 'Нажмите, чтобы выключить оборудование в РТУ'
-                    : text === 'Неактивно'
-                      ? 'Нажмите, чтобы включить оборудование в РТУ'
-                      : text
+                  cellAction === 'open_smg_antifraud'
+                    ? 'Нажмите, чтобы открыть полные АнтиФрод-данные из Syslog по этому звонку'
+                    : text === 'Активно'
+                      ? 'Нажмите, чтобы выключить оборудование в РТУ'
+                      : text === 'Неактивно'
+                        ? 'Нажмите, чтобы включить оборудование в РТУ'
+                        : text
                 }
                 aria-haspopup="dialog"
               >

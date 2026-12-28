@@ -319,6 +319,19 @@ export const FileTextIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
+export const TerminalIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <rect x="2" y="2.6" width="12" height="10.8" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+    <path
+      d="M4.8 6.2 7.2 8l-2.4 1.8M8.3 9.8h2.9"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 export function renderBlockIcon(name: string): React.ReactNode {
   switch (name) {
     case 'phone':
@@ -345,6 +358,8 @@ export function renderBlockIcon(name: string): React.ReactNode {
       return <HistoryIcon />;
     case 'file-text':
       return <FileTextIcon />;
+    case 'terminal':
+      return <TerminalIcon />;
     default:
       return <TableIcon />;
   }

@@ -12,6 +12,7 @@ from app.api.health import router as health_router
 from app.api.management import router as management_router
 from app.api.query import router as query_router
 from app.api.settings import router as settings_router
+from app.api.smg_syslog import router as smg_syslog_router
 from app.api.stream import router as stream_router
 from app.auth import (
     LoginRateLimiter,
@@ -84,6 +85,7 @@ def create_app(*, discover_blocks: bool = True, run_startup_hooks: bool = False)
     app.include_router(auth_router)
     app.include_router(blocks_router)
     app.include_router(management_router)
+    app.include_router(smg_syslog_router)
     app.include_router(settings_router)
     app.include_router(query_router)
     app.include_router(stream_router)

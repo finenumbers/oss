@@ -135,9 +135,18 @@ SMG_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
         width=135,
         min_width=105,
     ),
+    ColumnSpec(
+        key="antifraud_status",
+        label="Антифрод",
+        type="enum",
+        width=92,
+        min_width=80,
+        align="center",
+        cell_action="open_smg_antifraud",
+    ),
 )
 
-assert len(SMG_CDR_DETAILS_COLUMNS) == 15
+assert len(SMG_CDR_DETAILS_COLUMNS) == 16
 
 SMG_CDR_DETAILS_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
     RowHighlightSpec(column="release_success", equals="false", tone="warning"),

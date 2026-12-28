@@ -38,6 +38,12 @@ class Settings(BaseSettings):
     oss_ftp_internal_host: str = "ftp"
     oss_ftp_spool_dir: str = "/var/lib/oss/cdr_spool"
     oss_ftp_max_file_bytes: int = 209_715_200
+    oss_syslog_bind_host: str = "0.0.0.0"
+    oss_syslog_port: int = 5514
+    oss_syslog_internal_host: str = "syslog"
+    oss_syslog_health_port: int = 8091
+    oss_syslog_archive_dir: str = "/var/lib/oss/syslog_archive"
+    oss_syslog_recv_buffer_bytes: int = 33_554_432
 
 
 settings = Settings()

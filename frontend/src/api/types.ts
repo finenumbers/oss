@@ -327,3 +327,152 @@ export interface RtuStatusToggleResponse {
   verified: boolean;
   details: string;
 }
+
+export interface SmgSyslogNodeSummary {
+  node_key: string;
+  source_marker: string | null;
+  node_name: string;
+  address: string;
+  timezone: string;
+  is_configured: boolean;
+  block_count: number;
+  total_lines: number;
+  total_raw_bytes: number;
+  total_disk_bytes: number;
+  has_active: boolean;
+  last_received_at: string | null;
+}
+
+export interface SmgSyslogBucketSummary {
+  value: number;
+  block_count: number;
+  line_count: number;
+  disk_bytes: number;
+  has_active: boolean;
+}
+
+export interface SmgSyslogArchiveBlockItem {
+  id: number;
+  node_key: string;
+  source_marker: string | null;
+  node_name: string;
+  source_timezone: string;
+  remote_ip: string;
+  slot_local_start: string;
+  interval_label: string;
+  slot_minute: number;
+  rel_path: string;
+  is_active: boolean;
+  is_compressed: boolean;
+  line_count: number;
+  raw_bytes: number;
+  compressed_bytes: number | null;
+  sha256: string | null;
+  first_received_at: string | null;
+  last_received_at: string | null;
+  closed_at: string | null;
+}
+
+export interface SmgSyslogArchiveTreeResponse {
+  nodes: SmgSyslogNodeSummary[];
+  selected: {
+    node_key: string | null;
+    year: number | null;
+    month: number | null;
+    day: number | null;
+    hour: number | null;
+  };
+  years: SmgSyslogBucketSummary[];
+  months: SmgSyslogBucketSummary[];
+  days: SmgSyslogBucketSummary[];
+  hours: SmgSyslogBucketSummary[];
+  blocks: SmgSyslogArchiveBlockItem[];
+}
+
+export interface SmgAntifraudAttr {
+  key: string;
+  value: string;
+  avpair_key?: string;
+  avpair_value?: string;
+}
+
+export interface SmgAntifraudTransaction {
+  id: number;
+  event_time: string | null;
+  received_at: string | null;
+  slot_local_start: string | null;
+  call_ctx: string | null;
+  request_id: string | null;
+  packet_kind: string;
+  port_name: string | null;
+  radius_server: string | null;
+  radius_group: number | null;
+  radius_server_idx: number | null;
+  request_type: string | null;
+  acct_session_id: string | null;
+  h323_conf_id: string | null;
+  calling_station_id: string | null;
+  called_station_id: string | null;
+  in_trunk: string | null;
+  out_trunk: string | null;
+  reply_status: string;
+  reply_time_ms: number | null;
+  reply_message: string | null;
+  release_cause: string | null;
+  request_attrs: SmgAntifraudAttr[];
+  reply_attrs: SmgAntifraudAttr[];
+  raw_lines: string;
+}
+
+export interface SmgAntifraudArchiveRef {
+  id: number;
+  node_key: string;
+  node_name: string;
+  source_timezone: string;
+  slot_local_start: string;
+  interval_label: string;
+  is_active: boolean;
+  is_compressed: boolean;
+  line_count: number;
+  raw_bytes: number;
+  compressed_bytes: number | null;
+}
+
+export interface SmgAntifraudResponse {
+  call: {
+    detail_id: number;
+    source_marker: string;
+    node_name: string;
+    source_timezone: string;
+    call_time: string;
+    call_date: string | null;
+    call_hms: string | null;
+    category: string | null;
+    call_status: string | null;
+    a_number: string | null;
+    a_party: string | null;
+    b_number: string | null;
+    b_party: string | null;
+    redirect_number: string | null;
+    duration_sec: number;
+    wait_sec: number | null;
+    in_trunk: string | null;
+    out_trunk: string | null;
+    release_code: string | null;
+    release_side: string | null;
+    radius_acct_session_id: string | null;
+    rejecting_radius_server: string | null;
+    global_callref: string | null;
+    antifraud_status: string | null;
+  };
+  match_method: string;
+  transactions: SmgAntifraudTransaction[];
+  archive_blocks: SmgAntifraudArchiveRef[];
+}
+
+export interface SmgAntifraudArchiveContextResponse {
+  scanned_files: number;
+  needles: string[];
+  line_count: number;
+  lines: string[];
+}

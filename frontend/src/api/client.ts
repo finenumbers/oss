@@ -9,6 +9,9 @@ import type {
   GroupSettingsResponse,
   ImportXlsxResponse,
   RtuStatusToggleResponse,
+  SmgAntifraudArchiveContextResponse,
+  SmgAntifraudResponse,
+  SmgSyslogArchiveTreeResponse,
   SortSpec,
   TableRowsResponse,
 } from './types';
@@ -382,4 +385,121 @@ export async function importBlockXlsx(
     throw new ApiError(res.status, detail);
   }
   return (await res.json()) as ImportXlsxResponse;
+}
+
+async function downloadBinaryFile(url: string, fallbackFilename: string): Promise<string> {
+  const res = await fetch(url, {
+    method: 'GET',
+    credentials: 'same-origin',
+  });
+  if (!res.ok) {
+    let detail = res.statusText || `HTTP ${res.status}`;
+    try {
+      const errBody: unknown = await res.json();
+      detail = extractErrorDetail(errBody, detail);
+    } catch {
+      // ignore non-json error body
+    }
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(res.status, detail);
+  }
+  const blob = await res.blob();
+  const filename = parseContentDispositionFilename(
+    res.headers.get('Content-Disposition'),
+    fallbackFilename,
+  );
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10_000);
+  }
+  return filename;
+}
+
+export async function fetchSmgSyslogArchivesTree(
+  params: {
+    node_key?: string | null;
+    year?: number | null;
+    month?: number | null;
+    day?: number | null;
+    hour?: number | null;
+  },
+  signal?: AbortSignal,
+): Promise<SmgSyslogArchiveTreeResponse> {
+  const qs = new URLSearchParams();
+  if (params.node_key) qs.set('node_key', params.node_key);
+  if (params.year != null) qs.set('year', String(params.year));
+  if (params.month != null) qs.set('month', String(params.month));
+  if (params.day != null) qs.set('day', String(params.day));
+  if (params.hour != null) qs.set('hour', String(params.hour));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<SmgSyslogArchiveTreeResponse>(`/api/smg-syslog/archives/tree${suffix}`, {
+    signal,
+  });
+}
+
+export async function downloadSmgSyslogArchiveBlock(
+  blockId: number,
+  format: 'auto' | 'gz' | 'log' = 'auto',
+): Promise<string> {
+  const url = `/api/smg-syslog/archives/blocks/${encodeURIComponent(String(blockId))}/download?format=${encodeURIComponent(format)}`;
+  return downloadBinaryFile(url, `smg_syslog_${blockId}.${format === 'log' ? 'log' : 'log.gz'}`);
+}
+
+export async function downloadSmgSyslogArchiveRange(params: {
+  node_key: string;
+  year: number;
+  month: number;
+  day: number;
+  hour?: number | null;
+  format?: 'gz' | 'log';
+}): Promise<string> {
+  const qs = new URLSearchParams({
+    node_key: params.node_key,
+    year: String(params.year),
+    month: String(params.month),
+    day: String(params.day),
+    format: params.format ?? 'gz',
+  });
+  if (params.hour != null) {
+    qs.set('hour', String(params.hour));
+  }
+  const url = `/api/smg-syslog/archives/download-range?${qs.toString()}`;
+  return downloadBinaryFile(url, `smg_syslog_${params.node_key}.${params.format === 'log' ? 'log' : 'log.gz'}`);
+}
+
+export async function fetchSmgCdrAntifraud(
+  detailId: number,
+  callTime?: string | null,
+  signal?: AbortSignal,
+): Promise<SmgAntifraudResponse> {
+  const qs = callTime ? `?call_time=${encodeURIComponent(callTime)}` : '';
+  return requestJson<SmgAntifraudResponse>(
+    `/api/smg-syslog/antifraud/by-cdr/${encodeURIComponent(String(detailId))}${qs}`,
+    { signal },
+  );
+}
+
+export async function fetchSmgCdrArchiveContext(
+  detailId: number,
+  params: { callTime?: string | null; callCtx?: string | null },
+  signal?: AbortSignal,
+): Promise<SmgAntifraudArchiveContextResponse> {
+  const qs = new URLSearchParams();
+  if (params.callTime) qs.set('call_time', params.callTime);
+  if (params.callCtx) qs.set('call_ctx', params.callCtx);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<SmgAntifraudArchiveContextResponse>(
+    `/api/smg-syslog/antifraud/by-cdr/${encodeURIComponent(String(detailId))}/archive-context${suffix}`,
+    { signal },
+  );
 }
