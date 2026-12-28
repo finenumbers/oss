@@ -28,6 +28,7 @@ VARIABLES_MARKING_COLUMNS: tuple[ColumnSpec, ...] = (
         type="text",
         width=155,
         min_width=110,
+        export_xlsx=False,
     ),
     ColumnSpec(
         key="phone_number",
@@ -105,7 +106,8 @@ VARIABLES_MARKING_BLOCK = BlockDefinition(
     order=10,
     description=(
         "Маркировка и МАВ по номерам оконечного оборудования РТУ (включая отключённое). "
-        "Номера и клиенты синхронизируются из РТУ; остальные поля загружаются через импорт XLSX."
+        "Номера и клиенты синхронизируются из РТУ, Поставщик — из «Управление → Описание»; "
+        "остальные поля загружаются через импорт XLSX."
     ),
     schema_name="block_variables",
     table_name="marking",
@@ -116,9 +118,14 @@ VARIABLES_MARKING_BLOCK = BlockDefinition(
     columns=VARIABLES_MARKING_COLUMNS,
     row_highlights=(
         RowHighlightSpec(
+            column="missing_mintsifry",
+            equals="true",
+            tone="critical",
+        ),
+        RowHighlightSpec(
             column="enabled",
             equals="false",
-            tone="muted",
+            tone="dark",
         ),
     ),
     actions=(
@@ -142,8 +149,9 @@ VARIABLES_MARKING_BLOCK = BlockDefinition(
         ("merge", "Обновить данные существующих номеров РТУ по столбцу «Номер»"),
     ),
     import_xlsx_hint=(
-        "Обновятся столбцы Поставщик, Маркировка (МТС/Мегафон/Билайн/Т2) и МАВ (МТС/Мегафон/Билайн/Т2) "
-        "для номеров, присутствующих в РТУ. Столбцы «Номер» и «Клиент» синхронизируются с РТУ."
+        "Обновятся столбцы Маркировка (МТС/Мегафон/Билайн/Т2) и МАВ (МТС/Мегафон/Билайн/Т2) "
+        "для номеров, присутствующих в РТУ. Столбцы «Номер» и «Клиент» синхронизируются с РТУ, "
+        "«Поставщик» загружается из раздела «Управление → Описание»."
     ),
     import_xlsx_handler=import_marking_xlsx,
     startup_hook=startup_sync_marking,

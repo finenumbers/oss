@@ -10,6 +10,7 @@ import xlsxwriter
 from httpx import ASGITransport, AsyncClient
 
 from app.main import create_app
+from blocks.directories.numbering_collector import replace_numbering_table
 from blocks.rtu.equipment_collector import load_rtu_equipment_into_db
 from blocks.variables.marking_block import VARIABLES_MARKING_BLOCK
 from blocks.variables.marking_service import sync_marking_from_rtu
@@ -192,6 +193,10 @@ async def variables_client():
             saved_marking = await conn.fetch("SELECT * FROM block_variables.marking")
             saved_masks = await conn.fetch("SELECT * FROM block_variables.masks ORDER BY id ASC")
             saved_tariffs = await conn.fetch("SELECT * FROM block_variables.tariffs ORDER BY id ASC")
+            saved_nr = await conn.fetch("SELECT * FROM block_directories.numbering_resource ORDER BY id ASC")
+            saved_mgmt = await conn.fetch("SELECT * FROM block_management.rtu_numbers")
+            saved_desc_manual = await conn.fetch("SELECT * FROM block_management.rtu_description_manual")
+            saved_desc = await conn.fetch("SELECT * FROM block_management.rtu_descriptions")
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -245,6 +250,46 @@ async def variables_client():
                                 "tariffs",
                                 schema_name="block_variables",
                                 records=[tuple(r[c] for c in cols) for r in saved_tariffs],
+                                columns=cols,
+                            )
+
+                        await conn.execute("TRUNCATE TABLE block_directories.numbering_resource RESTART IDENTITY")
+                        if saved_nr:
+                            cols = [c for c in saved_nr[0].keys() if c != "id"]
+                            await conn.copy_records_to_table(
+                                "numbering_resource",
+                                schema_name="block_directories",
+                                records=[tuple(r[c] for c in cols) for r in saved_nr],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_management.rtu_numbers")
+                        if saved_mgmt:
+                            cols = list(saved_mgmt[0].keys())
+                            await conn.copy_records_to_table(
+                                "rtu_numbers",
+                                schema_name="block_management",
+                                records=[tuple(r[c] for c in cols) for r in saved_mgmt],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_management.rtu_description_manual")
+                        if saved_desc_manual:
+                            cols = list(saved_desc_manual[0].keys())
+                            await conn.copy_records_to_table(
+                                "rtu_description_manual",
+                                schema_name="block_management",
+                                records=[tuple(r[c] for c in cols) for r in saved_desc_manual],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_management.rtu_descriptions")
+                        if saved_desc:
+                            cols = list(saved_desc[0].keys())
+                            await conn.copy_records_to_table(
+                                "rtu_descriptions",
+                                schema_name="block_management",
+                                records=[tuple(r[c] for c in cols) for r in saved_desc],
                                 columns=cols,
                             )
 
@@ -360,8 +405,25 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
     assert legacy_imp.status_code == 200
     assert legacy_imp.json()["row_count"] == 283
 
-    # 4. Verify Marking syncs ALL RTU terminal equipment (including disabled), preserves manual fields,
-    #    and deletes numbers removed from RTU.
+    # 4. Verify Marking syncs ALL RTU terminal equipment (including disabled), highlights missing
+    #    Mintsifry (critical) and disabled rows (dark), loads Поставщик strictly from «Описание»
+    #    (excluded from Marking XLSX export & ignored on Marking XLSX import), and preserves
+    #    manual marking/MAV fields across RTU syncs.
+    from openpyxl import load_workbook
+
+    marking_meta = (await client.get("/api/blocks/variables_marking/meta")).json()
+    assert marking_meta["row_highlights"] == [
+        {"column": "missing_mintsifry", "equals": "true", "tone": "critical"},
+        {"column": "enabled", "equals": "false", "tone": "dark"},
+    ]
+
+    await replace_numbering_table(
+        pool,
+        [
+            ("343", "0000001", "0000001", 1, "ООО ТестОп-ЕКБ", "Свердловская область", "0000000001", 3430000001, 3430000001, "ABC-3xx.csv"),
+        ],
+    )
+
     def _eq_row(eq_id: int, enabled: bool, name: str, desc: str | None, eq_type: int, ep: str | None):
         return (
             eq_id, enabled, name, desc, eq_type, "Оконечное оборудование" if eq_type == 6 else "Шлюз",
@@ -386,10 +448,45 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
     by_num = {r["phone_number"]: r for r in marking_rows["rows"]}
     assert by_num["73430000001"]["client"] == "ООО Тест-1"
     assert by_num["73430000001"]["enabled"] is True
+    assert by_num["73430000001"]["missing_mintsifry"] is False
     assert by_num["73430000002"]["client"] == "ООО Альфа (откл)"
     assert by_num["73430000002"]["enabled"] is False
+    assert by_num["73430000002"]["missing_mintsifry"] is True
 
-    # Import XLSX with manual fields + 1 unknown number not in RTU
+    # Set Поставщик through «Управление -> Описание» (single source of truth for supplier)
+    desc_sup_xlsx = _make_xlsx_bytes(
+        ["Номер", "Поставщик"],
+        [["73430000001", "Поставщик Из Описания"]],
+    )
+    desc_imp = await client.post(
+        "/api/blocks/management_description/import/xlsx",
+        files={"file": ("desc_sup.xlsx", desc_sup_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "merge"},
+    )
+    assert desc_imp.status_code == 200
+
+    # Export XLSX from Marking must NOT contain "Поставщик"
+    exp_marking = await client.post("/api/blocks/variables_marking/export/xlsx", json={})
+    assert exp_marking.status_code == 200
+    wb_m = load_workbook(io.BytesIO(exp_marking.content), read_only=True, data_only=True)
+    ws_m = wb_m[wb_m.sheetnames[0]]
+    exp_marking_headers = list(next(ws_m.iter_rows(values_only=True)))
+    wb_m.close()
+    assert "Поставщик" not in exp_marking_headers
+    assert exp_marking_headers == [
+        "Клиент",
+        "Номер",
+        "Маркировка МТС",
+        "Маркировка Мегафон",
+        "Маркировка Билайн",
+        "Маркировка Т2",
+        "МАВ МТС",
+        "МАВ Мегафон",
+        "МАВ Билайн",
+        "МАВ Т2",
+    ]
+
+    # Import XLSX into Marking: "Поставщик" (even if present in a legacy file) is ignored!
     marking_xlsx = _make_xlsx_bytes(
         [
             "Клиент",
@@ -405,7 +502,7 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
             "МАВ Т2",
         ],
         [
-            ["Игнорируется", "Поставщик-1", "73430000001", "Тест Бренд", "Альфа", "Альфа-Б", "Альфа Т2", "Да", "Нет", "Ок", "Коммент"],
+            ["Игнорируется", "Посторонний Поставщик", "73430000001", "Тест Бренд", "Альфа", "Альфа-Б", "Альфа Т2", "Да", "Нет", "Ок", "Коммент"],
             ["Несуществующий", "Другой", "79000009999", "Призрак", None, None, None, None, None, None, None],
         ],
     )
@@ -434,11 +531,13 @@ async def test_variables_catalog_seeds_and_xlsx_roundtrip(variables_client) -> N
     marking_after = (await client.post("/api/blocks/variables_marking/rows", json={})).json()
     by_num_after = {r["phone_number"]: r for r in marking_after["rows"]}
     assert set(by_num_after.keys()) == {"73430000001", "73430000003"}
-    # Client updated from RTU, manual fields preserved!
+    # Client updated from RTU, supplier kept from Описание (ignoring Marking XLSX), manual marking/MAV preserved!
     assert by_num_after["73430000001"]["client"] == "ООО Альфа Новое"
-    assert by_num_after["73430000001"]["supplier"] == "Поставщик-1"
+    assert by_num_after["73430000001"]["supplier"] == "Поставщик Из Описания"
     assert by_num_after["73430000001"]["marking_mts"] == "Тест Бренд"
     assert by_num_after["73430000001"]["mav_t2"] == "Коммент"
+    assert by_num_after["73430000001"]["missing_mintsifry"] is False
+    assert by_num_after["73430000003"]["missing_mintsifry"] is True
     # Removed number 73430000002 is gone
     assert "73430000002" not in by_num_after
 

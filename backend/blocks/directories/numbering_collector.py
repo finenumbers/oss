@@ -359,6 +359,16 @@ async def replace_numbering_table(
         )
 
     try:
+        from blocks.variables.marking_service import sync_marking_and_notify
+
+        await sync_marking_and_notify(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync of block_variables.marking after numbering load failed",
+            exc_info=True,
+        )
+
+    try:
         from blocks.numbering.sync_service import enqueue_numbering_reenrich_if_nonempty
 
         await enqueue_numbering_reenrich_if_nonempty(pool)

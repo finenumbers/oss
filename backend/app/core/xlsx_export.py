@@ -214,7 +214,7 @@ async def export_block_to_xlsx(
                 f"Сузьте поисковую выдачу фильтрами (максимум {_format_count_ru(max_rows)} строк)."
             )
 
-        columns = block.columns
+        columns = tuple(c for c in block.columns if c.export_xlsx)
         select_sql = ", ".join(quote_ident(c.key) for c in columns)
 
         dir_sql = "DESC" if sort_dir == "desc" else "ASC"

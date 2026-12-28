@@ -939,6 +939,17 @@ async def run_numbering_sync(
                 row_count_estimate=purchased_total,
                 last_error=purchased_err,
             )
+            try:
+                from blocks.management.rtu_descriptions_service import (
+                    rebuild_rtu_descriptions_and_notify,
+                )
+
+                await rebuild_rtu_descriptions_and_notify(pool)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Downstream rebuild of block_management.rtu_descriptions failed after purchased sync",
+                    exc_info=True,
+                )
 
         final_err = "; ".join(errors) if errors else None
         await notify_numbering_block(
@@ -1344,6 +1355,17 @@ async def clear_disabled_providers(
                 row_count_estimate=purchased_stats["total"],
                 last_error=None,
             )
+            try:
+                from blocks.management.rtu_descriptions_service import (
+                    rebuild_rtu_descriptions_and_notify,
+                )
+
+                await rebuild_rtu_descriptions_and_notify(pool)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Downstream rebuild of block_management.rtu_descriptions failed after clearing disabled providers",
+                    exc_info=True,
+                )
         async with pool.acquire() as conn:
             stage_count = int(
                 await conn.fetchval(f"SELECT COUNT(*) FROM {NUMBERING_SCHEMA}.sync_stages") or 0

@@ -301,6 +301,24 @@ export const PowerIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
+export const FileTextIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M3.5 2.2h6.2l2.8 2.8v8.8H3.5V2.2Z"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M9.5 2.2V5h3M5.5 8h5M5.5 10.6h3.8"
+      stroke="currentColor"
+      strokeWidth="1.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 export function renderBlockIcon(name: string): React.ReactNode {
   switch (name) {
     case 'phone':
@@ -325,6 +343,8 @@ export function renderBlockIcon(name: string): React.ReactNode {
       return <SlidersIcon />;
     case 'history':
       return <HistoryIcon />;
+    case 'file-text':
+      return <FileTextIcon />;
     default:
       return <TableIcon />;
   }

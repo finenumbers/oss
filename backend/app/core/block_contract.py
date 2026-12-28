@@ -47,6 +47,7 @@ class ColumnSpec:
     link_template: str | None = None
     cell_action: str | None = None
     tz_aware: bool = False
+    export_xlsx: bool = True
 
     def __post_init__(self) -> None:
         validate_identifier(self.key, "column key")

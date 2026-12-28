@@ -25,9 +25,11 @@ from blocks.rtu.client import (
 logger = logging.getLogger("oss.management.rtu_toggle")
 
 MANAGEMENT_RTU_NUMBERS_BLOCK_ID = "management_rtu_numbers"
+MANAGEMENT_DESCRIPTION_BLOCK_ID = "management_description"
 MANAGEMENT_RTU_ACTIONS_BLOCK_ID = "management_rtu_actions"
 RTU_EQUIPMENT_BLOCK_ID = "rtu_equipment"
 RTU_REGISTRATIONS_BLOCK_ID = "rtu_registrations"
+VARIABLES_MARKING_BLOCK_ID = "variables_marking"
 
 ACTION_ENABLE_LABEL = "Включение"
 ACTION_DISABLE_LABEL = "Выключение"
@@ -194,6 +196,10 @@ async def apply_local_equipment_enabled_change(
     next_status = STATUS_ACTIVE_LABEL if enabled else STATUS_INACTIVE_LABEL
     eq_total = 0
     mgmt_total = 0
+    desc_total = 0
+    has_desc = False
+    marking_updated = False
+    marking_total = 0
     reg_updated = 0
     reg_total = 0
 
@@ -232,6 +238,66 @@ async def apply_local_equipment_enabled_change(
                     await conn.fetchval("SELECT COUNT(*) FROM block_management.rtu_numbers") or 0
                 )
 
+            has_desc = bool(
+                await conn.fetchval(
+                    "SELECT to_regclass('block_management.rtu_descriptions') IS NOT NULL"
+                )
+            )
+            if has_desc:
+                await conn.execute(
+                    """
+                    UPDATE block_management.rtu_descriptions
+                    SET status = $2
+                    WHERE equipment_id = $1
+                    """,
+                    equipment_id,
+                    next_status,
+                )
+                desc_total = int(
+                    await conn.fetchval("SELECT COUNT(*) FROM block_management.rtu_descriptions")
+                    or 0
+                )
+
+            has_marking = bool(
+                await conn.fetchval(
+                    "SELECT to_regclass('block_variables.marking') IS NOT NULL"
+                )
+            )
+            if has_marking:
+                m_rows = await conn.fetch(
+                    """
+                    UPDATE block_variables.marking AS m
+                    SET enabled = best.enabled,
+                        equipment_id = best.id,
+                        client = best.client
+                    FROM (
+                        SELECT
+                            BTRIM(endpoint_number) AS phone_number,
+                            id,
+                            enabled,
+                            NULLIF(BTRIM(description), '') AS client
+                        FROM block_rtu.equipment
+                        WHERE equipment_type_code = $2
+                          AND BTRIM(endpoint_number) = (
+                              SELECT BTRIM(endpoint_number)
+                              FROM block_rtu.equipment
+                              WHERE id = $1
+                          )
+                        ORDER BY enabled DESC, id ASC
+                        LIMIT 1
+                    ) AS best
+                    WHERE m.phone_number = best.phone_number
+                    RETURNING m.phone_number
+                    """,
+                    equipment_id,
+                    RTU_TERMINAL_EQUIPMENT_TYPE,
+                )
+                if m_rows:
+                    marking_updated = True
+                    marking_total = int(
+                        await conn.fetchval("SELECT COUNT(*) FROM block_variables.marking") or 0
+                    )
+
             has_reg = await conn.fetchval(
                 "SELECT to_regclass('block_rtu.registrations') IS NOT NULL"
             )
@@ -262,6 +328,18 @@ async def apply_local_equipment_enabled_change(
         block_id=MANAGEMENT_RTU_NUMBERS_BLOCK_ID,
         row_count_estimate=mgmt_total,
     )
+    if has_desc:
+        await _notify_block_state(
+            pool,
+            block_id=MANAGEMENT_DESCRIPTION_BLOCK_ID,
+            row_count_estimate=desc_total,
+        )
+    if marking_updated:
+        await _notify_block_state(
+            pool,
+            block_id=VARIABLES_MARKING_BLOCK_ID,
+            row_count_estimate=marking_total,
+        )
     if reg_updated > 0:
         await _notify_block_state(
             pool,

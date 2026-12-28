@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -15,9 +16,11 @@ from app.db import BLOCK_UPDATED_CHANNEL
 logger = logging.getLogger("oss.variables.marking")
 
 _MARKING_LOCK_KEY = "block_variables.marking"
+_RTU_DESCRIPTIONS_LOCK_KEY = "block_management.rtu_descriptions"
+_RU_11_RE = re.compile(r"^7\d{10}$")
 
+# Поставщик управляется строго из раздела «Управление → Описание» и не загружается через XLSX Маркировки.
 _EDITABLE_HEADER_TO_COL: dict[str, str] = {
-    "Поставщик": "supplier",
     "Маркировка МТС": "marking_mts",
     "Маркировка Мегафон": "marking_megafon",
     "Маркировка Билайн": "marking_beeline",
@@ -29,6 +32,59 @@ _EDITABLE_HEADER_TO_COL: dict[str, str] = {
 }
 
 
+async def _compute_missing_mintsifry_flags(
+    conn: asyncpg.Connection,
+    phones: list[str],
+) -> list[bool]:
+    """Return per-phone boolean flags: True when Mintsifry directory is non-empty and operator is missing."""
+    if not phones:
+        return []
+    has_nr = bool(
+        await conn.fetchval(
+            "SELECT to_regclass('block_directories.numbering_resource') IS NOT NULL"
+        )
+    )
+    if not has_nr:
+        return [False] * len(phones)
+
+    mintsifry_has_rows = bool(
+        await conn.fetchval(
+            """
+            SELECT EXISTS(
+                SELECT 1
+                FROM block_directories.numbering_resource
+                WHERE NULLIF(BTRIM(operator), '') IS NOT NULL
+                LIMIT 1
+            )
+            """
+        )
+    )
+    if not mintsifry_has_rows:
+        return [False] * len(phones)
+
+    unique_n10 = sorted({p[1:] for p in phones if _RU_11_RE.match(p)})
+    covered_n10: set[str] = set()
+    if unique_n10:
+        rows = await conn.fetch(
+            """
+            SELECT u.n10
+            FROM unnest($1::text[]) AS u(n10)
+            WHERE EXISTS (
+                SELECT 1
+                FROM block_directories.numbering_resource AS nr
+                WHERE nr.code = left(u.n10, 3)
+                  AND nr.full_from <= u.n10::bigint
+                  AND nr.full_to >= u.n10::bigint
+                  AND NULLIF(BTRIM(nr.operator), '') IS NOT NULL
+            )
+            """,
+            unique_n10,
+        )
+        covered_n10 = {str(r["n10"]) for r in rows}
+
+    return [not (_RU_11_RE.match(p) and p[1:] in covered_n10) for p in phones]
+
+
 async def sync_marking_from_rtu(
     pool: asyncpg.Pool,
     *,
@@ -37,12 +93,19 @@ async def sync_marking_from_rtu(
     """Synchronize `block_variables.marking` with all RTU terminal equipment (`equipment_type_code = 6`).
 
     - Loads ALL terminal equipment from `block_rtu.equipment`, including disabled (`enabled = FALSE`).
-    - Upserts `phone_number`, `equipment_id`, `enabled`, `client` (`description`), preserving user-filled
-      `supplier`, `marking_*`, and `mav_*` values.
+    - Upserts `phone_number`, `equipment_id`, `enabled`, `client` (`description`), `missing_mintsifry`,
+      and syncs `supplier` from `block_management.rtu_description_manual` (after one-time backfill
+      of pre-existing non-empty `marking.supplier` rows).
+    - Preserves user-filled `marking_*` and `mav_*` values.
     - Deletes rows whose `phone_number` no longer exists in RTU terminal equipment.
     """
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Canonical lock order: rtu_descriptions -> marking
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                _RTU_DESCRIPTIONS_LOCK_KEY,
+            )
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _MARKING_LOCK_KEY)
 
             has_rtu_eq = await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
@@ -83,23 +146,84 @@ async def sync_marking_from_rtu(
             eq_ids = [int(r["equipment_id"]) for r in rtu_rows]
             enabled_flags = [bool(r["enabled"]) for r in rtu_rows]
             clients = [r["client"] for r in rtu_rows]
+            missing_flags = await _compute_missing_mintsifry_flags(conn, phones)
 
-            await conn.execute(
-                """
-                INSERT INTO block_variables.marking (phone_number, equipment_id, enabled, client)
-                SELECT u.phone_number, u.equipment_id, u.enabled, u.client
-                FROM unnest($1::text[], $2::integer[], $3::boolean[], $4::text[])
-                    AS u(phone_number, equipment_id, enabled, client)
-                ON CONFLICT (phone_number) DO UPDATE
-                SET equipment_id = EXCLUDED.equipment_id,
-                    enabled = EXCLUDED.enabled,
-                    client = EXCLUDED.client
-                """,
-                phones,
-                eq_ids,
-                enabled_flags,
-                clients,
+            has_desc_manual = bool(
+                await conn.fetchval(
+                    "SELECT to_regclass('block_management.rtu_description_manual') IS NOT NULL"
+                )
             )
+            if has_desc_manual:
+                # Preserve any pre-existing prod suppliers from marking into rtu_description_manual once
+                await conn.execute(
+                    """
+                    INSERT INTO block_management.rtu_description_manual (full_number, supplier, updated_at)
+                    SELECT m.phone_number, NULLIF(BTRIM(m.supplier), ''), NOW()
+                    FROM block_variables.marking AS m
+                    WHERE NULLIF(BTRIM(m.supplier), '') IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM block_management.rtu_description_manual AS d
+                          WHERE d.full_number = m.phone_number
+                      )
+                    ON CONFLICT (full_number) DO NOTHING
+                    """
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO block_variables.marking (
+                        phone_number, equipment_id, enabled, client, supplier, missing_mintsifry
+                    )
+                    SELECT
+                        u.phone_number,
+                        u.equipment_id,
+                        u.enabled,
+                        u.client,
+                        d.supplier,
+                        u.missing_mintsifry
+                    FROM unnest($1::text[], $2::integer[], $3::boolean[], $4::text[], $5::boolean[])
+                        AS u(phone_number, equipment_id, enabled, client, missing_mintsifry)
+                    LEFT JOIN block_management.rtu_description_manual AS d
+                        ON d.full_number = u.phone_number
+                    ON CONFLICT (phone_number) DO UPDATE
+                    SET equipment_id = EXCLUDED.equipment_id,
+                        enabled = EXCLUDED.enabled,
+                        client = EXCLUDED.client,
+                        supplier = EXCLUDED.supplier,
+                        missing_mintsifry = EXCLUDED.missing_mintsifry
+                    """,
+                    phones,
+                    eq_ids,
+                    enabled_flags,
+                    clients,
+                    missing_flags,
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO block_variables.marking (
+                        phone_number, equipment_id, enabled, client, missing_mintsifry
+                    )
+                    SELECT
+                        u.phone_number,
+                        u.equipment_id,
+                        u.enabled,
+                        u.client,
+                        u.missing_mintsifry
+                    FROM unnest($1::text[], $2::integer[], $3::boolean[], $4::text[], $5::boolean[])
+                        AS u(phone_number, equipment_id, enabled, client, missing_mintsifry)
+                    ON CONFLICT (phone_number) DO UPDATE
+                    SET equipment_id = EXCLUDED.equipment_id,
+                        enabled = EXCLUDED.enabled,
+                        client = EXCLUDED.client,
+                        missing_mintsifry = EXCLUDED.missing_mintsifry
+                    """,
+                    phones,
+                    eq_ids,
+                    enabled_flags,
+                    clients,
+                    missing_flags,
+                )
 
             del_tag = await conn.execute(
                 """
@@ -126,7 +250,7 @@ async def startup_sync_marking(pool: asyncpg.Pool) -> int | None:
 
 
 async def sync_marking_and_notify(pool: asyncpg.Pool) -> dict[str, int] | None:
-    """Sync `block_variables.marking` after RTU equipment refresh and broadcast SSE update."""
+    """Sync `block_variables.marking` after RTU equipment or Mintsifry refresh and broadcast SSE update."""
     async with pool.acquire() as conn:
         has_table = await conn.fetchval("SELECT to_regclass('block_variables.marking') IS NOT NULL")
         if not has_table:
@@ -186,12 +310,15 @@ async def import_marking_xlsx(
     raw_bytes: bytes,
     _mode: str,
 ) -> dict[str, Any]:
-    """Import editable columns (Поставщик, Маркировка *, МАВ *) from XLSX matched by Номер."""
+    """Import editable columns (Маркировка *, МАВ *) from XLSX matched by Номер.
+
+    `Поставщик` is sourced strictly from «Управление → Описание» and ignored here if present.
+    """
     parsed_rows = await asyncio.to_thread(
         parse_xlsx_table,
         raw_bytes,
         required_columns=("Номер",),
-        optional_columns=("Клиент", *_EDITABLE_HEADER_TO_COL.keys()),
+        optional_columns=("Клиент", "Поставщик", *_EDITABLE_HEADER_TO_COL.keys()),
     )
     if not parsed_rows:
         raise XlsxImportError("В файле XLSX нет строк с данными для загрузки.")
@@ -202,7 +329,7 @@ async def import_marking_xlsx(
     if not present_editable_headers:
         raise XlsxImportError(
             "В файле XLSX не найден ни один редактируемый столбец "
-            "(Поставщик, Маркировка МТС/Мегафон/Билайн/Т2, МАВ МТС/Мегафон/Билайн/Т2)."
+            "(Маркировка МТС/Мегафон/Билайн/Т2, МАВ МТС/Мегафон/Билайн/Т2)."
         )
 
     # Deduplicate by phone_number (last row in file wins)

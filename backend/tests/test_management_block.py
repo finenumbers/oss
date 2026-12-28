@@ -13,6 +13,12 @@ from lxml import etree
 from app.main import create_app
 from blocks.directories.numbering_collector import replace_numbering_table
 from blocks.management.rtu_actions_block import MANAGEMENT_RTU_ACTIONS_BLOCK
+from blocks.management.rtu_descriptions_block import MANAGEMENT_DESCRIPTION_BLOCK
+from blocks.management.rtu_descriptions_service import (
+    MANUAL_SOURCE_LABEL,
+    extract_full_number_from_xlsx_row,
+    rebuild_rtu_descriptions_and_notify,
+)
 from blocks.management.rtu_numbers_block import MANAGEMENT_RTU_NUMBERS_BLOCK
 from blocks.management.rtu_numbers_service import (
     MISSING_MINTSIFRY_LABEL,
@@ -208,6 +214,8 @@ async def management_client():
             saved_tariffs = await conn.fetch("SELECT * FROM block_variables.tariffs ORDER BY id ASC")
             saved_nr = await conn.fetch("SELECT * FROM block_directories.numbering_resource ORDER BY id ASC")
             saved_mgmt = await conn.fetch("SELECT * FROM block_management.rtu_numbers")
+            saved_desc_manual = await conn.fetch("SELECT * FROM block_management.rtu_description_manual")
+            saved_desc = await conn.fetch("SELECT * FROM block_management.rtu_descriptions")
             saved_actions = await conn.fetch("SELECT * FROM block_management.rtu_actions ORDER BY id ASC")
             saved_regs = await conn.fetch("SELECT * FROM block_rtu.registrations")
             saved_purchased = await conn.fetch("SELECT * FROM block_numbering.purchased_numbers")
@@ -287,6 +295,26 @@ async def management_client():
                                 "rtu_numbers",
                                 schema_name="block_management",
                                 records=[tuple(r[c] for c in cols) for r in saved_mgmt],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_management.rtu_description_manual")
+                        if saved_desc_manual:
+                            cols = list(saved_desc_manual[0].keys())
+                            await conn.copy_records_to_table(
+                                "rtu_description_manual",
+                                schema_name="block_management",
+                                records=[tuple(r[c] for c in cols) for r in saved_desc_manual],
+                                columns=cols,
+                            )
+
+                        await conn.execute("DELETE FROM block_management.rtu_descriptions")
+                        if saved_desc:
+                            cols = list(saved_desc[0].keys())
+                            await conn.copy_records_to_table(
+                                "rtu_descriptions",
+                                schema_name="block_management",
+                                records=[tuple(r[c] for c in cols) for r in saved_desc],
                                 columns=cols,
                             )
 
@@ -396,7 +424,42 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
         {"column": "status", "equals": "Неактивно", "tone": "dark"},
     ]
 
-    # Verify new "Действия" section is registered under Управление
+    # Verify new "Описание" and "Действия" sections are registered in exact order under Управление
+    blocks_list = (await client.get("/api/blocks")).json()["blocks"]
+    mgmt_blocks = [b for b in blocks_list if b["group_id"] == "management"]
+    assert [(b["id"], b["title"], b["order"]) for b in mgmt_blocks] == [
+        ("management_rtu_numbers", "Номера РТУ", 10),
+        ("management_description", "Описание", 15),
+        ("management_rtu_actions", "Действия", 20),
+    ]
+
+    assert MANAGEMENT_DESCRIPTION_BLOCK.group_id == "management"
+    desc_meta = (await client.get("/api/blocks/management_description/meta")).json()
+    assert desc_meta["title"] == "Описание"
+    assert desc_meta["group"] == "Управление"
+    assert desc_meta["order"] == 15
+    assert desc_meta["export_xlsx_enabled"] is True
+    assert desc_meta["import_xlsx_enabled"] is True
+    assert [c["label"] for c in desc_meta["columns"]] == [
+        "Категория",
+        "Поставщик",
+        "Источник",
+        "Город",
+        "Регион",
+        "ABC",
+        "Номер",
+        "Клиент",
+        "Канальность",
+        "Оператор связи",
+        "География",
+        "Название",
+    ]
+    assert desc_meta["row_highlights"] == [
+        {"column": "operator", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
+        {"column": "geography", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
+        {"column": "status", "equals": "Неактивно", "tone": "dark"},
+    ]
+
     assert MANAGEMENT_RTU_ACTIONS_BLOCK.group_id == "management"
     actions_meta = (await client.get("/api/blocks/management_rtu_actions/meta")).json()
     assert actions_meta["title"] == "Действия"
@@ -404,9 +467,10 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert actions_meta["order"] == 20
     assert actions_meta["default_sort"] == {"column": "created_at", "direction": "desc"}
 
-    # Verify bold key-column formats across all 8 configured sections
+    # Verify bold key-column formats across all configured sections
     expected_bold: list[tuple[str, str | None, tuple[str, ...]]] = [
         ("management_rtu_numbers", None, ("abc", "local_number")),
+        ("management_description", None, ("abc", "local_number")),
         ("rtu_equipment", "reg_trunks", ("endpoint_number",)),
         ("rtu_equipment", "noreg_trunks", ("endpoint_number",)),
         ("rtu_registrations", None, ("phone_number",)),
@@ -1004,6 +1068,8 @@ async def test_management_rtu_status_toggle_end_to_end_verification_cascade_and_
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT enabled FROM block_rtu.equipment WHERE id = 21") is False
         assert await conn.fetchval("SELECT status FROM block_management.rtu_numbers WHERE equipment_id = 21") == "Неактивно"
+        assert await conn.fetchval("SELECT status FROM block_management.rtu_descriptions WHERE equipment_id = 21") == "Неактивно"
+        assert await conn.fetchval("SELECT enabled FROM block_variables.marking WHERE phone_number = '74951234567'") is False
         assert await conn.fetchval("SELECT enabled FROM block_rtu.registrations WHERE gateway_id = 21") is False
 
     # 4. Re-enable equipment 22 -> purchased_numbers.client switches to enabled equipment 22!
@@ -1051,3 +1117,315 @@ async def test_management_rtu_status_toggle_end_to_end_verification_cascade_and_
     assert actions_rows[2]["equipment_id"] == 21
     assert all(r["full_number"] == "74951234567" for r in actions_rows)
     assert all(r["actor"] for r in actions_rows)
+
+
+def test_extract_full_number_from_xlsx_row() -> None:
+    assert extract_full_number_from_xlsx_row("+7 (383)", "200-34-43") == "73832003443"
+    assert extract_full_number_from_xlsx_row("+7 (3842)", "22-00-00") == "73842220000"
+    assert extract_full_number_from_xlsx_row("+7 (36554)", "1-23-45") == "73655412345"
+    assert extract_full_number_from_xlsx_row("383", "200-34-43") == "73832003443"
+    assert extract_full_number_from_xlsx_row("8 (495)", "123-45-67") == "74951234567"
+    assert extract_full_number_from_xlsx_row(None, "74951234567") == "74951234567"
+    assert extract_full_number_from_xlsx_row(None, "+7 (495) 123-45-67") == "74951234567"
+    assert extract_full_number_from_xlsx_row(None, "8 (495) 123-45-67") == "74951234567"
+    assert extract_full_number_from_xlsx_row(None, "4951234567") == "74951234567"
+    assert extract_full_number_from_xlsx_row("+7 (495)", "74951234567") == "74951234567"
+    assert extract_full_number_from_xlsx_row(None, "375291234567") == "375291234567"
+    assert extract_full_number_from_xlsx_row(None, None) is None
+    assert extract_full_number_from_xlsx_row("+7 (495)", "   ") is None
+
+
+@pytest.mark.asyncio
+async def test_management_description_e2e_xlsx_source_and_marking_sync(
+    management_client: tuple[AsyncClient, Any],
+) -> None:
+    """Verify «Управление -> Описание» end-to-end:
+    - All 12 columns, source lookup from purchased_numbers (+ dedup & 'Вручную' fallback).
+    - Highlights (critical for missing Mintsifry, dark for disabled RTU numbers).
+    - Initial backfill of Поставщик from Переменные -> Маркировка.
+    - XLSX export -> edit -> import cycle (both ABC+Номер and 11-digit Номер),
+      blank clearing, unknown number skipping, partial-column update.
+    - Bidirectional synchronization of Поставщик with Переменные -> Маркировка.
+    - Preservation of manual Категория and Поставщик across RTU deletion & re-creation.
+    """
+    from openpyxl import load_workbook
+
+    client, app = management_client
+    pool = app.state.db.require_pool()
+
+    # 1. Seed Tariffs + Mintsifry directory
+    tariffs_xlsx = _make_xlsx_bytes(
+        ["Направление", "Регион", "ABC", "Значность", "Нумерация", "Тип", "Цена"],
+        [
+            ["г. Москва", "Москва", "7495", "11", 7, "Междугородный", 1.5],
+            ["Мобильные РФ", "Россия", "7900", "11", 7, "Мобильный", 2.0],
+        ],
+    )
+    t_res = await client.post(
+        "/api/blocks/variables_tariffs/import/xlsx",
+        files={"file": ("tariffs.xlsx", tariffs_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "replace"},
+    )
+    assert t_res.status_code == 200
+
+    await replace_numbering_table(
+        pool,
+        [
+            ("495", "1000000", "1999999", 1000000, "ООО ТестТел-МСК", "Город Москва", "0000000001", 4951000000, 4951999999, "ABC-4xx.csv"),
+            ("900", "2000000", "2999999", 1000000, "ООО ТестМоб", "Московская область, Город Москва", "0000000002", 9002000000, 9002999999, "DEF-9xx.csv"),
+        ],
+    )
+
+    # 2. Seed purchased_numbers: 74951112233 in 1 source, 79002223344 in 2 sources (dedup test),
+    # 74959998877 absent -> must resolve to 'Вручную'
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_numbering.purchased_numbers")
+        await conn.execute(
+            """
+            INSERT INTO block_numbering.purchased_numbers (
+                sort_key, source, full_number, city, region, abc, local_number
+            ) VALUES
+                ('TestProviderA|74951112233', 'TestProviderA', '74951112233', 'г. Москва', 'Москва', '+7 (495)', '111-22-33'),
+                ('TestProviderB|79002223344', 'TestProviderB', '79002223344', 'Мобильные РФ', 'Московская область', '+7 (900)', '222-33-44'),
+                ('TestProviderA|79002223344', 'TestProviderA', '79002223344', 'Мобильные РФ', 'Московская область', '+7 (900)', '222-33-44')
+            """
+        )
+
+    # 3. Load RTU equipment (2 active, 1 disabled & unlisted in Mintsifry)
+    def _eq_row(eq_id: int, enabled: bool, name: str, desc: str | None, ep: str, cap: int | None):
+        return (
+            eq_id, enabled, name, desc, 6, "Оконечное оборудование",
+            ep, True, True, 1, "SIP", True, "external", None, None, None, None, None,
+            None, None, None, cap, ep, "pw", None, None,
+        )
+
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(301, True, "Term_Active_MSK", "Клиент Альфа", "74951112233", 10),
+            _eq_row(302, True, "Term_Active_Mob", "Клиент Бета", "79002223344", 5),
+            _eq_row(303, False, "Term_Disabled_Unlisted", "Клиент Гамма", "74959998877", 2),
+        ],
+    )
+
+    # 4. Simulate pre-existing supplier in Переменные -> Маркировка (e.g. prod migration scenario)
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_management.rtu_description_manual")
+        await conn.execute(
+            "UPDATE block_variables.marking SET supplier = 'Поставщик Из Маркировки' WHERE phone_number = '74951112233'"
+        )
+
+    await rebuild_rtu_descriptions_and_notify(pool)
+
+    rows_resp = (await client.post("/api/blocks/management_description/rows", json={})).json()
+    assert rows_resp["filtered_total"] == 3
+    by_name = {r["equipment_name"]: r for r in rows_resp["rows"]}
+
+    # Verify backfilled supplier, source resolution, mobile region normalization, and highlights
+    r1 = by_name["Term_Active_MSK"]
+    assert r1["category"] is None
+    assert r1["supplier"] == "Поставщик Из Маркировки"
+    assert r1["source"] == "TestProviderA"
+    assert r1["city"] == "г. Москва"
+    assert r1["abc"] == "+7 (495)"
+    assert r1["local_number"] == "111-22-33"
+    assert r1["client"] == "Клиент Альфа"
+    assert r1["channels"] == 10
+    assert r1["operator"] == "ООО ТестТел-МСК"
+    assert r1["geography"] == "Город Москва"
+    assert r1["status"] == "Активно"
+
+    r2 = by_name["Term_Active_Mob"]
+    assert r2["source"] == "TestProviderA, TestProviderB"
+    assert r2["region"] == "Московская область"  # normalized MO+Moscow
+
+    r3 = by_name["Term_Disabled_Unlisted"]
+    assert r3["source"] == MANUAL_SOURCE_LABEL
+    assert r3["operator"] == MISSING_MINTSIFRY_LABEL
+    assert r3["geography"] == MISSING_MINTSIFRY_LABEL
+    assert r3["status"] == "Неактивно"
+
+    # 5. Export XLSX and verify exact 12 headers (status must NOT be exported)
+    exp_resp = await client.post("/api/blocks/management_description/export/xlsx", json={})
+    assert exp_resp.status_code == 200
+    assert exp_resp.headers.get("X-Export-Row-Count") == "3"
+    wb = load_workbook(io.BytesIO(exp_resp.content), read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    exported_rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+    assert list(exported_rows[0]) == [
+        "Категория",
+        "Поставщик",
+        "Источник",
+        "Город",
+        "Регион",
+        "ABC",
+        "Номер",
+        "Клиент",
+        "Канальность",
+        "Оператор связи",
+        "География",
+        "Название",
+    ]
+    assert len(exported_rows) == 4  # header + 3 rows
+
+    # 6. Import edited XLSX into Описание:
+    # - 74951112233: set Category='Золотой', clear Supplier (empty cell) -> must clear in Marking too!
+    # - 79002223344: set Category='Серебряный', Supplier='Новый Поставщик' -> must sync to Marking!
+    # - 74950000000: unknown number -> must be skipped!
+    import_xlsx = _make_xlsx_bytes(
+        ["Категория", "Поставщик", "ABC", "Номер"],
+        [
+            ["Золотой", "", "+7 (495)", "111-22-33"],
+            ["Серебряный", "Новый Поставщик", "+7 (900)", "222-33-44"],
+            ["Лишний", "Неизвестный", "+7 (495)", "000-00-00"],
+        ],
+    )
+    imp_res = await client.post(
+        "/api/blocks/management_description/import/xlsx",
+        files={"file": ("desc.xlsx", import_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "merge"},
+    )
+    assert imp_res.status_code == 200
+    imp_body = imp_res.json()
+    assert imp_body["updated"] == 2
+    assert imp_body["skipped"] == 1
+    assert imp_body["row_count"] == 3
+
+    # Verify Описание updated and Маркировка synced (both update & clear!)
+    rows_after = {
+        r["equipment_name"]: r
+        for r in (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
+    }
+    assert rows_after["Term_Active_MSK"]["category"] == "Золотой"
+    assert rows_after["Term_Active_MSK"]["supplier"] is None
+    assert rows_after["Term_Active_Mob"]["category"] == "Серебряный"
+    assert rows_after["Term_Active_Mob"]["supplier"] == "Новый Поставщик"
+
+    async with pool.acquire() as conn:
+        m_sup_1 = await conn.fetchval(
+            "SELECT supplier FROM block_variables.marking WHERE phone_number = '74951112233'"
+        )
+        m_sup_2 = await conn.fetchval(
+            "SELECT supplier FROM block_variables.marking WHERE phone_number = '79002223344'"
+        )
+        assert m_sup_1 is None
+        assert m_sup_2 == "Новый Поставщик"
+
+    # 7. Partial-column import with 11-digit Номер (only Категория, no ABC, no Поставщик)
+    # must update Категория while preserving Поставщик!
+    partial_xlsx = _make_xlsx_bytes(
+        ["Номер", "Категория"],
+        [["79002223344", "Бронзовый"]],
+    )
+    p_res = await client.post(
+        "/api/blocks/management_description/import/xlsx",
+        files={"file": ("partial.xlsx", partial_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "merge"},
+    )
+    assert p_res.status_code == 200
+    rows_partial = {
+        r["equipment_name"]: r
+        for r in (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
+    }
+    assert rows_partial["Term_Active_Mob"]["category"] == "Бронзовый"
+    assert rows_partial["Term_Active_Mob"]["supplier"] == "Новый Поставщик"
+
+    # 8. Marking XLSX import ignores Поставщик (supplier is managed strictly from Описание!),
+    # while still updating Маркировка МТС; updating supplier in Описание propagates to Маркировка!
+    marking_xlsx = _make_xlsx_bytes(
+        ["Номер", "Поставщик", "Маркировка МТС"],
+        [
+            ["74951112233", "Игнорируемый Поставщик", "Да"],
+            ["79002223344", "", "Нет"],
+        ],
+    )
+    m_imp = await client.post(
+        "/api/blocks/variables_marking/import/xlsx",
+        files={"file": ("marking.xlsx", marking_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "merge"},
+    )
+    assert m_imp.status_code == 200
+
+    rows_rev = {
+        r["equipment_name"]: r
+        for r in (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
+    }
+    assert rows_rev["Term_Active_MSK"]["category"] == "Золотой"
+    assert rows_rev["Term_Active_MSK"]["supplier"] is None
+    assert rows_rev["Term_Active_Mob"]["category"] == "Бронзовый"
+    assert rows_rev["Term_Active_Mob"]["supplier"] == "Новый Поставщик"
+
+    async with pool.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT marking_mts FROM block_variables.marking WHERE phone_number = '74951112233'"
+            )
+            == "Да"
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT supplier FROM block_variables.marking WHERE phone_number = '74951112233'"
+            )
+            is None
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT supplier FROM block_variables.marking WHERE phone_number = '79002223344'"
+            )
+            == "Новый Поставщик"
+        )
+
+    # Set supplier via Описание so step 9 verifies survival across RTU delete/re-create
+    sup_update_xlsx = _make_xlsx_bytes(
+        ["Номер", "Поставщик"],
+        [["74951112233", "Поставщик Из Описания-2"]],
+    )
+    assert (
+        await client.post(
+            "/api/blocks/management_description/import/xlsx",
+            files={"file": ("sup2.xlsx", sup_update_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            data={"mode": "merge"},
+        )
+    ).status_code == 200
+
+    # 9. Remove 74951112233 from RTU, then re-add under a new equipment_id & name:
+    # manual Категория + Поставщик must survive in Описание AND Поставщик must restore in Маркировка!
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(302, True, "Term_Active_Mob", "Клиент Бета", "79002223344", 5),
+        ],
+    )
+    assert (await client.post("/api/blocks/management_description/rows", json={})).json()["filtered_total"] == 1
+
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(399, True, "Term_Recreated_MSK", "Клиент Альфа Новый", "74951112233", 12),
+        ],
+    )
+    rows_restored = (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
+    assert len(rows_restored) == 1
+    assert rows_restored[0]["equipment_name"] == "Term_Recreated_MSK"
+    assert rows_restored[0]["category"] == "Золотой"
+    assert rows_restored[0]["supplier"] == "Поставщик Из Описания-2"
+    async with pool.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT supplier FROM block_variables.marking WHERE phone_number = '74951112233'"
+            )
+            == "Поставщик Из Описания-2"
+        )
+
+    # 10. Validation error when neither Категория nor Поставщик is present in uploaded XLSX
+    bad_xlsx = _make_xlsx_bytes(["ABC", "Номер"], [["+7 (495)", "111-22-33"]])
+    bad_res = await client.post(
+        "/api/blocks/management_description/import/xlsx",
+        files={"file": ("bad.xlsx", bad_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"mode": "merge"},
+    )
+    assert bad_res.status_code == 400

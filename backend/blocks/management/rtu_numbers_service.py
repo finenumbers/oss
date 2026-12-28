@@ -512,6 +512,18 @@ async def rebuild_rtu_numbers_and_notify(pool: asyncpg.Pool) -> dict[str, int] |
                 }
             )
             await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+
+    try:
+        from blocks.management.rtu_descriptions_service import (
+            rebuild_rtu_descriptions_and_notify,
+        )
+
+        await rebuild_rtu_descriptions_and_notify(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Downstream rebuild of block_management.rtu_descriptions failed",
+            exc_info=True,
+        )
     return stats
 
 
@@ -525,4 +537,15 @@ async def handle_refresh_rtu_numbers_action(
         row_count_estimate=stats["total"],
         last_error=None,
     )
+    try:
+        from blocks.management.rtu_descriptions_service import (
+            rebuild_rtu_descriptions_and_notify,
+        )
+
+        await rebuild_rtu_descriptions_and_notify(ctx.pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Downstream rebuild of block_management.rtu_descriptions failed after manual refresh",
+            exc_info=True,
+        )
     return stats
