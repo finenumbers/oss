@@ -142,6 +142,8 @@ _RADIUS_BLOCK_HDR_RE = re.compile(
     r"^--\s*RADIUS\.\s+(?P<kind>Accs|Acct)-(?P<dir>Request|Reply)\s+\[(?P<req_id>\d+)\]\s*--$"
 )
 
+_RADIUS_BLOCK_END_RE = re.compile(r"^-{8,}$")
+
 _RADIUS_ATTR_RE = re.compile(
     r"^(?P<key>[A-Za-z0-9_.-]+)\s*=\s*'(?P<val>.*)'$"
 )
@@ -848,22 +850,36 @@ class AntiFraudAggregator:
             if req_id is not None:
                 tx = self._txs.get((node_key, ctx, req_id))
                 if tx is not None and tx._mode in ("req_attrs", "rep_attrs"):
-                    tx.add_attr(
-                        "req" if tx._mode == "req_attrs" else "rep",
-                        m_attr.group("key"),
-                        m_attr.group("val"),
-                    )
-                    tx.append_raw(parsed.raw_line)
-                    tx._last_activity_mono = time.monotonic()
-                    self._sync_ctx_meta_from_tx(node_key, ctx, tx)
-                    return
+                    if (time.monotonic() - tx._last_activity_mono) <= 2.0:
+                        tx.add_attr(
+                            "req" if tx._mode == "req_attrs" else "rep",
+                            m_attr.group("key"),
+                            m_attr.group("val"),
+                        )
+                        tx.append_raw(parsed.raw_line)
+                        tx._last_activity_mono = time.monotonic()
+                        self._sync_ctx_meta_from_tx(node_key, ctx, tx)
+                        return
+                    tx._mode = "idle"
 
-        # Close attribute collection mode if a non-attribute line arrived for the active tx
+        # Close attribute collection mode on explicit dashed separator, any RADIUS/release event,
+        # or if the attribute block has been inactive for >2s. Keep collecting across unrelated
+        # non-RADIUS lines (e.g. `Conn[...]: Alloc pending`, `SIP.`) reordered over UDP.
         active_req_id = self._last_req_by_ctx.get((node_key, ctx))
         if active_req_id is not None:
             active_tx = self._txs.get((node_key, ctx, active_req_id))
             if active_tx is not None and active_tx._mode != "idle":
-                active_tx._mode = "idle"
+                if _RADIUS_BLOCK_END_RE.match(msg):
+                    active_tx._mode = "idle"
+                    return
+                msg_low = msg.lower()
+                if (
+                    "radius" in msg_low
+                    or "request id" in msg_low
+                    or _is_real_radius_release_line(msg)
+                    or (time.monotonic() - active_tx._last_activity_mono) > 2.0
+                ):
+                    active_tx._mode = "idle"
 
         # 2. Block header: `-- RADIUS. Accs-Request [140] --` / `-- RADIUS. Accs-Reply [140] --`
         m_hdr = _RADIUS_BLOCK_HDR_RE.match(msg)

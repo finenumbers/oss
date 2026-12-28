@@ -1037,6 +1037,45 @@ def test_antifraud_multiserver_failover_retries_and_latency_rules() -> None:
     assert sum_wrong["category"] == AF_CATEGORY_PASSED
     assert sum_wrong["exchange_status"] == AF_EXCHANGE_WRONG_TYPE
 
+    # Case 7: Non-RADIUS lines (`Conn[...]: Alloc pending`, `SIP.`) reordered over UDP
+    # mid-block inside `-- RADIUS. Accs-Request --` MUST NOT truncate attribute collection.
+    txs_interleaved = feed_all(
+        [
+            f"RADIUS. Send request. Port SIPT:049d. Access request ID[181]. Group[0] Server[0]: {dev_ip}:1812:testsecret",
+            "RADIUS. Send request. Port SIPT:049d. Request ID [181] is sent",
+            "-- RADIUS. Accs-Request [181] --",
+            "User-Name                        = '74950004444'",
+            "Password                         = ''",
+            "Conn[5049]: Alloc pending",
+            "SIP. Callref 01ff. Proc dial result [0]",
+            "Calling-Station-Id               = '79990008877'",
+            "Called-Station-Id                = '74950004444'",
+            "Acct-Session-Id                  = 'aaaa0001 bbbb0002 cccc0003 dddd0004'",
+            "h323-conf-id                     = 'eeee0001 ffff0002 11110003 22220004'",
+            "Cisco-AVPair                     = 'xpgk-request-type=number'",
+            "Cisco-AVPair                     = 'in-trunkgroup-label=10001_CityA_Op1'",
+            "Cisco-AVPair                     = 'out-trunkgroup-label=10002_CityA_RTU'",
+            "--------------------------------",
+            "Unrelated-After-End              = 'must-not-be-collected'",
+            "Request ID [181] got valid reply for accs (in 340 ms)",
+            "Request ID [181] Accs-Reply [accept]",
+        ],
+        call_ctx="C001F07",
+    )
+    assert len(txs_interleaved) == 1
+    tx_i = txs_interleaved[0]
+    assert tx_i.calling_station_id == "79990008877"
+    assert tx_i.called_station_id == "74950004444"
+    assert tx_i.acct_session_id == "aaaa0001 bbbb0002 cccc0003 dddd0004"
+    assert tx_i.h323_conf_id == "eeee0001 ffff0002 11110003 22220004"
+    assert tx_i.in_trunk == "10001_CityA_Op1"
+    assert tx_i.out_trunk == "10002_CityA_RTU"
+    assert tx_i.request_type == "number"
+    assert tx_i.reply_status == "accept"
+    assert tx_i.reply_time_ms == 340
+    assert all(a["key"] != "Unrelated-After-End" for a in tx_i.request_attrs)
+    assert len(tx_i.request_attrs) == 9
+
 
 @pytest.mark.asyncio
 async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_backfill(
