@@ -878,6 +878,13 @@ async def test_oprs_networks_xlsx_import_export_roundtrip(
     assert meta["import_xlsx_enabled"] is True
     assert [c["label"] for c in meta["columns"]] == ["Сеть", "ИНН", "Оператор связи"]
     assert meta["columns"][1]["link_template"] == "https://dadata.ru/find/party/{value}/"
+    assert meta["row_highlights"] == [
+        {"column": "network", "equals": "Билайн", "tone": "warning", "case_insensitive": True},
+        {"column": "network", "equals": "МТС", "tone": "danger", "case_insensitive": True},
+        {"column": "network", "equals": "Мегафон", "tone": "success", "case_insensitive": True},
+        {"column": "network", "equals": "Т2", "tone": "neutral", "case_insensitive": True},
+        {"column": "network", "equals": "T2", "tone": "neutral", "case_insensitive": True},
+    ]
 
     # 2. Import fails cleanly with HTTP 400 when DaData API key is not configured
     sample_xlsx = _make_xlsx_bytes(

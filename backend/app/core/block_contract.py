@@ -136,17 +136,23 @@ class RowHighlightSpec:
 
     column: str
     equals: str
-    tone: Literal["critical", "danger", "warning", "info", "success", "muted", "dark"] = "danger"
+    tone: Literal[
+        "critical", "danger", "warning", "info", "success", "muted", "neutral", "dark"
+    ] = "danger"
+    case_insensitive: bool = False
 
     def __post_init__(self) -> None:
         validate_identifier(self.column, "row_highlight column")
 
     def to_meta(self) -> dict[str, Any]:
-        return {
+        meta: dict[str, Any] = {
             "column": self.column,
             "equals": self.equals,
             "tone": self.tone,
         }
+        if self.case_insensitive:
+            meta["case_insensitive"] = True
+        return meta
 
 
 @dataclass(frozen=True, slots=True)

@@ -1030,6 +1030,17 @@ input {
   background: #e2e8f0;
 }
 
+.oss-tr.is-tone-neutral .oss-td {
+  background: #f1f5f9;
+  color: #334155;
+  border-bottom-color: #cbd5e1;
+  border-right-color: #e2e8f0;
+}
+
+.oss-tr.is-tone-neutral:hover .oss-td {
+  background: #e2e8f0;
+}
+
 .oss-tr.is-tone-dark .oss-td {
   background: #0a0a0a;
   color: #ffffff;

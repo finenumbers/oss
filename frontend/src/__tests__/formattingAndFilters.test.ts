@@ -182,4 +182,23 @@ describe('DataTable cell formatting, safe links, row gaps, and highlights', () =
       ),
     ).toBeNull();
   });
+
+  it('highlights OPRS networks by carrier name case-insensitively', () => {
+    const oprsRules: RowHighlightSpec[] = [
+      { column: 'network', equals: 'Билайн', tone: 'warning', case_insensitive: true },
+      { column: 'network', equals: 'МТС', tone: 'danger', case_insensitive: true },
+      { column: 'network', equals: 'Мегафон', tone: 'success', case_insensitive: true },
+      { column: 'network', equals: 'Т2', tone: 'neutral', case_insensitive: true },
+      { column: 'network', equals: 'T2', tone: 'neutral', case_insensitive: true },
+    ];
+    expect(resolveRowTone({ network: 'Билайн' }, oprsRules)).toBe('warning');
+    expect(resolveRowTone({ network: 'билайн' }, oprsRules)).toBe('warning');
+    expect(resolveRowTone({ network: 'МТС' }, oprsRules)).toBe('danger');
+    expect(resolveRowTone({ network: 'мтс' }, oprsRules)).toBe('danger');
+    expect(resolveRowTone({ network: 'Мегафон' }, oprsRules)).toBe('success');
+    expect(resolveRowTone({ network: 'МегаФон' }, oprsRules)).toBe('success');
+    expect(resolveRowTone({ network: 'Т2' }, oprsRules)).toBe('neutral');
+    expect(resolveRowTone({ network: 'T2' }, oprsRules)).toBe('neutral');
+    expect(resolveRowTone({ network: 'Прочие' }, oprsRules)).toBeNull();
+  });
 });

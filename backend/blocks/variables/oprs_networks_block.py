@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.core.block_contract import BlockDefinition, ColumnSpec
+from app.core.block_contract import BlockDefinition, ColumnSpec, RowHighlightSpec
 from blocks.variables.oprs_networks_service import import_oprs_networks_xlsx
 
 VARIABLES_OPRS_NETWORKS_COLUMNS: tuple[ColumnSpec, ...] = (
@@ -33,6 +33,14 @@ VARIABLES_OPRS_NETWORKS_COLUMNS: tuple[ColumnSpec, ...] = (
     ),
 )
 
+VARIABLES_OPRS_NETWORKS_HIGHLIGHTS: tuple[RowHighlightSpec, ...] = (
+    RowHighlightSpec(column="network", equals="Билайн", tone="warning", case_insensitive=True),
+    RowHighlightSpec(column="network", equals="МТС", tone="danger", case_insensitive=True),
+    RowHighlightSpec(column="network", equals="Мегафон", tone="success", case_insensitive=True),
+    RowHighlightSpec(column="network", equals="Т2", tone="neutral", case_insensitive=True),
+    RowHighlightSpec(column="network", equals="T2", tone="neutral", case_insensitive=True),
+)
+
 VARIABLES_OPRS_NETWORKS_BLOCK = BlockDefinition(
     id="variables_oprs_networks",
     title="Сети ОПРС",
@@ -53,6 +61,7 @@ VARIABLES_OPRS_NETWORKS_BLOCK = BlockDefinition(
     default_sort_dir="asc",
     page_size=100,
     columns=VARIABLES_OPRS_NETWORKS_COLUMNS,
+    row_highlights=VARIABLES_OPRS_NETWORKS_HIGHLIGHTS,
     migrations_dir=Path(__file__).resolve().parent / "migrations",
     migrations_scope="block:block_variables",
     global_search_enabled=True,

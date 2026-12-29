@@ -62,7 +62,8 @@ export interface ToolbarOption {
 export interface RowHighlightSpec {
   column: string;
   equals: string;
-  tone: 'critical' | 'danger' | 'warning' | 'info' | 'success' | 'muted' | 'dark';
+  tone: 'critical' | 'danger' | 'warning' | 'info' | 'success' | 'muted' | 'neutral' | 'dark';
+  case_insensitive?: boolean;
 }
 
 export interface RowGapSpec {

@@ -308,6 +308,8 @@ describe('CSS tokens and Stage 4 styling invariants', () => {
     expect(appCss).toContain('.oss-cell-action-btn');
     expect(appCss).toContain('.oss-tr.is-tone-warning .oss-td');
     expect(appCss).toContain('.oss-tr.is-tone-warning:hover .oss-td');
+    expect(appCss).toContain('.oss-tr.is-tone-neutral .oss-td');
+    expect(appCss).toContain('.oss-tr.is-tone-neutral:hover .oss-td');
     expect(appCss).toContain('.oss-toolbar-toggle.tone-warning.is-active');
     expect(appCss).toContain('.oss-toggle-badge.tone-warning');
     expect(appCss).toContain('.oss-chip-text');

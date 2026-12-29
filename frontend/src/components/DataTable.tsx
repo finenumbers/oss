@@ -192,7 +192,13 @@ export function resolveRowTone(
   if (!rules || rules.length === 0) return null;
   for (const rule of rules) {
     const raw = row[rule.column];
-    if (raw !== null && raw !== undefined && String(raw) === rule.equals) {
+    if (raw === null || raw === undefined) continue;
+    const actual = String(raw);
+    if (rule.case_insensitive) {
+      if (actual.trim().toLowerCase() === rule.equals.trim().toLowerCase()) {
+        return rule.tone;
+      }
+    } else if (actual === rule.equals) {
       return rule.tone;
     }
   }
