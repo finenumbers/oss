@@ -40,8 +40,10 @@ from blocks.smg_syslog.parser import (
     AntiFraudAggregator,
     AntiFraudTransaction,
     decode_syslog_datagram,
+    format_unique_tag_spaced,
     normalize_unique_tag,
     parse_syslog_line,
+    split_syslog_datagram_lines,
     summarize_antifraud_exchange,
 )
 
@@ -194,7 +196,7 @@ class SmgSyslogRuntime:
         source_address: str = src.address
         source_timezone = src.timezone
 
-        lines = [ln for ln in text.splitlines() if ln.strip()]
+        lines = split_syslog_datagram_lines(text)
         if not lines:
             return 0
 
@@ -545,11 +547,16 @@ class SmgSyslogRuntime:
                         affected_sids.add(tx.acct_session_id)
                     if norm_tag:
                         affected_tags.add(norm_tag)
+                        spaced_tag = format_unique_tag_spaced(norm_tag)
+                        if spaced_tag:
+                            affected_sids.add(spaced_tag)
 
                 # Opportunistically backfill any already-loaded CDR details rows waiting on late Syslog,
                 # recomputing full multi-server summary across ALL transactions of each call so e.g.
                 # `Timeout -> Accept` or `Timeout -> Reject` updates all 5 AntiFraud columns accurately.
-                if affected_sids or affected_tags:
+                # Uses exact `radius_acct_session_id = ANY($3)` to hit `idx_smg_cdr_details_radius_sid` (<0.1ms)
+                # instead of an unindexed `regexp_replace` scan across 4 days of CDRs.
+                if affected_sids:
                     has_details = await conn.fetchval(
                         "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
                     )
@@ -557,23 +564,17 @@ class SmgSyslogRuntime:
                         min_call_dt = min(tx.event_time for tx in txs) - timedelta(days=2)
                         max_call_dt = max(tx.event_time for tx in txs) + timedelta(days=2)
                         sids_list = sorted(affected_sids)
-                        tags_list = sorted(affected_tags)
                         cdr_rows = await conn.fetch(
                             """
                             SELECT id, call_time, radius_acct_session_id, rejecting_radius_server
                             FROM block_smg_cdr.cdr_details
                             WHERE call_time >= $1
                               AND call_time <= $2
-                              AND radius_acct_session_id IS NOT NULL
-                              AND (
-                                  radius_acct_session_id = ANY($3::text[])
-                                  OR lower(regexp_replace(radius_acct_session_id, '[^0-9a-fA-F]', '', 'g')) = ANY($4::text[])
-                              )
+                              AND radius_acct_session_id = ANY($3::text[])
                             """,
                             min_call_dt,
                             max_call_dt,
                             sids_list,
-                            tags_list,
                         )
                         if cdr_rows:
                             servers_by_ip = await load_antifraud_servers_by_ip(conn)
@@ -597,7 +598,14 @@ class SmgSyslogRuntime:
                                     id, event_time, packet_kind, request_id, radius_server,
                                     request_type, acct_session_id, h323_conf_id, unique_tag,
                                     reply_status, reply_time_ms, release_cause,
-                                    send_count, attempts, retries_exhausted, call_released, raw_lines
+                                    send_count, attempts, retries_exhausted, call_released,
+                                    CASE
+                                        WHEN NOT call_released
+                                         AND release_cause IS NULL
+                                         AND lower(COALESCE(reply_status, '')) IN ('reject', 'timeout')
+                                        THEN raw_lines
+                                        ELSE NULL
+                                    END AS raw_lines
                                 FROM block_smg_syslog.antifraud_transactions
                                 WHERE h323_conf_id = ANY($1::text[])
                                    OR acct_session_id = ANY($1::text[])
@@ -908,6 +916,11 @@ class SmgSyslogRuntime:
 
     async def shutdown(self) -> None:
         await self.flush_once(force_antifraud=True)
+        # Drain any remaining queued events beyond the per-tick batch cap before exit
+        while self._event_queue:
+            flushed = await self._flush_events_db()
+            if flushed <= 0:
+                break
         self._archive.close_all_for_shutdown()
 
 

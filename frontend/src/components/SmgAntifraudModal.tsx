@@ -406,6 +406,13 @@ export const SmgAntifraudModal: React.FC<SmgAntifraudModalProps> = ({ target, on
                           <div className="oss-af-attr-box">
                             <div className="oss-af-attr-box-title">
                               Атрибуты запроса ({tx.request_attrs.length})
+                              {tx.request_attrs_inherited && (
+                                <span style={{ fontWeight: 400, opacity: 0.75 }}>
+                                  {tx.request_attrs_source_request_id
+                                    ? ` — из запроса ${tx.request_attrs_source_request_id}`
+                                    : ' — из первого запроса'}
+                                </span>
+                              )}
                             </div>
                             <table className="oss-table oss-af-attr-table">
                               <thead>

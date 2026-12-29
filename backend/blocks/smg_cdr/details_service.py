@@ -386,7 +386,14 @@ async def _fetch_antifraud_status_by_sid(
             id, event_time, packet_kind, request_id, radius_server,
             request_type, acct_session_id, h323_conf_id, unique_tag,
             reply_status, reply_time_ms, release_cause,
-            send_count, attempts, retries_exhausted, call_released, raw_lines
+            send_count, attempts, retries_exhausted, call_released,
+            CASE
+                WHEN NOT call_released
+                 AND release_cause IS NULL
+                 AND lower(COALESCE(reply_status, '')) IN ('reject', 'timeout')
+                THEN raw_lines
+                ELSE NULL
+            END AS raw_lines
         FROM block_smg_syslog.antifraud_transactions
         WHERE h323_conf_id = ANY($1::text[])
            OR acct_session_id = ANY($1::text[])

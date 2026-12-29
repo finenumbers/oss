@@ -534,6 +534,29 @@ async def test_smg_parking_end_to_end_structured_packets_node_sync_and_detail_ap
     assert rows_after[0]["smg_node_name"] == "Город Б"
     assert rows_after[1]["smg_node_name"] == "Город А"
 
+    # 8b. Verify SQL refresh falls back to `nas_ip_address` when `src_ip` is an unconfigured NAT IP
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE block_smg_parking.log_entries
+            SET src_ip = '10.255.255.1', smg_node_name = $1, smg_source_marker = NULL
+            WHERE id = $2
+            """,
+            UNKNOWN_SMG_NODE_LABEL,
+            pkt1_id,
+        )
+        from blocks.smg_parking.collector import refresh_smg_parking_nodes_in_tx
+
+        async with conn.transaction():
+            rematched = await refresh_smg_parking_nodes_in_tx(conn)
+        assert rematched == 1
+        row_nat = await conn.fetchrow(
+            "SELECT smg_node_name, smg_source_marker FROM block_smg_parking.log_entries WHERE id = $1",
+            pkt1_id,
+        )
+        assert row_nat["smg_node_name"] == "Город А"
+        assert row_nat["smg_source_marker"] == "SMG-CITY-A"
+
     # 9. Verify global search and XLSX export
     search_resp = await client.post(
         f"/api/blocks/{SMG_PARKING_BLOCK_ID}/rows",

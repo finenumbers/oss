@@ -867,10 +867,33 @@ async def get_smg_cdr_antifraud_data(
                     }
                 )
 
+    # On failover legs (`Dev -> Prod -> Parking`), Eltex SMG reuses the initial RADIUS packet
+    # without re-printing `-- RADIUS. Accs-Request --`. Inherit the primary leg's request attributes
+    # transparently for display so failover cards show the exact packet sent without duplicating DB JSONB.
+    primary_req_attrs: list[dict[str, Any]] = []
+    primary_req_id: str | None = None
+    primary_req_type: str | None = None
+    primary_in_trunk: str | None = None
+    primary_out_trunk: str | None = None
+    for tr in tx_rows:
+        attrs = _decode_json_list(tr["request_attrs"])
+        if attrs and not primary_req_attrs:
+            primary_req_attrs = attrs
+            primary_req_id = str(tr["request_id"]).strip() if tr["request_id"] else None
+        if tr["request_type"] and not primary_req_type:
+            primary_req_type = str(tr["request_type"])
+        if tr["in_trunk"] and not primary_in_trunk:
+            primary_in_trunk = str(tr["in_trunk"])
+        if tr["out_trunk"] and not primary_out_trunk:
+            primary_out_trunk = str(tr["out_trunk"])
+
     transactions: list[dict[str, Any]] = []
     for tr in tx_rows:
         srv_ip = normalize_radius_server_ip(tr["radius_server"])
         srv_cfg = servers_by_ip.get(srv_ip) if srv_ip else None
+        own_req_attrs = _decode_json_list(tr["request_attrs"])
+        inherited_attrs = bool(not own_req_attrs and primary_req_attrs)
+        effective_req_attrs = primary_req_attrs if inherited_attrs else own_req_attrs
         transactions.append(
             {
                 "id": int(tr["id"]),
@@ -886,13 +909,13 @@ async def get_smg_cdr_antifraud_data(
                 "radius_server_role": srv_cfg.role if srv_cfg else None,
                 "radius_group": tr["radius_group"],
                 "radius_server_idx": tr["radius_server_idx"],
-                "request_type": tr["request_type"],
+                "request_type": tr["request_type"] or primary_req_type,
                 "acct_session_id": tr["acct_session_id"],
                 "h323_conf_id": tr["h323_conf_id"],
                 "calling_station_id": tr["calling_station_id"],
                 "called_station_id": tr["called_station_id"],
-                "in_trunk": tr["in_trunk"],
-                "out_trunk": tr["out_trunk"],
+                "in_trunk": tr["in_trunk"] or primary_in_trunk,
+                "out_trunk": tr["out_trunk"] or primary_out_trunk,
                 "reply_status": str(tr["reply_status"]),
                 "reply_time_ms": tr["reply_time_ms"],
                 "reply_message": tr["reply_message"],
@@ -901,7 +924,9 @@ async def get_smg_cdr_antifraud_data(
                 "attempts": _decode_json_list(tr.get("attempts")),
                 "retries_exhausted": bool(tr.get("retries_exhausted")),
                 "call_released": bool(tr.get("call_released")),
-                "request_attrs": _decode_json_list(tr["request_attrs"]),
+                "request_attrs": effective_req_attrs,
+                "request_attrs_inherited": inherited_attrs,
+                "request_attrs_source_request_id": primary_req_id if inherited_attrs else None,
                 "reply_attrs": _decode_json_list(tr["reply_attrs"]),
                 "raw_lines": str(tr["raw_lines"] or ""),
             }

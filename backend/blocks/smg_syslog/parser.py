@@ -186,6 +186,12 @@ _RADIUS_SEQ_UPDATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Recognizes the start of a new syslog message inside a UDP datagram (PRI, Eltex `<app> HH:MM:SS` / ISO, or RFC 3164)
+_SYSLOG_LINE_START_RE = re.compile(
+    r"^(?:<\d{1,3}>|<[A-Za-z0-9_.-]+>\s*(?:\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2})|[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+)"
+)
+_DATAGRAM_NEWLINE_RE = re.compile(r"\r\n|\n|\r")
+
 _INT4_MAX = 2_147_483_647
 _UNNAMED_SERVER = "сервер не назван"
 
@@ -214,6 +220,14 @@ def normalize_unique_tag(raw: str | None) -> str | None:
     if cleaned[8:] == "0" * 24:
         return None
     return cleaned
+
+
+def format_unique_tag_spaced(norm_tag: str | None) -> str | None:
+    """Format a normalized 32-hex tag into SMG canonical `8-8-8-8` space-separated lowercase form."""
+    tag = normalize_unique_tag(norm_tag)
+    if not tag:
+        return None
+    return f"{tag[0:8]} {tag[8:16]} {tag[16:24]} {tag[24:32]}"
 
 
 def _is_timeout_continue_line(text: str) -> bool:
@@ -403,17 +417,50 @@ class ParsedSyslogLine:
 
 
 def decode_syslog_datagram(data: bytes) -> str:
-    """Decode raw UDP syslog bytes cleanly (UTF-8 first, CP1251 fallback, strip trailing CRLF/NUL)."""
+    """Decode raw UDP syslog bytes cleanly (UTF-8 first, CP1251 fallback, strip trailing CRLF/NUL).
+
+    Embedded NUL bytes are escaped to `\\x00` so PostgreSQL UTF-8 TEXT/JSONB inserts never fail.
+    """
     cleaned = data.rstrip(b"\r\n\x00")
     if not cleaned:
         return ""
     try:
-        return cleaned.decode("utf-8")
+        text = cleaned.decode("utf-8")
     except UnicodeDecodeError:
         try:
-            return cleaned.decode("cp1251")
+            text = cleaned.decode("cp1251")
         except UnicodeDecodeError:
-            return cleaned.decode("utf-8", errors="replace")
+            text = cleaned.decode("utf-8", errors="replace")
+    if "\x00" in text:
+        text = text.replace("\x00", "\\x00")
+    return text
+
+
+def split_syslog_datagram_lines(text: str) -> list[str]:
+    """Split a decoded UDP syslog datagram into logical syslog lines without breaking binary values.
+
+    Unlike `str.splitlines()`, this:
+    1. Does NOT split on non-CRLF Unicode line separators (`\\x0b`, `\\x0c`, `\\x1c`-`\\x1e`, `\\x85`)
+       that regularly appear inside raw binary RADIUS `Message-Authenticator` attributes.
+    2. Only starts a new logical line on `\\r`/`\\n` when the following segment begins with a genuine
+       syslog header (`<PRI>`, `<smg1016m>`, `<pa_sip>`, or RFC 3164 timestamp); otherwise keeps
+       embedded CR/LF as escaped `\\n` inside the same logical line so archives, `events`, and
+       RADIUS attribute parsing stay intact.
+    """
+    if not text:
+        return []
+    raw_parts = _DATAGRAM_NEWLINE_RE.split(text)
+    merged: list[str] = []
+    for part in raw_parts:
+        if not merged:
+            if part.strip():
+                merged.append(part)
+            continue
+        if _SYSLOG_LINE_START_RE.match(part):
+            merged.append(part)
+        elif part != "":
+            merged[-1] = f"{merged[-1]}\\n{part}"
+    return [ln for ln in merged if ln.strip()]
 
 
 def parse_syslog_line(
@@ -548,6 +595,9 @@ class _CallCtxMeta:
     acct_session_id: str | None = None
     calling_station_id: str | None = None
     called_station_id: str | None = None
+    request_type: str | None = None
+    in_trunk: str | None = None
+    out_trunk: str | None = None
     last_activity_mono: float = field(default_factory=time.monotonic)
 
 
@@ -588,6 +638,7 @@ class AntiFraudTransaction:
     _mode: str = "idle"  # 'idle' | 'req_attrs' | 'rep_attrs'
     _saw_explicit_send: bool = False
     _has_authoritative_ms: bool = False
+    _got_valid_reply: bool = False
     _last_activity_mono: float = field(default_factory=time.monotonic)
     _completed_mono: float | None = None
 
@@ -600,6 +651,7 @@ class AntiFraudTransaction:
             self.attempts.append(
                 {
                     "attempt": 1,
+                    "request_id": self.request_id,
                     "server": self.radius_server,
                     "ip": normalize_radius_server_ip(self.radius_server),
                     "outcome": self.reply_status,
@@ -617,17 +669,24 @@ class AntiFraudTransaction:
             self.ensure_at_least_one_attempt()
         self.send_count = max(1, len(self.attempts))
         srv_ip = normalize_radius_server_ip(self.radius_server)
-        for att in self.attempts:
+        last_pending_idx: int | None = None
+        for idx, att in enumerate(self.attempts):
+            if not att.get("request_id") and self.request_id:
+                att["request_id"] = self.request_id
             if not att.get("server") and self.radius_server:
                 att["server"] = self.radius_server
             if not att.get("ip") and srv_ip:
                 att["ip"] = srv_ip
             if att.get("outcome") == "pending":
+                last_pending_idx = idx
+        for idx, att in enumerate(self.attempts):
+            if att.get("outcome") == "pending":
                 if self.retries_exhausted:
-                    att["exhausted"] = True
                     att["closed"] = True
+                    att["exhausted"] = idx == last_pending_idx
                 elif self.reply_status == "timeout":
                     att["closed"] = True
+                    att["exhausted"] = False
 
     def add_attr(self, target: str, key: str, value: str) -> None:
         entry: dict[str, str] = {"key": key, "value": value}
@@ -703,6 +762,13 @@ class AntiFraudAggregator:
         self._ctx_meta: dict[tuple[str, str], _CallCtxMeta] = {}
         # Pending server info parsed from `Access request ID[N]... Server[S]: IP:PORT` before `is sent`
         self._pending_send_meta: dict[tuple[str, str, str], dict[str, Any]] = {}
+        # Sequence-number updates on resend (`Sequence number updated [old]->[new]`) awaiting target server check
+        self._pending_resend_seq: dict[tuple[str, str, str], str] = {}
+        # Merged alias mapping `(node_key, call_ctx, new_req_id) -> primary_req_id` when retry stays on same server
+        self._req_id_alias: dict[tuple[str, str, str], str] = {}
+
+    def _resolve_req_id(self, node_key: str, call_ctx: str, req_id: str) -> str:
+        return self._req_id_alias.get((node_key, call_ctx, req_id), req_id)
 
     def _ctx_txs(self, node_key: str, call_ctx: str) -> list[AntiFraudTransaction]:
         return [tx for (nk, cc, _), tx in self._txs.items() if nk == node_key and cc == call_ctx]
@@ -727,6 +793,12 @@ class AntiFraudAggregator:
             meta.calling_station_id = tx.calling_station_id
         if tx.called_station_id and not meta.called_station_id:
             meta.called_station_id = tx.called_station_id
+        if tx.request_type and not meta.request_type:
+            meta.request_type = tx.request_type
+        if tx.in_trunk and not meta.in_trunk:
+            meta.in_trunk = tx.in_trunk
+        if tx.out_trunk and not meta.out_trunk:
+            meta.out_trunk = tx.out_trunk
 
         # Propagate call-level identifiers to every transaction in the same call_ctx
         for other in self._ctx_txs(node_key, call_ctx):
@@ -744,6 +816,12 @@ class AntiFraudAggregator:
             tx.calling_station_id = meta.calling_station_id
         if meta.called_station_id and not tx.called_station_id:
             tx.called_station_id = meta.called_station_id
+        if meta.request_type and not tx.request_type:
+            tx.request_type = meta.request_type
+        if meta.in_trunk and not tx.in_trunk:
+            tx.in_trunk = meta.in_trunk
+        if meta.out_trunk and not tx.out_trunk:
+            tx.out_trunk = meta.out_trunk
 
     def _get_or_create(
         self,
@@ -793,7 +871,8 @@ class AntiFraudAggregator:
 
     def _find_latest_tx(self, node_key: str, call_ctx: str, req_id: str | None = None) -> AntiFraudTransaction | None:
         if req_id is not None:
-            tx = self._txs.get((node_key, call_ctx, req_id))
+            resolved = self._resolve_req_id(node_key, call_ctx, req_id)
+            tx = self._txs.get((node_key, call_ctx, resolved))
             if tx is not None:
                 return tx
         last_req = self._last_req_by_ctx.get((node_key, call_ctx))
@@ -884,7 +963,7 @@ class AntiFraudAggregator:
         # 2. Block header: `-- RADIUS. Accs-Request [140] --` / `-- RADIUS. Accs-Reply [140] --`
         m_hdr = _RADIUS_BLOCK_HDR_RE.match(msg)
         if m_hdr:
-            req_id = m_hdr.group("req_id")
+            req_id = self._resolve_req_id(node_key, ctx, m_hdr.group("req_id"))
             tx = self._get_or_create(
                 node_key=node_key,
                 source_marker=source_marker,
@@ -902,8 +981,32 @@ class AntiFraudAggregator:
             return
 
         # 3. Skip/timeout diagnostic lines during failover (`is timed out`, `Skipping server[N]`, `Sequence number updated`)
-        # Never create a phantom sent transaction for skipped servers, but preserve raw context on latest active tx.
-        if _RADIUS_SEND_SKIP_RE.search(msg) or _RADIUS_SEQ_UPDATE_RE.search(msg):
+        # Track `Sequence number updated [old]->[new]` when `old` is an active pending transaction so a retry
+        # on the SAME server (e.g. Server[1] skipping timed-out Server[0]) merges into one transaction.
+        m_seq = _RADIUS_SEQ_UPDATE_RE.search(msg)
+        if m_seq:
+            raw_old_id = m_seq.group("old_id")
+            new_id = m_seq.group("new_id")
+            chained_old_id = self._pending_resend_seq.get((node_key, ctx, raw_old_id), raw_old_id)
+            primary_old_id = self._resolve_req_id(node_key, ctx, chained_old_id)
+            old_tx = self._txs.get((node_key, ctx, primary_old_id))
+            if (
+                old_tx is not None
+                and old_tx.reply_status == "pending"
+                and not old_tx.retries_exhausted
+                and primary_old_id != new_id
+            ):
+                self._pending_resend_seq[(node_key, ctx, new_id)] = primary_old_id
+                old_tx.append_raw(parsed.raw_line)
+                old_tx._last_activity_mono = time.monotonic()
+                return
+            latest_tx = self._find_latest_tx(node_key, ctx)
+            if latest_tx is not None:
+                latest_tx.append_raw(parsed.raw_line)
+                latest_tx._last_activity_mono = time.monotonic()
+            return
+
+        if _RADIUS_SEND_SKIP_RE.search(msg):
             latest_tx = self._find_latest_tx(node_key, ctx)
             if latest_tx is not None:
                 latest_tx.append_raw(parsed.raw_line)
@@ -913,12 +1016,28 @@ class AntiFraudAggregator:
         # 4. `RADIUS. Send request. ... Access request ID[140]. Group[0] Server[0]: IP:PORT:SECRET`
         m_send = _RADIUS_SEND_RE.search(msg)
         if m_send:
-            req_id = m_send.group("req_id") or self._last_req_by_ctx.get((node_key, ctx))
-            if req_id is None:
+            raw_req_id = m_send.group("req_id") or self._last_req_by_ctx.get((node_key, ctx))
+            if raw_req_id is None:
                 return
             kind_raw = (m_send.group("kind") or "").lower()
             packet_kind = "accounting" if kind_raw == "accounting" else "access"
             srv_addr = f"{m_send.group('srv_host')}:{m_send.group('srv_port')}"
+
+            # If this send follows a `Sequence number updated [old]->[new]` on an active pending tx
+            # targeting the SAME RADIUS server IP, alias `raw_req_id` to the existing transaction.
+            req_id = self._resolve_req_id(node_key, ctx, raw_req_id)
+            linked_old_id = self._pending_resend_seq.pop((node_key, ctx, raw_req_id), None)
+            if linked_old_id is not None:
+                old_tx = self._txs.get((node_key, ctx, linked_old_id))
+                if (
+                    old_tx is not None
+                    and old_tx.reply_status == "pending"
+                    and not old_tx.retries_exhausted
+                    and normalize_radius_server_ip(old_tx.radius_server) == normalize_radius_server_ip(srv_addr)
+                ):
+                    self._req_id_alias[(node_key, ctx, raw_req_id)] = linked_old_id
+                    req_id = linked_old_id
+
             send_meta = {
                 "port_name": m_send.group("port"),
                 "packet_kind": packet_kind,
@@ -952,7 +1071,8 @@ class AntiFraudAggregator:
         # 5. Actual packet transmission: `Request ID [077] is sent` / `Request ID [081] send.`
         m_sent = _RADIUS_IS_SENT_RE.search(msg)
         if m_sent:
-            req_id = m_sent.group("req_id")
+            raw_req_id = m_sent.group("req_id")
+            req_id = self._resolve_req_id(node_key, ctx, raw_req_id)
             tx = self._get_or_create(
                 node_key=node_key,
                 source_marker=source_marker,
@@ -962,7 +1082,7 @@ class AntiFraudAggregator:
                 parsed=parsed,
             )
             tx._saw_explicit_send = True
-            # If this is the first send of a new Request ID, any previous unanswered Request ID on the same call_ctx is exhausted
+            # If this is the first send of a new server transaction, any previous unanswered tx on the same call_ctx is exhausted
             if len(tx.attempts) == 0:
                 for prev in self._ctx_txs(node_key, ctx):
                     if prev is tx:
@@ -970,21 +1090,27 @@ class AntiFraudAggregator:
                     if prev.reply_status == "pending":
                         prev.reply_status = "timeout"
                         prev.retries_exhausted = True
-                        for att in prev.attempts:
+                        last_p_idx = None
+                        for idx_a, att in enumerate(prev.attempts):
                             if att.get("outcome") == "pending":
-                                att["exhausted"] = True
                                 att["closed"] = True
+                                att["exhausted"] = False
+                                last_p_idx = idx_a
+                        if last_p_idx is not None:
+                            prev.attempts[last_p_idx]["exhausted"] = True
                         if prev._completed_mono is None:
                             prev._completed_mono = time.monotonic()
             else:
-                # Re-sending same Request ID closes the previous unanswered attempt
+                # Re-sending closes the previous unanswered attempt (not yet exhausted)
                 prev_att = tx.attempts[-1]
                 if prev_att.get("outcome") == "pending":
                     prev_att["closed"] = True
+                    prev_att["exhausted"] = False
 
             tx.attempts.append(
                 {
                     "attempt": len(tx.attempts) + 1,
+                    "request_id": raw_req_id,
                     "server": tx.radius_server,
                     "ip": normalize_radius_server_ip(tx.radius_server),
                     "outcome": "pending",
@@ -1001,7 +1127,7 @@ class AntiFraudAggregator:
         # 6. Authoritative reply latency: `Request ID [083] got valid reply for accs (in 55 ms)`
         m_valid_ms = _RADIUS_VALID_REPLY_MS_RE.search(msg)
         if m_valid_ms:
-            req_id = m_valid_ms.group("req_id")
+            req_id = self._resolve_req_id(node_key, ctx, m_valid_ms.group("req_id"))
             tx = self._get_or_create(
                 node_key=node_key,
                 source_marker=source_marker,
@@ -1010,6 +1136,7 @@ class AntiFraudAggregator:
                 req_id=req_id,
                 parsed=parsed,
             )
+            tx._got_valid_reply = True
             ms_val = _safe_reply_ms(m_valid_ms.group("ms"))
             if ms_val is not None:
                 tx.reply_time_ms = ms_val
@@ -1023,7 +1150,7 @@ class AntiFraudAggregator:
         #    or bare `Request ID [083] Accs-Reply [reject]. Time [55:55]`
         m_proc = _RADIUS_PROC_REPLY_RE.search(msg)
         if m_proc:
-            req_id = m_proc.group("req_id")
+            req_id = self._resolve_req_id(node_key, ctx, m_proc.group("req_id"))
             tx = self._get_or_create(
                 node_key=node_key,
                 source_marker=source_marker,
@@ -1060,16 +1187,25 @@ class AntiFraudAggregator:
         # 8. Retries exhausted: `Request ID[077]. Retries are exhausted` / `srv-retries exhausted`
         m_exh = _RADIUS_EXHAUSTED_RE.search(msg)
         if m_exh:
-            req_id = m_exh.group("req_id") or self._last_req_by_ctx.get((node_key, ctx))
+            raw_exh_id = m_exh.group("req_id")
+            req_id = (
+                self._resolve_req_id(node_key, ctx, raw_exh_id)
+                if raw_exh_id
+                else self._last_req_by_ctx.get((node_key, ctx))
+            )
             tx = self._find_latest_tx(node_key, ctx, req_id)
             if tx is not None:
                 tx.retries_exhausted = True
                 if tx.reply_status == "pending":
                     tx.reply_status = "timeout"
-                for att in tx.attempts:
+                last_p_idx = None
+                for idx_a, att in enumerate(tx.attempts):
                     if att.get("outcome") == "pending":
-                        att["exhausted"] = True
                         att["closed"] = True
+                        att["exhausted"] = False
+                        last_p_idx = idx_a
+                if last_p_idx is not None:
+                    tx.attempts[last_p_idx]["exhausted"] = True
                 tx.append_raw(parsed.raw_line)
                 tx._completed_mono = time.monotonic()
                 tx._last_activity_mono = time.monotonic()
@@ -1078,11 +1214,12 @@ class AntiFraudAggregator:
         # 9. Resend / request timeout: `Request ID[079]. Resend request. Attempt 2 out of 2`
         m_resend = _RADIUS_RESEND_RE.search(msg)
         if m_resend:
-            req_id = m_resend.group("req_id")
+            req_id = self._resolve_req_id(node_key, ctx, m_resend.group("req_id"))
             tx = self._find_latest_tx(node_key, ctx, req_id)
             if tx is not None:
                 if tx.attempts and tx.attempts[-1].get("outcome") == "pending":
                     tx.attempts[-1]["closed"] = True
+                    tx.attempts[-1]["exhausted"] = False
                 tx.append_raw(parsed.raw_line)
                 tx._last_activity_mono = time.monotonic()
             return
@@ -1186,8 +1323,6 @@ class AntiFraudAggregator:
                 if ctx_key not in active_pending_ctxs or tx._completed_mono == 0.0:
                     ready_keys.append(key)
             elif (now - tx._last_activity_mono) >= self._pending_timeout:
-                if tx.reply_status == "pending":
-                    tx.reply_status = "timeout"
                 ready_keys.append(key)
 
         result: list[AntiFraudTransaction] = []
@@ -1196,6 +1331,24 @@ class AntiFraudAggregator:
             self._pending_send_meta.pop(key, None)
             if tx is None:
                 continue
+            # Resolve any still-pending transaction on timeout or forced shutdown so we never persist stuck `pending`
+            # or falsely classify a call that already received `got valid reply for accs (in N ms)` as `timeout`.
+            if tx.reply_status == "pending":
+                if tx._got_valid_reply:
+                    if tx.call_released:
+                        tx.reply_status = "reject"
+                    else:
+                        tx.reply_status = "response" if tx.packet_kind == "accounting" else "accept"
+                    att = tx.ensure_at_least_one_attempt()
+                    att["outcome"] = tx.reply_status
+                    att["closed"] = False
+                    att["exhausted"] = False
+                    att["released"] = tx.reply_status == "reject" and tx.call_released
+                    if tx.reply_time_ms is not None:
+                        att["reply_time_ms"] = tx.reply_time_ms
+                else:
+                    tx.reply_status = "timeout"
+
             ctx_key = (key[0], key[1])
             meta = self._ctx_meta.get(ctx_key)
             if meta is not None:
@@ -1203,6 +1356,13 @@ class AntiFraudAggregator:
             tx.finalize_attempts()
             if self._last_req_by_ctx.get(ctx_key) == key[2]:
                 self._last_req_by_ctx.pop(ctx_key, None)
+            # Prune sequence-number aliases pointing to this drained transaction
+            for a_key, target_id in list(self._req_id_alias.items()):
+                if a_key[0] == key[0] and a_key[1] == key[1] and target_id == key[2]:
+                    self._req_id_alias.pop(a_key, None)
+            for p_key, target_id in list(self._pending_resend_seq.items()):
+                if p_key[0] == key[0] and p_key[1] == key[1] and target_id == key[2]:
+                    self._pending_resend_seq.pop(p_key, None)
             if tx.is_meaningful():
                 result.append(tx)
 
@@ -1213,6 +1373,9 @@ class AntiFraudAggregator:
                 force_all or (now - self._ctx_meta[ctx_key].last_activity_mono) >= max(60.0, self._pending_timeout * 2)
             ):
                 self._ctx_meta.pop(ctx_key, None)
+        if force_all:
+            self._req_id_alias.clear()
+            self._pending_resend_seq.clear()
 
         return result
 
@@ -1296,21 +1459,31 @@ def summarize_antifraud_exchange(
 
         raw_attempts = _decode_attempts_field(tx.get("attempts"))
         if raw_attempts:
+            multi_in_tx = len(raw_attempts) > 1
+            last_att_idx = len(raw_attempts)
             for idx, att in enumerate(raw_attempts, start=1):
+                is_last_att = idx == last_att_idx
+                att_req_id = _format_req_id_display(att.get("request_id") or tx.get("request_id"))
                 att_srv = str(att.get("server") or tx_srv or "").strip() or None
                 att_ip = normalize_radius_server_ip(att.get("ip") or att_srv)
                 att_outcome = str(att.get("outcome") or "pending").strip().lower()
                 att_ms = _safe_reply_ms(att.get("reply_time_ms"))
-                att_exhausted = bool(att.get("exhausted")) or (tx_exhausted and att_outcome == "pending")
-                att_closed = bool(att.get("closed")) or (att_outcome == "pending" and tx_status == "timeout")
+                # Only the final unanswered attempt of a transaction can be marked `retries exhausted`
+                att_exhausted = is_last_att and (
+                    bool(att.get("exhausted")) or (tx_exhausted and att_outcome in ("pending", "timeout"))
+                )
+                att_closed = bool(att.get("closed")) or (not is_last_att) or (
+                    att_outcome == "pending" and tx_status == "timeout"
+                )
                 att_released = bool(att.get("released")) or (
                     att_outcome == "reject" and (tx_released or bool(rej_srv))
                 )
-                req_id_counts[req_id_str] = req_id_counts.get(req_id_str, 0) + 1
+                req_id_counts[att_req_id] = req_id_counts.get(att_req_id, 0) + 1
                 expanded_attempts.append(
                     {
-                        "request_id": req_id_str,
+                        "request_id": att_req_id,
                         "attempt": int(att.get("attempt") or idx),
+                        "multi_in_tx": multi_in_tx,
                         "server": att_srv,
                         "ip": att_ip,
                         "outcome": att_outcome,
@@ -1322,11 +1495,12 @@ def summarize_antifraud_exchange(
                 )
         else:
             send_cnt = max(1, int(tx.get("send_count") or 1))
+            multi_in_tx = send_cnt > 1
             for idx in range(1, send_cnt + 1):
                 is_last = idx == send_cnt
                 att_outcome = tx_status if is_last else "pending"
                 att_ms = tx_ms if is_last else None
-                att_exhausted = tx_exhausted and att_outcome in ("pending", "timeout")
+                att_exhausted = is_last and tx_exhausted and att_outcome in ("pending", "timeout")
                 att_closed = (not is_last) or (att_outcome == "timeout")
                 att_released = is_last and att_outcome == "reject" and (tx_released or bool(rej_srv))
                 req_id_counts[req_id_str] = req_id_counts.get(req_id_str, 0) + 1
@@ -1334,6 +1508,7 @@ def summarize_antifraud_exchange(
                     {
                         "request_id": req_id_str,
                         "attempt": idx,
+                        "multi_in_tx": multi_in_tx,
                         "server": tx_srv,
                         "ip": tx_ip,
                         "outcome": att_outcome,
@@ -1392,11 +1567,12 @@ def summarize_antifraud_exchange(
             outcome_text = outcome_label
 
         req_id_str = att["request_id"]
-        show_attempt = req_id_counts.get(req_id_str, 0) > 1
+        show_attempt = bool(att.get("multi_in_tx")) or req_id_counts.get(req_id_str, 0) > 1
         attempt_suffix = f", попытка {att['attempt']}" if show_attempt else ""
         formatted_line = f"{server_label} — {outcome_text}, запрос {req_id_str}{attempt_suffix}"
 
-        if ms is not None and srv_role in delays_by_role:
+        # Never report a server delay for unanswered/timeout/pending attempts
+        if ms is not None and norm_outcome in ("accept", "reject") and srv_role in delays_by_role:
             delays_by_role[srv_role].append(str(ms))
 
         server_rows.append(

@@ -929,10 +929,13 @@ def test_antifraud_multiserver_failover_retries_and_latency_rules() -> None:
             "Release local reason: RADIUS reject",
         ]
     )
-    # Skipped IDs 078, 081, 082 must NOT create phantom transactions; all 4 real IDs must inherit unique_tag!
-    assert [t.request_id for t in txs_failover] == ["077", "079", "080", "083"]
+    # Skipped IDs 078, 081, 082 must NOT create phantom transactions; retry 079->080 on Prod merges into one tx;
+    # all 3 server transactions must inherit unique_tag!
+    assert [t.request_id for t in txs_failover] == ["077", "079", "083"]
     assert all(t.unique_tag == "110003366ad22499cb71df5e013ba801" for t in txs_failover)
     assert all(secret in "\n".join(t.raw_lines) for t in txs_failover)
+    assert txs_failover[1].send_count == 2
+    assert [a["request_id"] for a in txs_failover[1].attempts] == ["079", "080"]
     assert txs_failover[-1].reply_time_ms == 55
     assert txs_failover[-1].call_released is True
 
@@ -941,10 +944,10 @@ def test_antifraud_multiserver_failover_retries_and_latency_rules() -> None:
     assert sum1["exchange_status"] == AF_EXCHANGE_RETRY
     assert sum1["delays"] == {"dev": None, "prod": None, "parking": "55"}
     assert [r["formatted_line"] for r in sum1["servers"]] == [
-        f"Dev Callhose {dev_ip} — нет ответа, повторы исчерпаны, запрос 077, попытка 1",
+        f"Dev Callhose {dev_ip} — нет ответа, запрос 077, попытка 1",
         f"Dev Callhose {dev_ip} — нет ответа, повторы исчерпаны, запрос 077, попытка 2",
-        f"Prod Callhose {prod_ip} — нет ответа, повторы исчерпаны, запрос 079",
-        f"Prod Callhose {prod_ip} — нет ответа, повторы исчерпаны, запрос 080",
+        f"Prod Callhose {prod_ip} — нет ответа, запрос 079, попытка 1",
+        f"Prod Callhose {prod_ip} — нет ответа, повторы исчерпаны, запрос 080, попытка 2",
         f"Parking {parking_ip} — Access-Reject, 55 мс, вызов снят, запрос 083",
     ]
 
@@ -1075,6 +1078,86 @@ def test_antifraud_multiserver_failover_retries_and_latency_rules() -> None:
     assert tx_i.reply_time_ms == 340
     assert all(a["key"] != "Unrelated-After-End" for a in tx_i.request_attrs)
     assert len(tx_i.request_attrs) == 9
+
+    # Case 8: `got valid reply for accs (in 84 ms)` without `Proc Reply` (UDP burst loss)
+    # MUST NOT be misclassified as `timeout` (`Нет ответа`) with a contradictory delay.
+    txs_valid_no_proc = feed_all(
+        [
+            f"RADIUS. Send request. Port SIPT:0746. Access request ID[122]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "RADIUS. Send request. Port SIPT:0746. Request ID [122] is sent",
+            "Port SIPT:0746. RADIUS: Request ID [122] got valid reply for accs (in 84 ms)",
+        ],
+        call_ctx="C001F08",
+    )
+    assert len(txs_valid_no_proc) == 1
+    assert txs_valid_no_proc[0].reply_status == "accept"
+    assert txs_valid_no_proc[0].reply_time_ms == 84
+    sum_vnp = summarize_antifraud_exchange(to_dicts(txs_valid_no_proc), servers_by_ip)
+    assert sum_vnp["category"] == AF_CATEGORY_PASSED
+    assert sum_vnp["delays"] == {"dev": "84", "prod": None, "parking": None}
+
+    # Case 9: Unanswered pending tx drained via `force_all=True` (shutdown) resolves to `timeout` (never stuck `pending`),
+    # and legacy rows with `timeout` + non-null `reply_time_ms` never emit contradictory server delays.
+    txs_shutdown = feed_all(
+        [
+            f"RADIUS. Send request. Port SIPT:0747. Access request ID[123]. Group[0] Server[0]: {dev_ip}:1812:{secret}",
+            "RADIUS. Send request. Port SIPT:0747. Request ID [123] is sent",
+        ],
+        call_ctx="C001F09",
+    )
+    assert len(txs_shutdown) == 1
+    assert txs_shutdown[0].reply_status == "timeout"
+
+    legacy_contradictory = to_dicts(txs_shutdown)
+    legacy_contradictory[0]["reply_time_ms"] = 84
+    legacy_contradictory[0]["attempts"][0]["reply_time_ms"] = 84
+    sum_legacy = summarize_antifraud_exchange(legacy_contradictory, servers_by_ip)
+    assert sum_legacy["delays"] == {"dev": None, "prod": None, "parking": None}
+
+
+def test_syslog_multiline_datagram_message_authenticator_and_nul_sanitization() -> None:
+    """Verify binary `Message-Authenticator` with CR/LF/VT/FS/NUL stays one logical line and parses cleanly."""
+    from blocks.smg_syslog.parser import split_syslog_datagram_lines
+
+    recv_utc = datetime(2026, 12, 29, 8, 52, 35, tzinfo=timezone.utc)
+
+    # Raw UDP datagram containing embedded \n, \x0b (VT), \x1d (GS), and \x00 (NUL) inside Message-Authenticator
+    raw_bytes = (
+        b"<14> <smg1016m>  08:52:35.617074  [INFO] [C021D2E] "
+        b"Message-Authenticator            = 'abc\x0bdef\nghi\x1dj\x00k'\r\n"
+    )
+    decoded = decode_syslog_datagram(raw_bytes)
+    assert "\x00" not in decoded
+    assert "\\x00" in decoded
+    lines = split_syslog_datagram_lines(decoded)
+    assert len(lines) == 1
+
+    agg = AntiFraudAggregator(completed_linger_seconds=0.0)
+    seq = [
+        "<14> <smg1016m>  08:52:35.612610  [INFO] [C021D2E] RADIUS. Send request. Port SIPT:07c5. Access request ID[164]. Group[0] Server[2]: 203.0.113.10:1812:parking-sec",
+        "<14> <smg1016m>  08:52:35.612908  [INFO] [C021D2E] RADIUS. Send request. Port SIPT:07c5. Request ID [164] is sent",
+        "<14> <smg1016m>  08:52:35.617074  [INFO] [C021D2E] -- RADIUS. Accs-Reply   [164] --",
+        lines[0],
+        "<14> <smg1016m>  08:52:35.617470  [INFO] [C021D2E] RADIUS. Proc Reply.  Port SIPT:07c5. Request ID [164] Accs-Reply [reject]. Time [5:4]",
+    ]
+    for ln in seq:
+        p = parse_syslog_line(ln, received_at_utc=recv_utc, source_timezone="UTC")
+        assert p.app_tag == "smg1016m"
+        assert p.call_ctx == "C021D2E"
+        agg.feed(p, node_key="SMG-1", source_marker="SMG-1", remote_ip="192.0.2.10")
+
+    txs = agg.drain_ready(force_all=True)
+    assert len(txs) == 1
+    assert len(txs[0].reply_attrs) == 1
+    assert txs[0].reply_attrs[0]["key"] == "Message-Authenticator"
+    assert "\\n" in txs[0].reply_attrs[0]["value"]
+
+    # Batched multi-message UDP datagram with two genuine `<PRI>` lines still splits into 2 lines
+    batched = split_syslog_datagram_lines(
+        "<14> <smg1016m>  08:52:35.100000  [INFO] line one\n"
+        "<14> <smg1016m>  08:52:35.200000  [INFO] line two\n"
+    )
+    assert len(batched) == 2
 
 
 @pytest.mark.asyncio
@@ -1214,6 +1297,11 @@ async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_back
         f"<14> <smg1016m>  17:10:00.100000  [INFO] [C0099AA] Port SIPT:0001. Set UniqueTag: '{call_sid}'",
         f"<14> <smg1016m>  17:10:00.110000  [INFO] [C0099AA] Access request ID[077]. Group[0] Server[0]: {dev_ip}:1812:Sec1",
         "<14> <smg1016m>  17:10:00.120000  [INFO] [C0099AA] Request ID [077] is sent",
+        "<14> <smg1016m>  17:10:00.125000  [INFO] [C0099AA] -- RADIUS. Accs-Request [077] --",
+        "<14> <smg1016m>  17:10:00.125000  [INFO] [C0099AA] Calling-Station-Id               = '79990001122'",
+        "<14> <smg1016m>  17:10:00.125000  [INFO] [C0099AA] Called-Station-Id                = '74950003344'",
+        f"<14> <smg1016m>  17:10:00.125000  [INFO] [C0099AA] h323-conf-id                     = '{call_sid}'",
+        "<14> <smg1016m>  17:10:00.125000  [INFO] [C0099AA] Cisco-AVPair                     = 'xpgk-request-type=number'",
         "<14> <smg1016m>  17:10:01.120000  [INFO] [C0099AA] Request ID[077]. Retries are exhausted",
     ]
     for i, ln in enumerate(first_batch):
@@ -1265,7 +1353,14 @@ async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_back
     assert af_data["match_method"] == "session_id"
     assert len(af_data["transactions"]) == 2
     assert af_data["transactions"][0]["radius_server_name"] == "Dev Callhose"
+    assert af_data["transactions"][0]["request_attrs_inherited"] is False
+    assert len(af_data["transactions"][0]["request_attrs"]) == 4
     assert af_data["transactions"][1]["radius_server_name"] == "Prod Callhose"
+    # Failover leg inherits primary request attributes cleanly when SMG omits duplicate dump
+    assert af_data["transactions"][1]["request_attrs_inherited"] is True
+    assert af_data["transactions"][1]["request_attrs_source_request_id"] == "077"
+    assert len(af_data["transactions"][1]["request_attrs"]) == 4
+    assert af_data["transactions"][1]["request_type"] == "number"
     summary = af_data["summary"]
     assert summary["category"] == "Пропущен"
     assert summary["exchange_status"] == "Повтор"
@@ -1430,3 +1525,12 @@ async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_back
     )
     assert rej_resp2.status_code == 200
     assert rej_resp2.json()["call"]["rejecting_radius_server_name"] == "Parking"
+
+    # Verify migration 012 dropped the 3 redundant descending sort indexes on `block_smg_cdr`
+    async with pool.acquire() as conn:
+        for dropped_idx in (
+            "block_smg_cdr.idx_smg_cdr_details_marker_time_id",
+            "block_smg_cdr.idx_smg_cdr_raw_marker_time_id",
+            "block_smg_cdr.idx_smg_cdr_files_received_at",
+        ):
+            assert await conn.fetchval("SELECT to_regclass($1) IS NULL", dropped_idx) is True

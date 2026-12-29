@@ -163,13 +163,24 @@ async def refresh_smg_parking_nodes_in_tx(conn: asyncpg.Connection) -> int:
                 s.source_marker AS next_source_marker,
                 s.timezone AS next_timezone
             FROM block_smg_parking.log_entries e
-            LEFT JOIN dedup_sources s
-              ON s.norm_addr = COALESCE(
+            LEFT JOIN LATERAL (
+                SELECT ds.node_name, ds.source_marker, ds.timezone
+                FROM dedup_sources ds
+                WHERE ds.norm_addr IN (
                     NULLIF(lower(btrim(regexp_replace(COALESCE(e.src_ip, ''), '^::ffff:', ''))), ''),
                     NULLIF(lower(btrim(regexp_replace(COALESCE(e.nas_ip_address, ''), '^::ffff:', ''))), ''),
                     NULLIF(lower(btrim(regexp_replace(COALESCE(e.h323_gw_address, ''), '^::ffff:', ''))), ''),
                     NULLIF(lower(btrim(regexp_replace(COALESCE(e.h323_gw_id, ''), '^::ffff:', ''))), '')
-                 )
+                )
+                ORDER BY CASE ds.norm_addr
+                    WHEN NULLIF(lower(btrim(regexp_replace(COALESCE(e.src_ip, ''), '^::ffff:', ''))), '') THEN 1
+                    WHEN NULLIF(lower(btrim(regexp_replace(COALESCE(e.nas_ip_address, ''), '^::ffff:', ''))), '') THEN 2
+                    WHEN NULLIF(lower(btrim(regexp_replace(COALESCE(e.h323_gw_address, ''), '^::ffff:', ''))), '') THEN 3
+                    WHEN NULLIF(lower(btrim(regexp_replace(COALESCE(e.h323_gw_id, ''), '^::ffff:', ''))), '') THEN 4
+                    ELSE 5
+                END ASC
+                LIMIT 1
+            ) s ON TRUE
         )
         UPDATE block_smg_parking.log_entries e
         SET smg_node_name = r.next_node_name,

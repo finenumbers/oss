@@ -426,12 +426,15 @@ export interface SmgAntifraudTransaction {
   retries_exhausted?: boolean;
   call_released?: boolean;
   request_attrs: SmgAntifraudAttr[];
+  request_attrs_inherited?: boolean;
+  request_attrs_source_request_id?: string | null;
   reply_attrs: SmgAntifraudAttr[];
   raw_lines: string;
 }
 
 export interface SmgAntifraudAttempt {
   attempt: number;
+  request_id?: string | null;
   server: string | null;
   ip: string;
   outcome: string;

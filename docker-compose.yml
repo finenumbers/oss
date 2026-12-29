@@ -264,8 +264,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "${OSS_SYSLOG_CPUS:-0.5}"
-          memory: "${OSS_SYSLOG_MEMORY:-384m}"
+          cpus: "${OSS_SYSLOG_CPUS:-1.0}"
+          memory: "${OSS_SYSLOG_MEMORY:-512m}"
     networks:
       - oss_net
 
