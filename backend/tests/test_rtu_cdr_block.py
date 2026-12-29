@@ -1714,6 +1714,27 @@ def test_mintsifry_range_index_and_marking_resolver_unit() -> None:
     assert idx.lookup("9002000000") == ("ООО Широкий Диапазон", "0100000001")
     assert idx.lookup("9010000000") is None
 
+    # Exhaustive sweep-line verification against brute-force SQL oracle (overlapping, nested,
+    # touching same/different ops, equal-span id tie-break, single-number range, gaps)
+    complex_rows = [
+        {"id": 10, "code": "910", "full_from": 9100000000, "full_to": 9100000050, "operator": "OpWide", "inn": "1000000001"},
+        {"id": 20, "code": "910", "full_from": 9100000010, "full_to": 9100000020, "operator": "OpA", "inn": "1000000002"},
+        {"id": 15, "code": "910", "full_from": 9100000015, "full_to": 9100000025, "operator": "OpB", "inn": "1000000003"},
+        {"id": 30, "code": "910", "full_from": 9100000018, "full_to": 9100000018, "operator": "OpSingle", "inn": "1000000004"},
+        {"id": 40, "code": "910", "full_from": 9100000051, "full_to": 9100000060, "operator": "OpWide", "inn": "1000000001"},
+        {"id": 50, "code": "910", "full_from": 9100000070, "full_to": 9100000075, "operator": "OpAfterGap", "inn": "1000000005"},
+    ]
+    complex_idx = MintsifryRangeIndex.from_rows(complex_rows)
+    for num in range(9100000000 - 1, 9100000077):
+        n10 = f"{num:010d}"
+        candidates = [
+            (r["full_to"] - r["full_from"], r["id"], r["operator"], r["inn"])
+            for r in complex_rows
+            if r["full_from"] <= num <= r["full_to"]
+        ]
+        expected = (min(candidates)[2], min(candidates)[3]) if candidates else None
+        assert complex_idx.lookup(n10) == expected, f"Mismatch at {n10}"
+
     net_by_inn = {"0100000002": "МегаФон"}
     marking_by_phone = {
         "74950000001": {
@@ -1730,6 +1751,19 @@ def test_mintsifry_range_index_and_marking_resolver_unit() -> None:
         call_type="Мобильный",
         call_status="Успешный",
         a_number="74950000001",
+        b_number="79001005555",
+        mintsifry_has_rows=True,
+        mintsifry_lookup=idx.lookup,
+        network_by_inn=net_by_inn,
+        marking_by_phone=marking_by_phone,
+    ) == ("ПАО Узкий Диапазон", "МегаФон", "Мега-1", "МАВ-Мега")
+
+    # 8XXXXXXXXXX <-> 7XXXXXXXXXX equivalence on a_number matches block_variables.marking
+    assert resolve_call_marking_fields(
+        category="Исходящий",
+        call_type="Мобильный",
+        call_status="Успешный",
+        a_number="84950000001",
         b_number="79001005555",
         mintsifry_has_rows=True,
         mintsifry_lookup=idx.lookup,
@@ -1786,6 +1820,7 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
 
     import openpyxl
 
+    from blocks.rtu_cdr.calltrace_service import invalidate_voipmonitor_url_cache
     from blocks.rtu_cdr.details_service import recalculate_cdr_marking
     from blocks.rtu_cdr.marking_enrichment import MISSING_MINTSIFRY_LABEL
 
@@ -1842,6 +1877,32 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
     cols_by_key = {c["key"]: c for c in meta["columns"]}
     assert cols_by_key["calltrace_in"]["link_template"] == "https://voipmon.example.com/admin.php?cdrId={value}"
     assert cols_by_key["calltrace_out"]["link_template"] == "https://voipmon.example.com/admin.php?cdrId={value}"
+    recalc_action = next(a for a in meta["actions"] if a["id"] == "recalculate")
+    assert recalc_action["confirm"]
+
+    # Verify 012_optimize_cdr_marking_indexes.sql cleaned up redundant/high-overhead indexes
+    async with pool.acquire() as conn:
+        marking_indexes = {
+            str(r["indexname"])
+            for r in await conn.fetch(
+                """
+                SELECT c.relname AS indexname
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'block_rtu_cdr'
+                  AND c.relkind IN ('i', 'I')
+                  AND c.relname LIKE 'idx_rtu_cdr_details_marking_%'
+                """
+            )
+        }
+    assert "idx_rtu_cdr_details_marking_oprs_network" not in marking_indexes
+    assert "idx_rtu_cdr_details_marking_b_operator_trgm" not in marking_indexes
+    assert {
+        "idx_rtu_cdr_details_marking_date_id",
+        "idx_rtu_cdr_details_marking_b_operator",
+        "idx_rtu_cdr_details_marking_value",
+        "idx_rtu_cdr_details_marking_mav_value",
+    }.issubset(marking_indexes)
 
     # 2. Seed RTU equipment, Mintsifry numbering ranges, OPRS networks, and Marking rows
     saved_nr: list[Any] = []
@@ -1849,6 +1910,7 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
     saved_marking: list[Any] = []
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM core.block_group_settings WHERE group_id = $1 AND setting_key LIKE 'voipmonitor_%'", RTU_CDR_GROUP_ID)
+        invalidate_voipmonitor_url_cache(pool)
         await conn.execute("DELETE FROM block_rtu_cdr.cdr_details")
         await conn.execute("DELETE FROM block_rtu_cdr.raw_cdrs")
         await conn.execute("DELETE FROM block_rtu_cdr.ingested_files")
@@ -2045,6 +2107,358 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
     finally:
         async with pool.acquire() as conn:
             await conn.execute("DELETE FROM block_rtu.equipment WHERE id = 990001")
+            await conn.execute("DELETE FROM block_directories.numbering_resource")
+            if saved_nr:
+                await conn.copy_records_to_table(
+                    "numbering_resource",
+                    schema_name="block_directories",
+                    records=[tuple(r) for r in saved_nr],
+                    columns=(
+                        "code",
+                        "range_from",
+                        "range_to",
+                        "capacity",
+                        "operator",
+                        "gar_territory",
+                        "inn",
+                        "full_from",
+                        "full_to",
+                        "source_file",
+                    ),
+                )
+            await conn.execute("DELETE FROM block_variables.oprs_networks")
+            if saved_oprs:
+                await conn.copy_records_to_table(
+                    "oprs_networks",
+                    schema_name="block_variables",
+                    records=[tuple(r) for r in saved_oprs],
+                    columns=("network", "inn", "operator"),
+                )
+            await conn.execute("DELETE FROM block_variables.marking")
+            if saved_marking:
+                cols = list(saved_marking[0].keys())
+                await conn.copy_records_to_table(
+                    "marking",
+                    schema_name="block_variables",
+                    records=[tuple(r[c] for c in cols) for r in saved_marking],
+                    columns=cols,
+                )
+
+
+@pytest.mark.asyncio
+async def test_rtu_cdr_marking_hardening_dedup_backfill_calltrace_and_actions(
+    rtu_cdr_client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.db import enqueue_worker_command_with_pool
+    from blocks.rtu_cdr.calltrace_service import collect_rtu_cdr_calltraces
+    from blocks.rtu_cdr.details_service import (
+        RTU_CDR_MARKING_BLOCK_ID,
+        _MARKING_BACKFILL_VERSION,
+        _TARIFFS_BACKFILL_SCOPE,
+        _ensure_marking_fields_backfill_once,
+        enqueue_rtu_cdr_marking_current_month_recalc,
+        handle_recalculate_marking_action,
+        recalculate_cdr_marking,
+        startup_sync_rtu_cdr_marking,
+    )
+    from blocks.rtu_cdr.marking_enrichment import (
+        build_mintsifry_lookup_for_n10s,
+        fetch_marking_enrichment_context,
+    )
+
+    client, app = rtu_cdr_client
+    pool = app.state.db.require_pool()
+    spool_dir = tmp_path / "marking_harden_spool"
+    curr_ym = current_utc_month_key()
+
+    # 1. Verify pending-only deduplication (`deduplicate_running=False`) vs default (`deduplicate_running=True`)
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.sync_commands WHERE block_id = $1", RTU_CDR_MARKING_BLOCK_ID)
+    cmd1, dedup1 = await enqueue_worker_command_with_pool(
+        pool,
+        RTU_CDR_MARKING_BLOCK_ID,
+        "recalculate",
+        {"month": curr_ym, "marking_only": True},
+        deduplicate=True,
+        deduplicate_running=False,
+    )
+    assert dedup1 is False
+    # Simulate worker picking up cmd1 into 'running'
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE core.sync_commands SET status = 'running' WHERE id = $1", cmd1)
+
+    # Default deduplicate_running=True deduplicates against running
+    cmd_same, dedup_running = await enqueue_worker_command_with_pool(
+        pool,
+        RTU_CDR_MARKING_BLOCK_ID,
+        "recalculate",
+        {"month": curr_ym, "marking_only": True},
+        deduplicate=True,
+        deduplicate_running=True,
+    )
+    assert dedup_running is True
+    assert cmd_same == cmd1
+
+    # Enqueueing a new data-change marking recalc while cmd1 is 'running' MUST queue a follow-up 'pending'
+    cmd2 = await enqueue_rtu_cdr_marking_current_month_recalc(pool, reason="test follow-up")
+    assert cmd2 is not None and cmd2 != cmd1
+    # A second rapid data-change coalesces into the existing 'pending' cmd2
+    cmd3 = await enqueue_rtu_cdr_marking_current_month_recalc(pool, reason="test coalesce")
+    assert cmd3 == cmd2
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.sync_commands WHERE block_id = $1", RTU_CDR_MARKING_BLOCK_ID)
+
+    # 2. Seed controlled tables (saving & restoring original state)
+    saved_nr: list[Any] = []
+    saved_oprs: list[Any] = []
+    saved_marking: list[Any] = []
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_rtu_cdr.cdr_details")
+        await conn.execute("DELETE FROM block_rtu_cdr.raw_cdrs")
+        await conn.execute("DELETE FROM block_rtu_cdr.ingested_files")
+        await conn.execute("DELETE FROM block_rtu_cdr.monthly_stats")
+        await conn.execute(
+            "DELETE FROM core.schema_migrations WHERE scope = $1 AND version = $2",
+            _TARIFFS_BACKFILL_SCOPE,
+            _MARKING_BACKFILL_VERSION,
+        )
+        saved_nr = await conn.fetch(
+            "SELECT code, range_from, range_to, capacity, operator, gar_territory, inn, full_from, full_to, source_file FROM block_directories.numbering_resource"
+        )
+        saved_oprs = await conn.fetch("SELECT network, inn, operator FROM block_variables.oprs_networks")
+        saved_marking = await conn.fetch("SELECT * FROM block_variables.marking")
+
+        await conn.execute("DELETE FROM block_directories.numbering_resource")
+        await conn.execute("DELETE FROM block_variables.oprs_networks")
+        await conn.execute("DELETE FROM block_variables.marking")
+        await conn.execute(
+            """
+            INSERT INTO block_rtu.equipment (
+                id, enabled, name, description, equipment_type_code, endpoint_number
+            )
+            VALUES (990002, TRUE, 'TestPBX_74950000888', 'Клиент Тест Харденинг', 6, '74950000888')
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                endpoint_number = EXCLUDED.endpoint_number,
+                description = EXCLUDED.description,
+                enabled = TRUE
+            """
+        )
+
+    try:
+        # Ingest 3 eligible mobile CDR rows while Mintsifry is EMPTY
+        hdr = (
+            "cdr_id;cdr_date;bill_ani;bill_dnis;elapsed_time;"
+            "src_name;dst_name;dp_name;disconnect_code;disconnect_code_string;disconnect_code_success;last_cdr"
+        )
+        csv_lines = [
+            hdr,
+            f"hk_1;{curr_ym}-11 10:00:01;74950000888;79101000001;10000;s1;d1;dp1;16;Normal;true;true",
+            f"hk_2;{curr_ym}-11 10:00:02;74950000888;79101000002;10000;s1;d1;dp1;16;Normal;true;true",
+            f"hk_3;{curr_ym}-11 10:00:03;74950000888;79101000003;10000;s1;d1;dp1;16;Normal;true;true",
+        ]
+        tmp_csv = tmp_path / "marking_harden.csv"
+        tmp_csv.write_bytes(("\n".join(csv_lines) + "\n").encode("utf-8"))
+        sha, size = compute_file_sha256(tmp_csv)
+        archived = archive_incoming_file(tmp_csv, spool_dir, "marking_harden.csv")
+        await register_received_file(
+            pool,
+            filename="marking_harden.csv",
+            spool_path=str(archived),
+            remote_ip="127.0.0.1",
+            size_bytes=size,
+            sha256=sha,
+        )
+        ingest_ctx = CollectorContext(
+            block_id="rtu_cdr_raw",
+            schema_name="block_rtu_cdr",
+            pool=pool,
+            notify_updated=AsyncMock(return_value=1),
+        )
+        await collect_pending_rtu_cdr_files(ingest_ctx, spool_dir=spool_dir)
+
+        # 3. _ensure_marking_fields_backfill_once MUST NOT mark done while numbering_resource is empty
+        await _ensure_marking_fields_backfill_once(pool)
+        async with pool.acquire() as conn:
+            marked = await conn.fetchval(
+                "SELECT 1 FROM core.schema_migrations WHERE scope = $1 AND version = $2",
+                _TARIFFS_BACKFILL_SCOPE,
+                _MARKING_BACKFILL_VERSION,
+            )
+            assert marked is None
+
+        # Populate numbering_resource + duplicate INN in oprs_networks (newer id must win!) + marking
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO block_directories.numbering_resource (
+                    code, range_from, range_to, capacity, operator, gar_territory, inn, full_from, full_to, source_file
+                )
+                VALUES ('910', '1000000', '1009999', 10000, 'ПАО Оператор Тест', 'РФ', '0200000001', 9101000000, 9101009999, 'DEF-9xx.csv')
+                """
+            )
+            await conn.executemany(
+                "INSERT INTO block_variables.oprs_networks (network, inn, operator) VALUES ($1, $2, $3)",
+                [
+                    ("Билайн", "0200000001", "Старая запись"),
+                    ("МТС", "0200000001", "Новая запись после append"),
+                ],
+            )
+            await conn.execute(
+                """
+                INSERT INTO block_variables.marking (
+                    phone_number, equipment_id, enabled, client, marking_mts, mav_mts, marking_beeline, mav_beeline
+                )
+                VALUES ('74950000888', 990002, TRUE, 'Клиент Тест Харденинг', 'МТС-Ок', 'МАВ-Ок', 'Бил-Стар', 'МАВ-Стар')
+                """
+            )
+            # Reset block_state for rtu_cdr_marking to idle/0 to verify backfill initializes it
+            await conn.execute(
+                """
+                UPDATE core.block_state
+                SET data_version = 0, sync_status = 'idle', last_synced_at = NULL, row_count_estimate = 0
+                WHERE block_id = $1
+                """,
+                RTU_CDR_MARKING_BLOCK_ID,
+            )
+
+        # Force tiny chunk size = 1 to verify multi-chunk DESC/ASC keyset pagination visits all 3 rows exactly
+        monkeypatch.setattr("blocks.rtu_cdr.details_service._BACKFILL_CHUNK_SIZE", 1)
+        await _ensure_marking_fields_backfill_once(pool)
+
+        async with pool.acquire() as conn:
+            marked_after = await conn.fetchval(
+                "SELECT 1 FROM core.schema_migrations WHERE scope = $1 AND version = $2",
+                _TARIFFS_BACKFILL_SCOPE,
+                _MARKING_BACKFILL_VERSION,
+            )
+            assert marked_after == 1
+            st = await conn.fetchrow(
+                "SELECT data_version, sync_status, row_count_estimate FROM core.block_state WHERE block_id = $1",
+                RTU_CDR_MARKING_BLOCK_ID,
+            )
+            assert st is not None
+            assert int(st["data_version"]) >= 1
+            assert st["sync_status"] == "ok"
+            assert int(st["row_count_estimate"]) == 3
+
+            enriched = await conn.fetch(
+                "SELECT cdr_id, b_operator, oprs_network, marking_value, mav_value FROM block_rtu_cdr.cdr_marking_view ORDER BY cdr_id"
+            )
+            assert len(enriched) == 3
+            for r in enriched:
+                assert r["b_operator"] == "ПАО Оператор Тест"
+                # Latest oprs_networks row (ORDER BY id DESC) wins on duplicate INN
+                assert r["oprs_network"] == "МТС"
+                assert r["marking_value"] == "МТС-Ок"
+                assert r["mav_value"] == "МАВ-Ок"
+
+        # 4. Guard: recalculate_cdr_marking with empty numbering_resource MUST NOT wipe existing values
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM block_directories.numbering_resource")
+        empty_stats = await recalculate_cdr_marking(pool, month_key=curr_ym)
+        assert empty_stats["updated"] == 0
+        async with pool.acquire() as conn:
+            still_set = await conn.fetchval(
+                "SELECT COUNT(*) FROM block_rtu_cdr.cdr_marking_view WHERE marking_value = 'МТС-Ок'"
+            )
+            assert int(still_set) == 3
+
+            # Restore numbering_resource for subsequent checks
+            await conn.execute(
+                """
+                INSERT INTO block_directories.numbering_resource (
+                    code, range_from, range_to, capacity, operator, gar_territory, inn, full_from, full_to, source_file
+                )
+                VALUES ('910', '1000000', '1009999', 10000, 'ПАО Оператор Тест', 'РФ', '0200000001', 9101000000, 9101009999, 'DEF-9xx.csv')
+                """
+            )
+
+        # 5. Bulk in-memory branch (>500 unique n10) + memoization works identically to SQL branch
+        bulk_ctx = await fetch_marking_enrichment_context(pool)
+        many_n10 = [f"910100{i:04d}" for i in range(520)]
+        async with pool.acquire() as conn:
+            bulk_lookup = await build_mintsifry_lookup_for_n10s(conn, many_n10, bulk_ctx)
+        assert bulk_ctx.mintsifry_index is not None
+        assert bulk_lookup("9101000001") == ("ПАО Оператор Тест", "0200000001")
+        assert bulk_lookup("9101000519") == ("ПАО Оператор Тест", "0200000001")
+        assert bulk_lookup("9990000000") is None
+
+        # 6. startup_sync_rtu_cdr_marking guarantees data_version >= 1
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE core.block_state SET data_version = 0, sync_status = 'idle' WHERE block_id = $1",
+                RTU_CDR_MARKING_BLOCK_ID,
+            )
+        synced_total = await startup_sync_rtu_cdr_marking(pool)
+        assert synced_total == 3
+        async with pool.acquire() as conn:
+            ver_after_hook = await conn.fetchval(
+                "SELECT data_version FROM core.block_state WHERE block_id = $1",
+                RTU_CDR_MARKING_BLOCK_ID,
+            )
+            assert int(ver_after_hook) >= 1
+
+        # 7. handle_recalculate_marking_action (marking_only=True & False)
+        mock_notify = AsyncMock(return_value=2)
+        marking_ctx_cb = CollectorContext(
+            block_id=RTU_CDR_MARKING_BLOCK_ID,
+            schema_name="block_rtu_cdr",
+            pool=pool,
+            notify_updated=mock_notify,
+        )
+        res_only = await handle_recalculate_marking_action(
+            {"month": curr_ym, "marking_only": True},
+            marking_ctx_cb,
+        )
+        assert res_only["total"] == 3
+        assert mock_notify.await_count == 1
+
+        res_full = await handle_recalculate_marking_action(
+            {"month": curr_ym, "marking_only": False, "skip_calltrace": True},
+            marking_ctx_cb,
+        )
+        assert res_full["total"] == 3
+        assert res_full["details_updated"] == 3
+        assert mock_notify.await_count == 2
+
+        # 8. collect_rtu_cdr_calltraces notifies rtu_cdr_marking when Calltrace rows are updated
+        async with pool.acquire() as conn:
+            ver_before_ct = int(
+                await conn.fetchval(
+                    "SELECT data_version FROM core.block_state WHERE block_id = $1",
+                    RTU_CDR_MARKING_BLOCK_ID,
+                )
+                or 0
+            )
+        monkeypatch.setattr(
+            "blocks.rtu_cdr.calltrace_service.enrich_missing_calltraces",
+            AsyncMock(return_value={"checked": 3, "updated_rows": 2, "matched_in": 2, "matched_out": 0, "windows": 1}),
+        )
+        ct_ctx = CollectorContext(
+            block_id="rtu_cdr_details",
+            schema_name="block_rtu_cdr",
+            pool=pool,
+            notify_updated=AsyncMock(return_value=1),
+        )
+        await collect_rtu_cdr_calltraces(ct_ctx)
+        assert ct_ctx.data_changed is True
+        async with pool.acquire() as conn:
+            ver_after_ct = int(
+                await conn.fetchval(
+                    "SELECT data_version FROM core.block_state WHERE block_id = $1",
+                    RTU_CDR_MARKING_BLOCK_ID,
+                )
+                or 0
+            )
+            assert ver_after_ct == ver_before_ct + 1
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM block_rtu.equipment WHERE id = 990002")
             await conn.execute("DELETE FROM block_directories.numbering_resource")
             if saved_nr:
                 await conn.copy_records_to_table(

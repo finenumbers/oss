@@ -15,7 +15,10 @@ import httpx
 from app.core.block_contract import BlockDefinition, CollectorContext, ColumnSpec
 from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
 from app.core.settings_store import get_group_settings_raw
-from blocks.rtu_cdr.details_service import notify_rtu_cdr_details_updated
+from blocks.rtu_cdr.details_service import (
+    notify_rtu_cdr_details_updated,
+    notify_rtu_cdr_marking_updated,
+)
 from blocks.rtu_cdr.ftp_config import RTU_CDR_GROUP_ID
 from blocks.rtu_cdr.month_scope import month_bounds_naive_utc, parse_month_key
 from blocks.rtu_cdr.voipmonitor_client import (
@@ -713,7 +716,7 @@ async def enrich_missing_calltraces(
                     failed_windows,
                 )
                 if notify:
-                    await notify_rtu_cdr_details_updated(pool)
+                    await notify_rtu_cdr_details_updated(pool, preserve_running=True)
 
             if failed_windows > 0 and succeeded_windows == 0 and last_window_error is not None:
                 raise last_window_error
@@ -756,6 +759,8 @@ async def collect_rtu_cdr_calltraces(ctx: CollectorContext) -> int:
     """Periodic worker collector for `rtu_cdr_details`: enriches all pending Calltrace In/Out."""
     stats = await enrich_missing_calltraces(ctx.pool, month_key=None, notify=False)
     ctx.data_changed = bool(stats and stats.get("updated_rows", 0) > 0)
+    if ctx.data_changed:
+        await notify_rtu_cdr_marking_updated(ctx.pool, preserve_running=True)
     async with ctx.pool.acquire() as conn:
         return int(
             await conn.fetchval(

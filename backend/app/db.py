@@ -272,6 +272,7 @@ class Database:
         payload: dict[str, Any] | None = None,
         *,
         deduplicate: bool = False,
+        deduplicate_running: bool = True,
     ) -> tuple[int, bool]:
         pool = self.require_pool()
         return await enqueue_worker_command_with_pool(
@@ -280,6 +281,7 @@ class Database:
             action_id,
             payload,
             deduplicate=deduplicate,
+            deduplicate_running=deduplicate_running,
         )
 
     async def enqueue_worker_command(
@@ -299,8 +301,14 @@ async def enqueue_worker_command_with_pool(
     payload: dict[str, Any] | None = None,
     *,
     deduplicate: bool = False,
+    deduplicate_running: bool = True,
 ) -> tuple[int, bool]:
-    """Enqueue an async worker command with optional payload-aware deduplication."""
+    """Enqueue an async worker command with optional payload-aware deduplication.
+
+    When `deduplicate_running=False`, deduplication checks only `'pending'` commands so a new
+    data-change trigger arriving while an earlier run is already `'running'` (on a stale DB
+    snapshot) always queues one follow-up `'pending'` pass without losing updates.
+    """
     encoded = json.dumps(payload or {}, sort_keys=True, separators=(",", ":"))
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -309,14 +317,19 @@ async def enqueue_worker_command_with_pool(
                     "SELECT pg_advisory_xact_lock(hashtext($1))",
                     f"sync_cmd:{block_id}:{action_id}:{encoded}",
                 )
+                status_filter = (
+                    "status IN ('pending', 'running')"
+                    if deduplicate_running
+                    else "status = 'pending'"
+                )
                 existing_id = await conn.fetchval(
-                    """
+                    f"""
                     SELECT id
                     FROM core.sync_commands
                     WHERE block_id = $1
                       AND action_id = $2
                       AND payload = $3::jsonb
-                      AND status IN ('pending', 'running')
+                      AND {status_filter}
                     ORDER BY id ASC
                     LIMIT 1
                     """,

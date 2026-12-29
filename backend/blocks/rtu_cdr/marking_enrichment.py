@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import heapq
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
@@ -60,17 +61,19 @@ def extract_ru_n10(phone: str | None) -> str | None:
 class _CodeBucket:
     starts: list[int]
     ends: list[int]
-    ids: list[int]
     operators: list[str]
     inns: list[str | None]
-    prefix_max_end: list[int]
 
 
 class MintsifryRangeIndex:
-    """Exact in-memory interval lookup matching `ORDER BY (full_to - full_from) ASC, id ASC LIMIT 1`."""
+    """Exact O(log N) disjoint-segment lookup matching `ORDER BY (full_to - full_from) ASC, id ASC LIMIT 1`."""
 
     def __init__(self, buckets: dict[str, _CodeBucket]) -> None:
         self._buckets = buckets
+
+    def merge(self, other: "MintsifryRangeIndex") -> None:
+        """Merge pre-built code buckets from another index instance."""
+        self._buckets.update(other._buckets)
 
     @classmethod
     def from_rows(cls, rows: Sequence[Mapping[str, Any]]) -> "MintsifryRangeIndex":
@@ -82,37 +85,68 @@ class MintsifryRangeIndex:
                 continue
             full_from = int(row["full_from"])
             full_to = int(row["full_to"])
+            if full_to < full_from:
+                continue
             row_id = int(row["id"])
             inn_clean = str(row["inn"] or "").strip() or None
             grouped.setdefault(code, []).append((full_from, full_to, row_id, op, inn_clean))
 
         buckets: dict[str, _CodeBucket] = {}
         for code, items in grouped.items():
-            items.sort(key=lambda it: (it[0], it[1] - it[0], it[2]))
-            starts: list[int] = []
-            ends: list[int] = []
-            ids: list[int] = []
-            operators: list[str] = []
-            inns: list[str | None] = []
-            prefix_max_end: list[int] = []
-            cur_max = -1
+            # Flatten overlapping/nested intervals into disjoint elementary segments via a min-heap
+            # sweep-line keyed by `(span, id)` so every lookup is strictly O(log N) with zero
+            # worst-case linear scan even when wide parent ranges enclose narrow MVNO ranges.
+            starts_by_pos: dict[int, list[tuple[int, int, int, str, str | None]]] = {}
+            coords_set: set[int] = set()
             for full_from, full_to, row_id, op, inn_clean in items:
-                starts.append(full_from)
-                ends.append(full_to)
-                ids.append(row_id)
-                operators.append(op)
-                inns.append(inn_clean)
-                if full_to > cur_max:
-                    cur_max = full_to
-                prefix_max_end.append(cur_max)
-            buckets[code] = _CodeBucket(
-                starts=starts,
-                ends=ends,
-                ids=ids,
-                operators=operators,
-                inns=inns,
-                prefix_max_end=prefix_max_end,
-            )
+                span = full_to - full_from
+                starts_by_pos.setdefault(full_from, []).append(
+                    (span, row_id, full_to, op, inn_clean)
+                )
+                coords_set.add(full_from)
+                coords_set.add(full_to + 1)
+
+            if not coords_set:
+                continue
+
+            coords = sorted(coords_set)
+            seg_starts: list[int] = []
+            seg_ends: list[int] = []
+            seg_operators: list[str] = []
+            seg_inns: list[str | None] = []
+            heap: list[tuple[int, int, int, str, str | None]] = []
+
+            for k in range(len(coords) - 1):
+                x = coords[k]
+                next_x = coords[k + 1]
+                for entry in starts_by_pos.get(x, ()):
+                    heapq.heappush(heap, entry)
+                while heap and heap[0][2] < x:
+                    heapq.heappop(heap)
+                if not heap:
+                    continue
+                seg_end = next_x - 1
+                _span, _rid, _to, op, inn_clean = heap[0]
+                if (
+                    seg_starts
+                    and seg_ends[-1] + 1 == x
+                    and seg_operators[-1] == op
+                    and seg_inns[-1] == inn_clean
+                ):
+                    seg_ends[-1] = seg_end
+                else:
+                    seg_starts.append(x)
+                    seg_ends.append(seg_end)
+                    seg_operators.append(op)
+                    seg_inns.append(inn_clean)
+
+            if seg_starts:
+                buckets[code] = _CodeBucket(
+                    starts=seg_starts,
+                    ends=seg_ends,
+                    operators=seg_operators,
+                    inns=seg_inns,
+                )
         return cls(buckets)
 
     def has_code(self, code: str) -> bool:
@@ -126,30 +160,9 @@ class MintsifryRangeIndex:
             return None
         num = int(n10)
         idx = bisect.bisect_right(bucket.starts, num) - 1
-        if idx < 0:
+        if idx < 0 or bucket.ends[idx] < num:
             return None
-
-        best_span: int | None = None
-        best_id: int | None = None
-        best_result: tuple[str, str | None] | None = None
-
-        i = idx
-        while i >= 0 and bucket.prefix_max_end[i] >= num:
-            end_val = bucket.ends[i]
-            if end_val >= num:
-                span = end_val - bucket.starts[i]
-                row_id = bucket.ids[i]
-                if (
-                    best_span is None
-                    or span < best_span
-                    or (span == best_span and (best_id is None or row_id < best_id))
-                ):
-                    best_span = span
-                    best_id = row_id
-                    best_result = (bucket.operators[i], bucket.inns[i])
-            i -= 1
-
-        return best_result
+        return (bucket.operators[idx], bucket.inns[idx])
 
 
 @dataclass(slots=True)
@@ -188,7 +201,7 @@ class MarkingEnrichmentContext:
         if self.mintsifry_index is None:
             self.mintsifry_index = new_idx
         else:
-            self.mintsifry_index._buckets.update(new_idx._buckets)
+            self.mintsifry_index.merge(new_idx)
         self._loaded_codes.update(missing)
 
 
@@ -230,7 +243,7 @@ async def _load_context_from_conn(conn: asyncpg.Connection) -> MarkingEnrichment
             """
             SELECT BTRIM(inn) AS inn, BTRIM(network) AS network
             FROM block_variables.oprs_networks
-            ORDER BY id ASC
+            ORDER BY id DESC
             """
         )
         for r in oprs_rows:
@@ -297,7 +310,13 @@ async def build_mintsifry_lookup_for_n10s(
         idx = ctx.mintsifry_index
         if idx is None:
             return lambda _n10: None
-        return idx.lookup
+        # Memoize unique 10-digit numbers once per batch so repeated B-numbers resolve in O(1)
+        resolved_by_n10: dict[str, tuple[str, str | None]] = {}
+        for n10 in unique_n10:
+            hit = idx.lookup(n10)
+            if hit is not None:
+                resolved_by_n10[n10] = hit
+        return resolved_by_n10.get
 
     rows = await conn.fetch(
         """
@@ -325,6 +344,27 @@ async def build_mintsifry_lookup_for_n10s(
     return by_n10.get
 
 
+def _lookup_marking_phone_entry(
+    a_number: str | None,
+    marking_by_phone: Mapping[str, Mapping[str, tuple[str | None, str | None]]],
+) -> Mapping[str, tuple[str | None, str | None]] | None:
+    """Resolve `block_variables.marking` entry by `a_number` with `7 <-> 8` Russian fallback."""
+    if not a_number or not marking_by_phone:
+        return None
+    clean = a_number.strip()
+    if not clean:
+        return None
+    direct = marking_by_phone.get(clean)
+    if direct is not None:
+        return direct
+    if len(clean) == 11 and clean.isdigit():
+        if clean.startswith("7"):
+            return marking_by_phone.get("8" + clean[1:])
+        if clean.startswith("8"):
+            return marking_by_phone.get("7" + clean[1:])
+    return None
+
+
 def resolve_call_marking_fields(
     *,
     category: str | None,
@@ -344,8 +384,8 @@ def resolve_call_marking_fields(
     - When `numbering_resource` is non-empty and `b_number` is not covered, `b_operator` becomes
       `'Нет в реестре МинЦифры'` (triggering critical red row highlight in UI).
     - `oprs_network` is resolved from `block_variables.oprs_networks` by the Mintsifry operator's INN.
-    - `marking_value` and `mav_value` are resolved from `block_variables.marking` by `a_number` and
-      normalized `oprs_network` (`МТС` / `Мегафон` / `Билайн` / `Т2`).
+    - `marking_value` and `mav_value` are resolved from `block_variables.marking` by `a_number`
+      (supporting `7 <-> 8` equivalence like `lookup_party_description`) and normalized `oprs_network`.
     """
     if not is_marking_eligible(category, call_type, call_status):
         return None, None, None, None
@@ -366,7 +406,7 @@ def resolve_call_marking_fields(
     if oprs_network and a_number:
         slot = normalize_marking_network_slot(oprs_network)
         if slot is not None:
-            phone_entry = marking_by_phone.get(a_number.strip())
+            phone_entry = _lookup_marking_phone_entry(a_number, marking_by_phone)
             if phone_entry is not None:
                 marking_val, mav_val = phone_entry.get(slot, (None, None))
 

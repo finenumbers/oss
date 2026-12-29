@@ -23,10 +23,12 @@ import asyncpg
 
 from app.config import settings
 from app.core.block_contract import CollectorContext, quote_ident
+from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
 from app.core.settings_store import get_group_settings_raw
 from blocks.rtu.calls_collector import fetch_equipment_description_by_number
 from blocks.rtu_cdr.calltrace_service import enrich_missing_calltraces_safe
 from blocks.rtu_cdr.details_service import (
+    CDR_DETAILS_WRITE_LOCK_KEY,
     ensure_rtu_cdr_details_partitions,
     notify_rtu_cdr_details_updated,
     sync_cdr_details_for_file_in_tx,
@@ -706,6 +708,12 @@ async def ingest_file_record(
             await ensure_rtu_cdr_details_partitions(conn, months)
 
             async with conn.transaction():
+                # Serialize against concurrent recalculate_cdr_details / recalculate_cdr_marking
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+                    MIGRATION_ADVISORY_LOCK_NS,
+                    CDR_DETAILS_WRITE_LOCK_KEY,
+                )
                 # Re-check file-level deduplication by SHA-256 inside transaction
                 dup_id = await conn.fetchval(
                     """
@@ -999,7 +1007,7 @@ async def collect_pending_rtu_cdr_files(
 
     ctx.data_changed = inserted_any
     if inserted_any:
-        await notify_rtu_cdr_details_updated(ctx.pool)
+        await notify_rtu_cdr_details_updated(ctx.pool, preserve_running=True)
         await enrich_missing_calltraces_safe(ctx.pool, notify=True)
 
     return total_rows

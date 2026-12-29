@@ -12,6 +12,7 @@ from blocks.rtu_cdr.calltrace_service import resolve_rtu_cdr_details_columns
 from blocks.rtu_cdr.details_service import (
     RTU_CDR_MARKING_BLOCK_ID,
     handle_recalculate_marking_action,
+    startup_sync_rtu_cdr_marking,
 )
 from blocks.rtu_cdr.ftp_config import RTU_CDR_GROUP_ID
 from blocks.rtu_cdr.marking_enrichment import MISSING_MINTSIFRY_LABEL
@@ -207,12 +208,18 @@ RTU_CDR_MARKING_BLOCK = BlockDefinition(
                 "Пересчитать звонки за выбранный месяц по актуальным данным РТУ, Тарификации, "
                 "реестра МинЦифры, Сетей ОПРС, Маркировки и дообогатить ссылки VoIPmonitor Calltrace"
             ),
+            confirm=(
+                "Пересчитать выбранный месяц по актуальным данным РТУ, Тарификации, МинЦифры, "
+                "Сетей ОПРС и Маркировки? Для закрытого прошлого месяца исторический снимок будет "
+                "перезаписан, а незаполненные ссылки Calltrace будут проверены повторно."
+            ),
             run_in_worker=True,
         ),
     ),
     action_handlers={
         "recalculate": handle_recalculate_marking_action,
     },
+    startup_hook=startup_sync_rtu_cdr_marking,
     dynamic_columns_resolver=resolve_rtu_cdr_details_columns,
     migrations_dir=Path(__file__).resolve().parent / "migrations",
     migrations_scope="block:block_rtu_cdr",

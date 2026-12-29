@@ -256,6 +256,7 @@ async def _enqueue_rtu_cdr_details_current_month_recalc(pool: asyncpg.Pool) -> i
             "recalculate",
             {MONTH_CONTROL_ID: curr_month, "skip_calltrace": True},
             deduplicate=True,
+            deduplicate_running=False,
         )
         logger.info(
             "Queued worker recalculation of %s for %s after tariffs XLSX import (cmd_id=%d, deduplicated=%s)",
