@@ -1123,8 +1123,10 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
             )
 
     det_meta = (await client.get("/api/blocks/smg_cdr_details/meta")).json()
+    assert det_meta["dynamic_columns"] is True
     det_col_keys = [c["key"] for c in det_meta["columns"]]
     det_col_labels = [c["label"] for c in det_meta["columns"]]
+    # Without configured AntiFraud RADIUS server roles, delay columns (`Dev AF`, `Prod AF`, `Parking`) are hidden
     assert det_col_keys == [
         "call_date",
         "call_hms",
@@ -1143,14 +1145,11 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         "release_side",
         "antifraud_status",
         "antifraud_attempt_status",
-        "af_delay_dev",
-        "af_delay_prod",
-        "af_delay_parking",
     ]
     assert det_col_labels[4:8] == ["А-номер", "Сторона А", "Б-номер", "Сторона Б"]
-    assert det_col_labels[-5:] == ["Антифрод", "Статус АнтиФрод", "Dev AF", "Prod AF", "Parking"]
-    assert {"Минуты", "Стык", "E1 / CIC", "SIP Call-ID"}.isdisjoint(det_col_labels)
-    assert len(det_col_keys) == 20
+    assert det_col_labels[-2:] == ["Антифрод", "Статус АнтиФрод"]
+    assert {"Минуты", "Стык", "E1 / CIC", "SIP Call-ID", "Dev AF", "Prod AF", "Parking"}.isdisjoint(det_col_labels)
+    assert len(det_col_keys) == 17
     det_node_opts = det_meta["toolbar_options"]["node"]
     assert ALL_FILES_NODE_VALUE not in [o["value"] for o in det_node_opts]
     assert [o["value"] for o in det_node_opts] == ["SMG-NSK-01", "SMG-MSK-01", "SMG-EKB-03"]
@@ -1315,7 +1314,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
         assert by_marker["SMG-MSK-01"] == ("ООО Москва Клиент А", None)
         assert by_marker["SMG-EKB-03"] == (None, "ООО ЕКБ Клиент Б")
 
-    # XLSX export on details block exports exact 15 headers (incl. Сторона А / Сторона Б) and scoped rows
+    # XLSX export on details block exports only active visible headers (17 when no delay roles configured)
     det_xlsx = await client.post(
         "/api/blocks/smg_cdr_details/export/xlsx",
         json={"custom_filters": {"month": curr_ym, "node": "SMG-MSK-01"}},
@@ -1325,7 +1324,7 @@ async def test_smg_cdr_e2e_typed_partitioned_sources_unknown_dual_scope_and_xlsx
     ws_det = wb_det.active
     det_headers = [ws_det.cell(1, c).value for c in range(1, ws_det.max_column + 1)]
     assert det_headers == det_col_labels
-    assert len(det_headers) == 20
-    assert det_headers[-5:] == ["Антифрод", "Статус АнтиФрод", "Dev AF", "Prod AF", "Parking"]
+    assert len(det_headers) == 17
+    assert det_headers[-2:] == ["Антифрод", "Статус АнтиФрод"]
     assert ws_det.max_row == 2  # 1 header + 1 Moscow curr-month row
     assert ws_det.cell(2, 6).value == "ООО Москва Клиент А"

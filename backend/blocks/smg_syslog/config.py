@@ -149,13 +149,45 @@ def parse_antifraud_servers(
 async def sync_antifraud_servers_table_in_tx(
     conn: asyncpg.Connection,
     servers: tuple[AntiFraudServerConfig, ...],
-) -> None:
-    """Sync `block_smg_syslog.antifraud_servers` with configured settings inside an active transaction."""
+) -> tuple[bool, bool]:
+    """Sync `block_smg_syslog.antifraud_servers` with configured settings inside an active transaction.
+
+    Returns `(any_changed, roles_changed)` so callers can avoid unnecessary writes and only
+    schedule background CDR delay recalculation when the `{ip -> role}` mapping changed.
+    """
     has_table = await conn.fetchval(
         "SELECT to_regclass('block_smg_syslog.antifraud_servers') IS NOT NULL"
     )
     if not has_table:
-        return
+        return False, False
+
+    existing_rows = await conn.fetch(
+        """
+        SELECT server_name, address, role, sort_order
+        FROM block_smg_syslog.antifraud_servers
+        ORDER BY sort_order ASC, server_name ASC
+        """
+    )
+    existing_full = [
+        (
+            str(r["server_name"]),
+            normalize_radius_server_ip(r["address"]),
+            str(r["role"] or "other").strip().lower(),
+            int(r["sort_order"] or 0),
+        )
+        for r in existing_rows
+    ]
+    next_full = [(s.name, s.address, s.role, s.sort_order) for s in servers]
+
+    existing_roles = {addr: role for _name, addr, role, _ord in existing_full if addr}
+    next_roles = {s.address: s.role for s in servers if s.address}
+
+    any_changed = existing_full != next_full
+    roles_changed = existing_roles != next_roles
+
+    if not any_changed:
+        return False, False
+
     await conn.execute("DELETE FROM block_smg_syslog.antifraud_servers")
     if servers:
         await conn.executemany(
@@ -165,8 +197,28 @@ async def sync_antifraud_servers_table_in_tx(
             )
             VALUES ($1, $2, $3, $4, NOW())
             """,
-            [(s.name, s.address, s.role, s.sort_order) for s in servers],
+            next_full,
         )
+    return True, roles_changed
+
+
+async def load_active_antifraud_delay_roles(pool: asyncpg.Pool) -> frozenset[str]:
+    """Return configured AntiFraud server roles that require a delay column (`dev` / `prod` / `parking`)."""
+    async with pool.acquire() as conn:
+        has_table = await conn.fetchval(
+            "SELECT to_regclass('block_smg_syslog.antifraud_servers') IS NOT NULL"
+        )
+        if not has_table:
+            return frozenset()
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT lower(btrim(role)) AS role
+            FROM block_smg_syslog.antifraud_servers
+            WHERE role IS NOT NULL
+              AND lower(btrim(role)) IN ('dev', 'prod', 'parking')
+            """
+        )
+    return frozenset(str(r["role"]) for r in rows if r["role"])
 
 
 async def load_antifraud_servers_by_ip(

@@ -524,6 +524,7 @@ class BlockDefinition:
     page_size: int = 100
     actions: tuple[ActionSpec, ...] = ()
     action_handlers: dict[str, ActionHandler] = field(default_factory=dict)
+    internal_action_handlers: dict[str, ActionHandler] = field(default_factory=dict)
     toolbar_controls: tuple[ToolbarControlSpec, ...] = ()
     toolbar_badges_loader: ToolbarBadgesLoader | None = None
     toolbar_options_loader: ToolbarOptionsLoader | None = None
@@ -577,6 +578,12 @@ class BlockDefinition:
             if handler_action_id not in action_id_set:
                 raise ValueError(
                     f"Block {self.id!r} action_handlers references unknown action {handler_action_id!r}"
+                )
+        for internal_action_id in self.internal_action_handlers:
+            validate_identifier(internal_action_id, "internal action id")
+            if internal_action_id in self.action_handlers or internal_action_id in action_id_set:
+                raise ValueError(
+                    f"Block {self.id!r} internal_action_handlers collides with public action {internal_action_id!r}"
                 )
 
         control_ids = [tc.id for tc in self.toolbar_controls]

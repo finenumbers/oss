@@ -376,41 +376,68 @@ export function useBlockTable(
       }
 
       try {
-        const metaPromise =
-          mode === 'silent_refresh' && currentMeta.dynamic_columns
-            ? fetchBlockMeta(blockId, controller.signal, currentMeta.active_view ?? requestedView).catch(
-                () => null,
-              )
-            : Promise.resolve(null);
+        let freshMeta: BlockMeta | null = null;
+        let effectiveFilters = flt;
+        let effectiveSort = srt;
 
-        const [res, freshMeta] = await Promise.all([
-          fetchBlockRows(
+        if (mode === 'silent_refresh' && currentMeta.dynamic_columns) {
+          freshMeta = await fetchBlockMeta(
             blockId,
-            {
-              view: currentMeta.active_view ?? undefined,
-              global_search: gs || undefined,
-              filters: flt,
-              custom_filters: cflt,
-              sort: srt,
-              offset: 0,
-              limit,
-            },
             controller.signal,
-          ),
-          metaPromise,
-        ]);
-        if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
+            currentMeta.active_view ?? requestedView,
+          ).catch(() => null);
+          if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
 
-        if (freshMeta && freshMeta.id === blockId) {
-          const prevSig = currentMeta.columns.map((c) => `${c.key}:${c.label}`).join('|');
-          const nextSig = freshMeta.columns.map((c) => `${c.key}:${c.label}`).join('|');
-          if (prevSig !== nextSig) {
-            metaRef.current = freshMeta;
-            setMetaState((prev) =>
-              prev && prev.key === metaRequestKey ? { key: prev.key, meta: freshMeta } : prev,
-            );
+          if (freshMeta && freshMeta.id === blockId) {
+            const nextMeta = freshMeta;
+            const prevSig = currentMeta.columns
+              .map((c) => `${c.key}:${c.label}:${c.link_template ?? ''}`)
+              .join('|');
+            const nextSig = nextMeta.columns
+              .map((c) => `${c.key}:${c.label}:${c.link_template ?? ''}`)
+              .join('|');
+            if (prevSig !== nextSig) {
+              metaRef.current = nextMeta;
+              setMetaState((prev) =>
+                prev && prev.key === metaRequestKey ? { key: prev.key, meta: nextMeta } : prev,
+              );
+            }
+
+            const validColKeys = new Set(nextMeta.columns.map((c) => c.key));
+            let filtersPruned = false;
+            const prunedFilters: FilterMap = {};
+            for (const [colKey, fltVal] of Object.entries(flt)) {
+              if (validColKeys.has(colKey)) {
+                prunedFilters[colKey] = fltVal;
+              } else {
+                filtersPruned = true;
+              }
+            }
+            if (filtersPruned) {
+              effectiveFilters = Object.keys(prunedFilters).length > 0 ? prunedFilters : EMPTY_FILTERS;
+              setFilters(effectiveFilters);
+            }
+            if (srt && !validColKeys.has(srt.column)) {
+              effectiveSort = nextMeta.default_sort;
+              setSort(nextMeta.default_sort);
+            }
           }
         }
+
+        const res = await fetchBlockRows(
+          blockId,
+          {
+            view: currentMeta.active_view ?? undefined,
+            global_search: gs || undefined,
+            filters: effectiveFilters,
+            custom_filters: cflt,
+            sort: effectiveSort,
+            offset: 0,
+            limit,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || reqId !== requestSeqRef.current) return;
 
         setRows(res.rows);
         setAppliedGlobalSearch(gs.trim());

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import asyncpg
+
 from app.core.block_contract import (
     ActionSpec,
     BlockDefinition,
@@ -11,6 +13,7 @@ from app.core.block_contract import (
 from blocks.smg_cdr.config import SMG_CDR_DETAILS_BLOCK_ID, SMG_CDR_GROUP_ID
 from blocks.smg_cdr.details_service import (
     handle_recalculate_smg_details_action,
+    handle_refresh_smg_antifraud_action,
     startup_backfill_smg_cdr_details,
 )
 from blocks.smg_cdr.scope import (
@@ -21,6 +24,28 @@ from blocks.smg_cdr.scope import (
     make_smg_scoped_total_count_loader,
     make_smg_toolbar_options_loader,
 )
+from blocks.smg_syslog.config import load_active_antifraud_delay_roles
+
+AF_DELAY_COLUMN_ROLE_MAP: dict[str, str] = {
+    "af_delay_dev": "dev",
+    "af_delay_prod": "prod",
+    "af_delay_parking": "parking",
+}
+
+
+async def resolve_smg_cdr_details_columns(
+    pool: asyncpg.Pool,
+    block: BlockDefinition,
+    _view_id: str | None,
+) -> tuple[ColumnSpec, ...] | None:
+    """Show only AntiFraud delay columns (`Dev AF`, `Prod AF`, `Parking`) assigned to at least one RADIUS server."""
+    active_roles = await load_active_antifraud_delay_roles(pool)
+    return tuple(
+        col
+        for col in block.columns
+        if col.key not in AF_DELAY_COLUMN_ROLE_MAP
+        or AF_DELAY_COLUMN_ROLE_MAP[col.key] in active_roles
+    )
 
 SMG_CDR_DETAILS_COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec(
@@ -231,7 +256,11 @@ SMG_CDR_DETAILS_BLOCK = BlockDefinition(
     action_handlers={
         "recalculate": handle_recalculate_smg_details_action,
     },
+    internal_action_handlers={
+        "refresh_antifraud": handle_refresh_smg_antifraud_action,
+    },
     startup_hook=startup_backfill_smg_cdr_details,
+    dynamic_columns_resolver=resolve_smg_cdr_details_columns,
     migrations_dir=Path(__file__).resolve().parent / "migrations",
     migrations_scope="block:block_smg_cdr",
     global_search_enabled=True,

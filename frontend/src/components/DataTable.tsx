@@ -367,6 +367,13 @@ export const DataTable: React.FC<DataTableProps> = ({
     );
   }, [meta.id, meta.active_view]);
 
+  // Close open filter popover if a dynamic column disappears after settings change
+  useEffect(() => {
+    setOpenPopover((prev) =>
+      prev && !meta.columns.some((c) => c.key === prev.column.key) ? null : prev,
+    );
+  }, [meta.columns]);
+
   // Measure viewport & track vertical scroll (rAF-throttled) for fixed-20px row virtualization
   useEffect(() => {
     const viewport = viewportRef.current;

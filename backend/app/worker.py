@@ -447,7 +447,11 @@ class BlockWorker:
             async with self._cmd_semaphore:
                 if block is None:
                     raise ValueError(f"Unknown block {block_id!r}")
-                if action_id in block.action_handlers:
+                action_handler = (
+                    block.action_handlers.get(action_id)
+                    or block.internal_action_handlers.get(action_id)
+                )
+                if action_handler is not None:
                     lock = self._lock_for(block.id)
                     async with lock:
                         await self.db.set_block_sync_status(block.id, "running")
@@ -458,7 +462,7 @@ class BlockWorker:
                             notify_updated=lambda **kw: self.db.bump_block_version(block.id, **kw),
                         )
                         try:
-                            result = await block.action_handlers[action_id](payload, ctx)
+                            result = await action_handler(payload, ctx)
                         except asyncio.CancelledError:
                             with suppress(BaseException):
                                 await asyncio.wait_for(

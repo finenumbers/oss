@@ -1017,95 +1017,83 @@ async def _ensure_antifraud_columns_backfill_once(pool: asyncpg.Pool) -> None:
                 )
 
 
-async def refresh_smg_cdr_antifraud_columns_in_tx(conn: asyncpg.Connection) -> int:
-    """Recompute all 5 AntiFraud columns on `cdr_details` rows having AntiFraud activity or stored transactions."""
-    has_details = await conn.fetchval(
-        "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
-    )
-    if not has_details:
+_AF_REFRESH_BATCH_SIZE = 2000
+
+
+async def _refresh_antifraud_cdr_batch_in_tx(
+    conn: asyncpg.Connection,
+    cdr_rows: Sequence[Any],
+    servers_by_ip: Mapping[str, Any],
+    *,
+    has_af: bool,
+) -> int:
+    """Recompute and bulk-update changed AntiFraud columns for one bounded batch of `cdr_details` rows."""
+    if not cdr_rows:
         return 0
-    has_af = await conn.fetchval(
-        "SELECT to_regclass('block_smg_syslog.antifraud_transactions') IS NOT NULL"
-    )
-    servers_by_ip = await load_antifraud_servers_by_ip(conn) if has_af else {}
-
-    # 1. Normalize any legacy English labels (`Accept` -> `Пропущен`, `Reject` -> `Заблокирован`, `Timeout` -> `Нет ответа`)
-    #    for CDR rows that don't have Syslog transactions (e.g. historical CDRs with `rejecting_radius_server` only).
-    updated = 0
-    legacy_rows = await conn.fetch(
-        """
-        SELECT id, call_time, radius_acct_session_id, rejecting_radius_server, antifraud_status
-        FROM block_smg_cdr.cdr_details
-        WHERE antifraud_status <> 'Нет'
-           OR rejecting_radius_server IS NOT NULL
-        """
-    )
-
-    tx_rows: list[Any] = []
-    if has_af:
-        tx_rows = await conn.fetch(
-            """
-            SELECT
-                id, event_time, packet_kind, request_id, radius_server,
-                request_type, acct_session_id, h323_conf_id, unique_tag,
-                reply_status, reply_time_ms, release_cause,
-                send_count, attempts, retries_exhausted, call_released, raw_lines
-            FROM block_smg_syslog.antifraud_transactions
-            ORDER BY event_time ASC, id ASC
-            """
-        )
 
     txs_by_key: dict[str, list[Any]] = {}
-    af_sids: set[str] = set()
-    af_tags: set[str] = set()
-    for tr in tx_rows:
-        keys: set[str] = set()
-        h323 = _clean_str(tr["h323_conf_id"])
-        if h323:
-            keys.add(h323)
-            af_sids.add(h323)
-            nt = normalize_unique_tag(h323)
-            if nt:
-                keys.add(nt)
-                af_tags.add(nt)
-        acct = _clean_str(tr["acct_session_id"])
-        if acct:
-            keys.add(acct)
-            af_sids.add(acct)
-        utag = _clean_str(tr["unique_tag"])
-        if utag:
-            keys.add(utag.lower())
-            af_tags.add(utag.lower())
-        for k in keys:
-            txs_by_key.setdefault(k, []).append(tr)
+    if has_af:
+        batch_sids: set[str] = set()
+        batch_tags: set[str] = set()
+        for cr in cdr_rows:
+            rsid = _clean_str(cr["radius_acct_session_id"])
+            if not rsid:
+                continue
+            batch_sids.add(rsid)
+            rtag = normalize_unique_tag(rsid)
+            if rtag:
+                batch_tags.add(rtag)
 
-    # Also find any CDR rows that match stored transactions even if their current status was 'Нет'
-    extra_rows: list[Any] = []
-    if af_sids or af_tags:
-        extra_rows = await conn.fetch(
-            """
-            SELECT id, call_time, radius_acct_session_id, rejecting_radius_server, antifraud_status
-            FROM block_smg_cdr.cdr_details
-            WHERE antifraud_status = 'Нет'
-              AND radius_acct_session_id IS NOT NULL
-              AND (
-                  radius_acct_session_id = ANY($1::text[])
-                  OR lower(regexp_replace(radius_acct_session_id, '[^0-9a-fA-F]', '', 'g')) = ANY($2::text[])
-              )
-            """,
-            sorted(af_sids),
-            sorted(af_tags),
-        )
+        if batch_sids or batch_tags:
+            tx_rows = await conn.fetch(
+                """
+                SELECT
+                    id, event_time, packet_kind, request_id, radius_server,
+                    request_type, acct_session_id, h323_conf_id, unique_tag,
+                    reply_status, reply_time_ms, release_cause,
+                    send_count, attempts, retries_exhausted, call_released,
+                    CASE
+                        WHEN NOT call_released
+                         AND release_cause IS NULL
+                         AND lower(COALESCE(reply_status, '')) IN ('reject', 'timeout')
+                        THEN raw_lines
+                        ELSE NULL
+                    END AS raw_lines
+                FROM block_smg_syslog.antifraud_transactions
+                WHERE h323_conf_id = ANY($1::text[])
+                   OR acct_session_id = ANY($1::text[])
+                   OR unique_tag = ANY($2::text[])
+                ORDER BY event_time ASC, id ASC
+                """,
+                sorted(batch_sids),
+                sorted(batch_tags),
+            )
+            for tr in tx_rows:
+                keys: set[str] = set()
+                h323 = _clean_str(tr["h323_conf_id"])
+                if h323:
+                    keys.add(h323)
+                    nt = normalize_unique_tag(h323)
+                    if nt:
+                        keys.add(nt)
+                acct = _clean_str(tr["acct_session_id"])
+                if acct:
+                    keys.add(acct)
+                utag = _clean_str(tr["unique_tag"])
+                if utag:
+                    keys.add(utag.lower())
+                for k in keys:
+                    txs_by_key.setdefault(k, []).append(tr)
 
-    seen_cdr: set[tuple[int, datetime]] = set()
-    candidates: list[Any] = []
-    for r in list(legacy_rows) + list(extra_rows):
-        ck = (int(r["id"]), r["call_time"])
-        if ck not in seen_cdr:
-            seen_cdr.add(ck)
-            candidates.append(r)
+    upd_ids: list[int] = []
+    upd_times: list[datetime] = []
+    upd_statuses: list[str] = []
+    upd_att_statuses: list[str | None] = []
+    upd_dev: list[str | None] = []
+    upd_prod: list[str | None] = []
+    upd_parking: list[str | None] = []
 
-    for cr in candidates:
+    for cr in cdr_rows:
         rsid = _clean_str(cr["radius_acct_session_id"])
         rtag = normalize_unique_tag(rsid) if rsid else None
         matched: list[Any] = []
@@ -1142,25 +1130,286 @@ async def refresh_smg_cdr_antifraud_columns_in_tx(conn: asyncpg.Connection) -> i
             att_st = None
             delays = {"dev": None, "prod": None, "parking": None}
 
-        await conn.execute(
-            """
-            UPDATE block_smg_cdr.cdr_details
-            SET antifraud_status = $1,
-                antifraud_attempt_status = $2,
-                af_delay_dev = $3,
-                af_delay_prod = $4,
-                af_delay_parking = $5
-            WHERE id = $6 AND call_time = $7
-            """,
-            cat,
-            att_st,
-            delays["dev"],
-            delays["prod"],
-            delays["parking"],
-            int(cr["id"]),
-            cr["call_time"],
+        if (
+            cr["antifraud_status"] == cat
+            and cr["antifraud_attempt_status"] == att_st
+            and cr["af_delay_dev"] == delays["dev"]
+            and cr["af_delay_prod"] == delays["prod"]
+            and cr["af_delay_parking"] == delays["parking"]
+        ):
+            continue
+
+        upd_ids.append(int(cr["id"]))
+        upd_times.append(cr["call_time"])
+        upd_statuses.append(cat)
+        upd_att_statuses.append(att_st)
+        upd_dev.append(delays["dev"])
+        upd_prod.append(delays["prod"])
+        upd_parking.append(delays["parking"])
+
+    if not upd_ids:
+        return 0
+
+    await conn.execute(
+        """
+        UPDATE block_smg_cdr.cdr_details AS d
+        SET antifraud_status = v.antifraud_status,
+            antifraud_attempt_status = v.antifraud_attempt_status,
+            af_delay_dev = v.af_delay_dev,
+            af_delay_prod = v.af_delay_prod,
+            af_delay_parking = v.af_delay_parking
+        FROM unnest(
+            $1::bigint[],
+            $2::timestamp[],
+            $3::text[],
+            $4::text[],
+            $5::text[],
+            $6::text[],
+            $7::text[]
+        ) AS v(
+            id,
+            call_time,
+            antifraud_status,
+            antifraud_attempt_status,
+            af_delay_dev,
+            af_delay_prod,
+            af_delay_parking
         )
-        updated += 1
+        WHERE d.id = v.id
+          AND d.call_time = v.call_time
+        """,
+        upd_ids,
+        upd_times,
+        upd_statuses,
+        upd_att_statuses,
+        upd_dev,
+        upd_prod,
+        upd_parking,
+    )
+    return len(upd_ids)
+
+
+async def _fetch_existing_af_cdr_batch(
+    conn: asyncpg.Connection,
+    *,
+    last_call_time: datetime | None,
+    last_id: int | None,
+    batch_size: int,
+) -> list[Any]:
+    if last_call_time is None or last_id is None:
+        return await conn.fetch(
+            """
+            SELECT
+                id, call_time, radius_acct_session_id, rejecting_radius_server,
+                antifraud_status, antifraud_attempt_status,
+                af_delay_dev, af_delay_prod, af_delay_parking
+            FROM block_smg_cdr.cdr_details
+            WHERE antifraud_status <> 'Нет'
+               OR af_delay_dev IS NOT NULL
+               OR af_delay_prod IS NOT NULL
+               OR af_delay_parking IS NOT NULL
+               OR rejecting_radius_server IS NOT NULL
+            ORDER BY call_time ASC, id ASC
+            LIMIT $1
+            """,
+            batch_size,
+        )
+    return await conn.fetch(
+        """
+        SELECT
+            id, call_time, radius_acct_session_id, rejecting_radius_server,
+            antifraud_status, antifraud_attempt_status,
+            af_delay_dev, af_delay_prod, af_delay_parking
+        FROM block_smg_cdr.cdr_details
+        WHERE (
+            antifraud_status <> 'Нет'
+            OR af_delay_dev IS NOT NULL
+            OR af_delay_prod IS NOT NULL
+            OR af_delay_parking IS NOT NULL
+            OR rejecting_radius_server IS NOT NULL
+        )
+          AND (call_time > $1 OR (call_time = $1 AND id > $2))
+        ORDER BY call_time ASC, id ASC
+        LIMIT $3
+        """,
+        last_call_time,
+        last_id,
+        batch_size,
+    )
+
+
+async def _fetch_unlinked_af_cdr_batch_by_tx_cursor(
+    conn: asyncpg.Connection,
+    *,
+    last_tx_id: int,
+    batch_size: int,
+) -> tuple[list[Any], int | None]:
+    tx_key_rows = await conn.fetch(
+        """
+        SELECT id, h323_conf_id, acct_session_id
+        FROM block_smg_syslog.antifraud_transactions
+        WHERE id > $1
+        ORDER BY id ASC
+        LIMIT $2
+        """,
+        last_tx_id,
+        batch_size,
+    )
+    if not tx_key_rows:
+        return [], None
+    next_tx_id = int(tx_key_rows[-1]["id"])
+    sids: set[str] = set()
+    for row in tx_key_rows:
+        h323 = _clean_str(row["h323_conf_id"])
+        if h323:
+            sids.add(h323)
+        acct = _clean_str(row["acct_session_id"])
+        if acct:
+            sids.add(acct)
+    if not sids:
+        return [], next_tx_id
+    cdr_rows = await conn.fetch(
+        """
+        SELECT
+            id, call_time, radius_acct_session_id, rejecting_radius_server,
+            antifraud_status, antifraud_attempt_status,
+            af_delay_dev, af_delay_prod, af_delay_parking
+        FROM block_smg_cdr.cdr_details
+        WHERE antifraud_status = 'Нет'
+          AND radius_acct_session_id = ANY($1::text[])
+        ORDER BY call_time ASC, id ASC
+        """,
+        sorted(sids),
+    )
+    return list(cdr_rows), next_tx_id
+
+
+async def refresh_smg_cdr_antifraud_columns_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    only_existing_af: bool = False,
+    batch_size: int = _AF_REFRESH_BATCH_SIZE,
+) -> int:
+    """Recompute AntiFraud columns on `cdr_details` in bounded set-based batches within one connection."""
+    has_details = await conn.fetchval(
+        "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+    )
+    if not has_details:
+        return 0
+    has_af = await conn.fetchval(
+        "SELECT to_regclass('block_smg_syslog.antifraud_transactions') IS NOT NULL"
+    )
+    servers_by_ip = await load_antifraud_servers_by_ip(conn) if has_af else {}
+
+    updated = 0
+    last_call_time: datetime | None = None
+    last_id: int | None = None
+    while True:
+        batch = await _fetch_existing_af_cdr_batch(
+            conn,
+            last_call_time=last_call_time,
+            last_id=last_id,
+            batch_size=batch_size,
+        )
+        if not batch:
+            break
+        updated += await _refresh_antifraud_cdr_batch_in_tx(
+            conn,
+            batch,
+            servers_by_ip,
+            has_af=has_af,
+        )
+        last_call_time = batch[-1]["call_time"]
+        last_id = int(batch[-1]["id"])
+        if len(batch) < batch_size:
+            break
+
+    if not only_existing_af and has_af:
+        last_tx_id = 0
+        while True:
+            extra_rows, next_tx_id = await _fetch_unlinked_af_cdr_batch_by_tx_cursor(
+                conn,
+                last_tx_id=last_tx_id,
+                batch_size=batch_size,
+            )
+            if next_tx_id is None:
+                break
+            if extra_rows:
+                updated += await _refresh_antifraud_cdr_batch_in_tx(
+                    conn,
+                    extra_rows,
+                    servers_by_ip,
+                    has_af=True,
+                )
+            last_tx_id = next_tx_id
+
+    return updated
+
+
+async def refresh_smg_cdr_antifraud_columns(
+    pool: asyncpg.Pool,
+    *,
+    only_existing_af: bool = False,
+    batch_size: int = _AF_REFRESH_BATCH_SIZE,
+) -> int:
+    """Recompute AntiFraud columns on `cdr_details` in short chunked transactions (non-blocking & deadlock-safe)."""
+    async with pool.acquire() as conn:
+        has_details = await conn.fetchval(
+            "SELECT to_regclass('block_smg_cdr.cdr_details') IS NOT NULL"
+        )
+        if not has_details:
+            return 0
+        has_af = await conn.fetchval(
+            "SELECT to_regclass('block_smg_syslog.antifraud_transactions') IS NOT NULL"
+        )
+        servers_by_ip = await load_antifraud_servers_by_ip(conn) if has_af else {}
+
+    updated = 0
+    last_call_time: datetime | None = None
+    last_id: int | None = None
+    while True:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                batch = await _fetch_existing_af_cdr_batch(
+                    conn,
+                    last_call_time=last_call_time,
+                    last_id=last_id,
+                    batch_size=batch_size,
+                )
+                if not batch:
+                    break
+                updated += await _refresh_antifraud_cdr_batch_in_tx(
+                    conn,
+                    batch,
+                    servers_by_ip,
+                    has_af=has_af,
+                )
+                last_call_time = batch[-1]["call_time"]
+                last_id = int(batch[-1]["id"])
+                if len(batch) < batch_size:
+                    break
+
+    if not only_existing_af and has_af:
+        last_tx_id = 0
+        while True:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    extra_rows, next_tx_id = await _fetch_unlinked_af_cdr_batch_by_tx_cursor(
+                        conn,
+                        last_tx_id=last_tx_id,
+                        batch_size=batch_size,
+                    )
+                    if next_tx_id is None:
+                        break
+                    if extra_rows:
+                        updated += await _refresh_antifraud_cdr_batch_in_tx(
+                            conn,
+                            extra_rows,
+                            servers_by_ip,
+                            has_af=True,
+                        )
+                    last_tx_id = next_tx_id
+
     return updated
 
 
@@ -1182,17 +1431,16 @@ async def _ensure_antifraud_multiserver_backfill_once(pool: asyncpg.Pool) -> Non
             if already is not None:
                 return
 
-            async with conn.transaction():
-                updated = await refresh_smg_cdr_antifraud_columns_in_tx(conn)
-                await conn.execute(
-                    """
-                    INSERT INTO core.schema_migrations (scope, version)
-                    VALUES ($1, $2)
-                    ON CONFLICT DO NOTHING
-                    """,
-                    _PARTY_BACKFILL_SCOPE,
-                    _ANTIFRAUD_MULTISERVER_BACKFILL_VERSION,
-                )
+            updated = await refresh_smg_cdr_antifraud_columns(pool, only_existing_af=False)
+            await conn.execute(
+                """
+                INSERT INTO core.schema_migrations (scope, version)
+                VALUES ($1, $2)
+                ON CONFLICT DO NOTHING
+                """,
+                _PARTY_BACKFILL_SCOPE,
+                _ANTIFRAUD_MULTISERVER_BACKFILL_VERSION,
+            )
             if updated > 0:
                 await notify_smg_cdr_details_updated(pool)
         finally:
@@ -1210,6 +1458,19 @@ async def startup_backfill_smg_cdr_details(pool: asyncpg.Pool) -> int | None:
     await _ensure_antifraud_columns_backfill_once(pool)
     await _ensure_antifraud_multiserver_backfill_once(pool)
     return count
+
+
+async def handle_refresh_smg_antifraud_action(
+    _payload: dict[str, Any],
+    ctx: CollectorContext,
+) -> dict[str, Any]:
+    """Background worker handler refreshing AntiFraud delay columns after RADIUS server settings change."""
+    updated = await refresh_smg_cdr_antifraud_columns(ctx.pool, only_existing_af=True)
+    await ctx.notify_updated(
+        sync_status="ok",
+        last_error=None,
+    )
+    return {"updated": updated}
 
 
 async def handle_recalculate_smg_details_action(

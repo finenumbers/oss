@@ -1289,3 +1289,144 @@ async def test_antifraud_servers_settings_multiserver_cdr_and_late_failover_back
     assert rej_data["call"]["rejecting_radius_server"] == f"{parking_ip},1812,3"
     assert rej_data["call"]["rejecting_radius_server_name"] == "Parking"
     assert rej_data["summary"]["category"] == "Заблокирован"
+
+    # 7. Verify all 3 delay columns appear when roles dev/prod/parking are assigned
+    meta_all3 = (await client.get("/api/blocks/smg_cdr_details/meta")).json()
+    assert meta_all3["dynamic_columns"] is True
+    assert [c["key"] for c in meta_all3["columns"][-3:]] == [
+        "af_delay_dev",
+        "af_delay_prod",
+        "af_delay_parking",
+    ]
+    assert len(meta_all3["columns"]) == 20
+
+    # Seed a stale `af_delay_parking` value to verify background worker clears it when Parking -> `other`
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM core.sync_commands WHERE block_id = 'smg_cdr_details' AND action_id = 'refresh_antifraud'"
+        )
+        await conn.execute(
+            "UPDATE block_smg_cdr.cdr_details SET af_delay_parking = '77' WHERE id = $1",
+            int(row["id"]),
+        )
+
+    # 8. Switch Parking to `other` ("Без колонки"): save must be non-blocking, hide `Parking` column immediately,
+    #    and enqueue deduplicated `refresh_antifraud` background worker command
+    save_no_parking = await client.put(
+        f"/api/block-groups/{SMG_CDR_GROUP_ID}/settings",
+        json={
+            "values": {
+                "antifraud_servers": [
+                    {"name": "Dev Callhose", "address": dev_ip, "role": "dev"},
+                    {"name": "Prod Callhose", "address": prod_ip, "role": "prod"},
+                    {"name": "Parking", "address": parking_ip, "role": "other"},
+                ],
+            }
+        },
+    )
+    assert save_no_parking.status_code == 200, save_no_parking.text
+
+    # Delay column `Parking` disappears immediately from `/meta`, `/rows`, and XLSX export
+    meta_no_parking = (await client.get("/api/blocks/smg_cdr_details/meta")).json()
+    no_parking_keys = [c["key"] for c in meta_no_parking["columns"]]
+    assert len(no_parking_keys) == 19
+    assert no_parking_keys[-2:] == ["af_delay_dev", "af_delay_prod"]
+    assert "af_delay_parking" not in no_parking_keys
+
+    rows_no_parking = (
+        await client.post(
+            "/api/blocks/smg_cdr_details/rows",
+            json={"custom_filters": {"month": "2026-12", "node": "SMG-MSK-01"}},
+        )
+    ).json()["rows"]
+    assert "af_delay_parking" not in rows_no_parking[0]
+    assert rows_no_parking[0]["af_delay_prod"] == "42"
+
+    xlsx_no_parking = await client.post(
+        "/api/blocks/smg_cdr_details/export/xlsx",
+        json={"custom_filters": {"month": "2026-12", "node": "SMG-MSK-01"}},
+    )
+    assert xlsx_no_parking.status_code == 200
+    import io
+    import openpyxl
+
+    wb_np = openpyxl.load_workbook(io.BytesIO(xlsx_no_parking.content))
+    ws_np = wb_np.active
+    headers_np = [ws_np.cell(1, c).value for c in range(1, ws_np.max_column + 1)]
+    assert len(headers_np) == 19
+    assert "Parking" not in headers_np
+    assert headers_np[-2:] == ["Dev AF", "Prod AF"]
+
+    # Internal action is NOT callable via public HTTP endpoint
+    pub_act = await client.post(
+        "/api/blocks/smg_cdr_details/actions/refresh_antifraud",
+        json={},
+    )
+    assert pub_act.status_code == 404
+
+    # Verify background command was enqueued (not executed synchronously inside HTTP save)
+    async with pool.acquire() as conn:
+        pending_cmds = await conn.fetch(
+            """
+            SELECT id, status FROM core.sync_commands
+            WHERE block_id = 'smg_cdr_details' AND action_id = 'refresh_antifraud'
+            ORDER BY id ASC
+            """
+        )
+        assert len(pending_cmds) == 1
+        assert pending_cmds[0]["status"] == "pending"
+        # Stale DB value not mutated synchronously inside HTTP save
+        db_parking_before = await conn.fetchval(
+            "SELECT af_delay_parking FROM block_smg_cdr.cdr_details WHERE id = $1",
+            int(row["id"]),
+        )
+        assert db_parking_before == "77"
+
+    # Execute queued command via BlockWorker and verify stale `af_delay_parking` is cleared in background
+    from app.worker import BlockWorker
+
+    worker = BlockWorker()
+    worker.db = app.state.db
+    worker.registry = app.state.registry
+    await worker._process_pending_commands(wait=True)
+
+    async with pool.acquire() as conn:
+        done_cmd = await conn.fetchrow(
+            """
+            SELECT status, error FROM core.sync_commands
+            WHERE id = $1
+            """,
+            int(pending_cmds[0]["id"]),
+        )
+        assert done_cmd["status"] == "done"
+        assert done_cmd["error"] is None
+        db_after = await conn.fetchrow(
+            "SELECT af_delay_dev, af_delay_prod, af_delay_parking FROM block_smg_cdr.cdr_details WHERE id = $1",
+            int(row["id"]),
+        )
+        assert db_after["af_delay_dev"] is None
+        assert db_after["af_delay_prod"] == "42"
+        assert db_after["af_delay_parking"] is None
+
+    # Re-saving without changing roles must NOT enqueue another `refresh_antifraud` command
+    resave_same = await client.put(
+        f"/api/block-groups/{SMG_CDR_GROUP_ID}/settings",
+        json={"values": {"syslog_db_retention_days": 7}},
+    )
+    assert resave_same.status_code == 200
+    async with pool.acquire() as conn:
+        still_pending = await conn.fetchval(
+            """
+            SELECT COUNT(*) FROM core.sync_commands
+            WHERE block_id = 'smg_cdr_details' AND action_id = 'refresh_antifraud' AND status = 'pending'
+            """
+        )
+        assert int(still_pending) == 0
+
+    # Modal still resolves Parking server name even with role `other`
+    rej_resp2 = await client.get(
+        f"/api/smg-syslog/antifraud/by-cdr/{rej_row['id']}",
+        params={"call_time": f"{rej_row['call_date']}T{rej_row['call_hms']}"},
+    )
+    assert rej_resp2.status_code == 200
+    assert rej_resp2.json()["call"]["rejecting_radius_server_name"] == "Parking"

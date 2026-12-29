@@ -163,13 +163,40 @@ async def validate_smg_group_settings(
 async def sync_smg_sources_table_in_tx(
     conn: asyncpg.Connection,
     sources: tuple[SmgSourceConfig, ...],
-) -> None:
-    """Synchronize `block_smg_cdr.sources` with the configured sources list inside an active transaction."""
+) -> bool:
+    """Synchronize `block_smg_cdr.sources` with the configured sources list inside an active transaction.
+
+    Returns True iff the stored sources list changed.
+    """
     has_table = await conn.fetchval(
         "SELECT to_regclass('block_smg_cdr.sources') IS NOT NULL"
     )
     if not has_table:
-        return
+        return False
+
+    existing_rows = await conn.fetch(
+        """
+        SELECT source_marker, node_name, address, timezone, sort_order
+        FROM block_smg_cdr.sources
+        ORDER BY sort_order ASC, source_marker ASC
+        """
+    )
+    existing_tuples = [
+        (
+            str(r["source_marker"]),
+            str(r["node_name"]),
+            str(r["address"]),
+            str(r["timezone"]),
+            int(r["sort_order"] or 0),
+        )
+        for r in existing_rows
+    ]
+    next_tuples = [
+        (s.marker, s.node_name, s.address, s.timezone, s.sort_order)
+        for s in sources
+    ]
+    if existing_tuples == next_tuples:
+        return False
 
     await conn.execute("DELETE FROM block_smg_cdr.sources")
     if sources:
@@ -180,11 +207,9 @@ async def sync_smg_sources_table_in_tx(
             )
             VALUES ($1, $2, $3, $4, $5, NOW())
             """,
-            [
-                (s.marker, s.node_name, s.address, s.timezone, s.sort_order)
-                for s in sources
-            ],
+            next_tuples,
         )
+    return True
 
 
 async def backfill_empty_files_by_ip_in_tx(conn: asyncpg.Connection) -> int:
@@ -230,28 +255,74 @@ async def backfill_empty_files_by_ip_in_tx(conn: asyncpg.Connection) -> int:
         return 0
 
 
+async def _enqueue_worker_command_in_tx(
+    conn: asyncpg.Connection,
+    block_id: str,
+    action_id: str,
+) -> int | None:
+    """Enqueue a deduplicated pending worker command inside an active transaction."""
+    has_cmds = await conn.fetchval(
+        "SELECT to_regclass('core.sync_commands') IS NOT NULL"
+    )
+    if not has_cmds:
+        return None
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        f"sync_cmd:{block_id}:{action_id}",
+    )
+    existing_cmd = await conn.fetchval(
+        """
+        SELECT id
+        FROM core.sync_commands
+        WHERE block_id = $1 AND action_id = $2 AND status = 'pending'
+        LIMIT 1
+        """,
+        block_id,
+        action_id,
+    )
+    if existing_cmd is not None:
+        return None
+    cmd_id = await conn.fetchval(
+        """
+        INSERT INTO core.sync_commands (block_id, action_id, payload, status)
+        VALUES ($1, $2, '{}'::jsonb, 'pending')
+        RETURNING id
+        """,
+        block_id,
+        action_id,
+    )
+    await conn.execute(
+        "SELECT pg_notify($1, $2)",
+        WORKER_COMMAND_CHANNEL,
+        json.dumps({"id": cmd_id, "block_id": block_id, "action_id": action_id}),
+    )
+    return int(cmd_id)
+
+
 async def sync_smg_sources_after_save(
     conn: asyncpg.Connection,
     final_settings: dict[str, str],
 ) -> None:
-    """Sync `block_smg_cdr.sources`, backfill `empty` files by IP, trigger SSE refresh, and re-queue `unknown_source`."""
+    """Sync SMG sources & AntiFraud servers, enqueue background refresh when needed, and broadcast SSE."""
     sources = parse_smg_sources(final_settings)
-    await sync_smg_sources_table_in_tx(conn, sources)
+    sources_changed = await sync_smg_sources_table_in_tx(conn, sources)
 
-    # Sync configurable AntiFraud RADIUS server directory and refresh `cdr_details` delay/status columns
+    # Sync configurable AntiFraud RADIUS server directory; recompute `cdr_details` delay columns
+    # asynchronously in the worker so saving settings never blocks the HTTP request or locks CDR rows.
     af_servers = parse_antifraud_servers(final_settings)
-    await sync_antifraud_servers_table_in_tx(conn, af_servers)
-    from blocks.smg_cdr.details_service import refresh_smg_cdr_antifraud_columns_in_tx
+    _af_any_changed, af_roles_changed = await sync_antifraud_servers_table_in_tx(conn, af_servers)
+    if af_roles_changed:
+        await _enqueue_worker_command_in_tx(conn, SMG_CDR_DETAILS_BLOCK_ID, "refresh_antifraud")
 
-    await refresh_smg_cdr_antifraud_columns_in_tx(conn)
-    await refresh_smg_parking_nodes_in_tx(conn)
-    backfilled = await backfill_empty_files_by_ip_in_tx(conn)
-    if backfilled > 0:
-        has_stats = await conn.fetchval(
-            "SELECT to_regclass('block_smg_cdr.monthly_node_stats') IS NOT NULL"
-        )
-        if has_stats:
-            await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_FILES)
+    if sources_changed:
+        await refresh_smg_parking_nodes_in_tx(conn)
+        backfilled = await backfill_empty_files_by_ip_in_tx(conn)
+        if backfilled > 0:
+            has_stats = await conn.fetchval(
+                "SELECT to_regclass('block_smg_cdr.monthly_node_stats') IS NOT NULL"
+            )
+            if has_stats:
+                await rebuild_monthly_node_stats(conn, view_key=VIEW_KEY_FILES)
 
     has_files = await conn.fetchval(
         "SELECT to_regclass('block_smg_cdr.ingested_files') IS NOT NULL"
@@ -261,37 +332,7 @@ async def sync_smg_sources_after_save(
             "SELECT EXISTS(SELECT 1 FROM block_smg_cdr.ingested_files WHERE status = 'unknown_source')"
         )
         if has_unknown:
-            has_cmds = await conn.fetchval(
-                "SELECT to_regclass('core.sync_commands') IS NOT NULL"
-            )
-            if has_cmds:
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))",
-                    f"sync_cmd:{SMG_CDR_RAW_BLOCK_ID}:sync_now",
-                )
-                existing_cmd = await conn.fetchval(
-                    """
-                    SELECT id
-                    FROM core.sync_commands
-                    WHERE block_id = $1 AND action_id = 'sync_now' AND status = 'pending'
-                    LIMIT 1
-                    """,
-                    SMG_CDR_RAW_BLOCK_ID,
-                )
-                if existing_cmd is None:
-                    cmd_id = await conn.fetchval(
-                        """
-                        INSERT INTO core.sync_commands (block_id, action_id, payload, status)
-                        VALUES ($1, 'sync_now', '{}'::jsonb, 'pending')
-                        RETURNING id
-                        """,
-                        SMG_CDR_RAW_BLOCK_ID,
-                    )
-                    await conn.execute(
-                        "SELECT pg_notify($1, $2)",
-                        WORKER_COMMAND_CHANNEL,
-                        json.dumps({"id": cmd_id, "block_id": SMG_CDR_RAW_BLOCK_ID, "action_id": "sync_now"}),
-                    )
+            await _enqueue_worker_command_in_tx(conn, SMG_CDR_RAW_BLOCK_ID, "sync_now")
 
     # Broadcast SSE refresh so open "Детализация" and "Сырые данные" tabs immediately update their "Узел связи" dropdown.
     has_state = await conn.fetchval(
