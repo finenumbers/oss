@@ -388,6 +388,11 @@ async def import_marking_xlsx(
             total = len(existing_phones)
 
     updated = len(matched_phones)
+    if updated > 0:
+        from blocks.rtu_cdr.details_service import enqueue_rtu_cdr_marking_current_month_recalc
+
+        await enqueue_rtu_cdr_marking_current_month_recalc(pool, reason="marking XLSX import")
+
     summary = f"Обновлено строк: {updated}"
     if skipped:
         summary += f", пропущено (отсутствуют в РТУ): {skipped}"

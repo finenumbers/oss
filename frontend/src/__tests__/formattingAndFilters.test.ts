@@ -201,4 +201,33 @@ describe('DataTable cell formatting, safe links, row gaps, and highlights', () =
     expect(resolveRowTone({ network: 'T2' }, oprsRules)).toBe('neutral');
     expect(resolveRowTone({ network: 'Прочие' }, oprsRules)).toBeNull();
   });
+
+  it('prioritizes missing Mintsifry critical red ahead of OPRS carrier colors in RTU Marking', () => {
+    const rtuMarkingRules: RowHighlightSpec[] = [
+      { column: 'b_operator', equals: 'Нет в реестре МинЦифры', tone: 'critical' },
+      { column: 'oprs_network', equals: 'Билайн', tone: 'warning', case_insensitive: true },
+      { column: 'oprs_network', equals: 'МТС', tone: 'danger', case_insensitive: true },
+      { column: 'oprs_network', equals: 'Мегафон', tone: 'success', case_insensitive: true },
+      { column: 'oprs_network', equals: 'Т2', tone: 'neutral', case_insensitive: true },
+      { column: 'oprs_network', equals: 'T2', tone: 'neutral', case_insensitive: true },
+    ];
+    expect(
+      resolveRowTone({ b_operator: 'Нет в реестре МинЦифры', oprs_network: 'МТС' }, rtuMarkingRules),
+    ).toBe('critical');
+    expect(
+      resolveRowTone({ b_operator: 'ПАО Билайн Тест', oprs_network: 'Билайн' }, rtuMarkingRules),
+    ).toBe('warning');
+    expect(
+      resolveRowTone({ b_operator: 'ПАО МТС Тест', oprs_network: 'МТС' }, rtuMarkingRules),
+    ).toBe('danger');
+    expect(
+      resolveRowTone({ b_operator: 'ПАО Мегафон Тест', oprs_network: 'МегаФон' }, rtuMarkingRules),
+    ).toBe('success');
+    expect(
+      resolveRowTone({ b_operator: 'ООО Т2 Тест', oprs_network: 'Т2' }, rtuMarkingRules),
+    ).toBe('neutral');
+    expect(
+      resolveRowTone({ b_operator: 'ООО Прочий', oprs_network: null }, rtuMarkingRules),
+    ).toBeNull();
+  });
 });

@@ -388,6 +388,16 @@ async def replace_numbering_table(
             exc_info=True,
         )
 
+    try:
+        from blocks.rtu_cdr.details_service import enqueue_rtu_cdr_marking_current_month_recalc
+
+        await enqueue_rtu_cdr_marking_current_month_recalc(pool, reason="Mintsifry numbering load")
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync enqueue for block_rtu_cdr marking after Mintsifry numbering load failed",
+            exc_info=True,
+        )
+
     return len(records)
 
 

@@ -22,6 +22,7 @@ MONTH_CONTROL_ID = "month"
 VIEW_KEY_RAW = "raw"
 VIEW_KEY_FILES = "files"
 VIEW_KEY_DETAILS = "details"
+VIEW_KEY_MARKING = "marking"
 
 _MONTH_KEY_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
@@ -135,7 +136,7 @@ async def increment_monthly_stats(
     deltas: Mapping[tuple[int, int] | str, int],
 ) -> None:
     """Atomically apply incremental monthly count deltas without scanning partitions or holding advisory locks."""
-    if view_key not in (VIEW_KEY_RAW, VIEW_KEY_DETAILS, VIEW_KEY_FILES):
+    if view_key not in (VIEW_KEY_RAW, VIEW_KEY_DETAILS, VIEW_KEY_FILES, VIEW_KEY_MARKING):
         raise ValueError(f"Unknown monthly_stats view_key: {view_key!r}")
 
     aggregated: dict[str, int] = {}
@@ -231,6 +232,16 @@ async def refresh_monthly_stats_for_months(
                 )
                 or 0
             )
+        elif view_key == VIEW_KEY_MARKING:
+            start, end = month_bounds_naive_utc(year, month)
+            cnt = int(
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM block_rtu_cdr.cdr_marking_view WHERE cdr_date >= $1 AND cdr_date < $2",
+                    start,
+                    end,
+                )
+                or 0
+            )
         elif view_key == VIEW_KEY_FILES:
             start_aw, end_aw = month_bounds_aware_utc(year, month)
             cnt = int(
@@ -292,6 +303,20 @@ async def rebuild_monthly_stats(conn: asyncpg.Connection, *, view_key: str) -> N
             INSERT INTO block_rtu_cdr.monthly_stats (view_key, month_key, row_count, updated_at)
             SELECT 'details', to_char(date_trunc('month', cdr_date), 'YYYY-MM'), COUNT(*)::bigint, NOW()
             FROM block_rtu_cdr.cdr_details
+            WHERE cdr_date >= TIMESTAMP '2000-01-01 00:00:00'
+              AND cdr_date < TIMESTAMP '2101-01-01 00:00:00'
+            GROUP BY 1, 2
+            ON CONFLICT (view_key, month_key) DO UPDATE SET
+                row_count = EXCLUDED.row_count,
+                updated_at = EXCLUDED.updated_at
+            """
+        )
+    elif view_key == VIEW_KEY_MARKING:
+        await conn.execute(
+            """
+            INSERT INTO block_rtu_cdr.monthly_stats (view_key, month_key, row_count, updated_at)
+            SELECT 'marking', to_char(date_trunc('month', cdr_date), 'YYYY-MM'), COUNT(*)::bigint, NOW()
+            FROM block_rtu_cdr.cdr_marking_view
             WHERE cdr_date >= TIMESTAMP '2000-01-01 00:00:00'
               AND cdr_date < TIMESTAMP '2101-01-01 00:00:00'
             GROUP BY 1, 2

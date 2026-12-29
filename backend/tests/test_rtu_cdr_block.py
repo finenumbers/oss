@@ -553,8 +553,8 @@ async def test_rtu_cdr_e2e_typed_partitioned_ingestion_views_and_xlsx(
     group_ids = [g["id"] for g in catalog["groups"]]
     assert group_ids.index("rtu_cdr") == group_ids.index("rtu") + 1
     cdr_blocks = [b for b in catalog["blocks"] if b["group_id"] == "rtu_cdr"]
-    assert [b["id"] for b in cdr_blocks] == ["rtu_cdr_details", "rtu_cdr_raw"]
-    assert [b["title"] for b in cdr_blocks] == ["Детализация", "Сырые данные"]
+    assert [b["id"] for b in cdr_blocks] == ["rtu_cdr_details", "rtu_cdr_marking", "rtu_cdr_raw"]
+    assert [b["title"] for b in cdr_blocks] == ["Детализация", "Маркировка", "Сырые данные"]
 
     # 2. Verify settings API (FTP fields, secret redaction, connection test)
     s_get = await client.get("/api/block-groups/rtu_cdr/settings")
@@ -1680,3 +1680,404 @@ def test_cdr_decompress_size_limit_and_secret_repr_redaction() -> None:
             normalize_itoolabs_base_url(f"https://{blocked_ip}")
         with pytest.raises(VoipmonitorConfigError):
             normalize_voipmonitor_base_url(f"https://{blocked_ip}")
+
+
+def test_mintsifry_range_index_and_marking_resolver_unit() -> None:
+    from blocks.rtu_cdr.marking_enrichment import (
+        MISSING_MINTSIFRY_LABEL,
+        MintsifryRangeIndex,
+        resolve_call_marking_fields,
+    )
+
+    idx = MintsifryRangeIndex.from_rows(
+        [
+            {
+                "id": 1,
+                "code": "900",
+                "full_from": 9000000000,
+                "full_to": 9009999999,
+                "operator": "ООО Широкий Диапазон",
+                "inn": "0100000001",
+            },
+            {
+                "id": 2,
+                "code": "900",
+                "full_from": 9001000000,
+                "full_to": 9001009999,
+                "operator": "ПАО Узкий Диапазон",
+                "inn": "0100000002",
+            },
+        ]
+    )
+    # Narrower nested range wins over broader enclosing range
+    assert idx.lookup("9001005555") == ("ПАО Узкий Диапазон", "0100000002")
+    assert idx.lookup("9002000000") == ("ООО Широкий Диапазон", "0100000001")
+    assert idx.lookup("9010000000") is None
+
+    net_by_inn = {"0100000002": "МегаФон"}
+    marking_by_phone = {
+        "74950000001": {
+            "mts": ("МТС-1", "МАВ-МТС"),
+            "megafon": ("Мега-1", "МАВ-Мега"),
+            "beeline": ("Билайн-1", "МАВ-Билайн"),
+            "t2": ("Т2-1", "МАВ-Т2"),
+        }
+    }
+
+    # Eligible + matched Mintsifry + matched OPRS + matched Marking (case-insensitive МегаФон)
+    assert resolve_call_marking_fields(
+        category="Исходящий",
+        call_type="Мобильный",
+        call_status="Успешный",
+        a_number="74950000001",
+        b_number="79001005555",
+        mintsifry_has_rows=True,
+        mintsifry_lookup=idx.lookup,
+        network_by_inn=net_by_inn,
+        marking_by_phone=marking_by_phone,
+    ) == ("ПАО Узкий Диапазон", "МегаФон", "Мега-1", "МАВ-Мега")
+
+    # Missing in non-empty Mintsifry -> MISSING_MINTSIFRY_LABEL
+    assert resolve_call_marking_fields(
+        category="Исходящий",
+        call_type="Мобильный",
+        call_status="Неуспешный",
+        a_number="74950000001",
+        b_number="79010000000",
+        mintsifry_has_rows=True,
+        mintsifry_lookup=idx.lookup,
+        network_by_inn=net_by_inn,
+        marking_by_phone=marking_by_phone,
+    ) == (MISSING_MINTSIFRY_LABEL, None, None, None)
+
+    # Empty Mintsifry directory -> stays None (never falsely writes MISSING_MINTSIFRY_LABEL)
+    assert resolve_call_marking_fields(
+        category="Исходящий",
+        call_type="Мобильный",
+        call_status="Успешный",
+        a_number="74950000001",
+        b_number="79010000000",
+        mintsifry_has_rows=False,
+        mintsifry_lookup=idx.lookup,
+        network_by_inn=net_by_inn,
+        marking_by_phone=marking_by_phone,
+    ) == (None, None, None, None)
+
+    # Non-eligible (Паркинг / Входящий / Городской) -> always 4x None
+    assert resolve_call_marking_fields(
+        category="Исходящий",
+        call_type="Мобильный",
+        call_status="Паркинг",
+        a_number="74950000001",
+        b_number="79001005555",
+        mintsifry_has_rows=True,
+        mintsifry_lookup=idx.lookup,
+        network_by_inn=net_by_inn,
+        marking_by_phone=marking_by_phone,
+    ) == (None, None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
+    rtu_cdr_client,
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import openpyxl
+
+    from blocks.rtu_cdr.details_service import recalculate_cdr_marking
+    from blocks.rtu_cdr.marking_enrichment import MISSING_MINTSIFRY_LABEL
+
+    client, app = rtu_cdr_client
+    pool = app.state.db.require_pool()
+    spool_dir = tmp_path / "marking_spool"
+
+    curr_ym = current_utc_month_key()
+    curr_year, curr_month = (int(p) for p in curr_ym.split("-"))
+    prev_year, prev_month = (curr_year - 1, 12) if curr_month == 1 else (curr_year, curr_month - 1)
+    prev_ym = f"{prev_year:04d}-{prev_month:02d}"
+
+    # 1. Verify metadata: exact 18 columns, row highlights priority, and dynamic VoIPmonitor links
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO core.block_group_settings (group_id, setting_key, value, is_secret)
+            VALUES ($1, 'voipmonitor_url', 'https://voipmon.example.com', FALSE)
+            ON CONFLICT (group_id, setting_key) DO UPDATE SET value = EXCLUDED.value
+            """,
+            RTU_CDR_GROUP_ID,
+        )
+    meta = (await client.get("/api/blocks/rtu_cdr_marking/meta")).json()
+    assert meta["title"] == "Маркировка"
+    assert meta["export_xlsx_enabled"] is True
+    assert [c["label"] for c in meta["columns"]] == [
+        "Дата",
+        "Время",
+        "Статус",
+        "А-номер",
+        "Сторона А",
+        "Б-номер",
+        "Переадресация",
+        "Сеть",
+        "Оператор связи",
+        "Маркировка",
+        "МАВ",
+        "Секунды",
+        "Инициирующее устройство",
+        "Терминирующее устройство",
+        "Объект набора",
+        "Код завершения",
+        "Calltrace In",
+        "Calltrace Out",
+    ]
+    assert meta["row_highlights"] == [
+        {"column": "b_operator", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
+        {"column": "oprs_network", "equals": "Билайн", "tone": "warning", "case_insensitive": True},
+        {"column": "oprs_network", "equals": "МТС", "tone": "danger", "case_insensitive": True},
+        {"column": "oprs_network", "equals": "Мегафон", "tone": "success", "case_insensitive": True},
+        {"column": "oprs_network", "equals": "Т2", "tone": "neutral", "case_insensitive": True},
+        {"column": "oprs_network", "equals": "T2", "tone": "neutral", "case_insensitive": True},
+    ]
+    cols_by_key = {c["key"]: c for c in meta["columns"]}
+    assert cols_by_key["calltrace_in"]["link_template"] == "https://voipmon.example.com/admin.php?cdrId={value}"
+    assert cols_by_key["calltrace_out"]["link_template"] == "https://voipmon.example.com/admin.php?cdrId={value}"
+
+    # 2. Seed RTU equipment, Mintsifry numbering ranges, OPRS networks, and Marking rows
+    saved_nr: list[Any] = []
+    saved_oprs: list[Any] = []
+    saved_marking: list[Any] = []
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM core.block_group_settings WHERE group_id = $1 AND setting_key LIKE 'voipmonitor_%'", RTU_CDR_GROUP_ID)
+        await conn.execute("DELETE FROM block_rtu_cdr.cdr_details")
+        await conn.execute("DELETE FROM block_rtu_cdr.raw_cdrs")
+        await conn.execute("DELETE FROM block_rtu_cdr.ingested_files")
+        await conn.execute("DELETE FROM block_rtu_cdr.monthly_stats")
+
+        saved_nr = await conn.fetch(
+            "SELECT code, range_from, range_to, capacity, operator, gar_territory, inn, full_from, full_to, source_file FROM block_directories.numbering_resource"
+        )
+        saved_oprs = await conn.fetch("SELECT network, inn, operator FROM block_variables.oprs_networks")
+        saved_marking = await conn.fetch("SELECT * FROM block_variables.marking")
+
+        await conn.execute("DELETE FROM block_directories.numbering_resource")
+        await conn.execute("DELETE FROM block_variables.oprs_networks")
+        await conn.execute("DELETE FROM block_variables.marking")
+        await conn.execute(
+            """
+            INSERT INTO block_rtu.equipment (
+                id, enabled, name, description, equipment_type_code, endpoint_number
+            )
+            VALUES (990001, TRUE, 'TestPBX_74950000777', 'Клиент Тест Маркировка', 6, '74950000777')
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                endpoint_number = EXCLUDED.endpoint_number,
+                description = EXCLUDED.description,
+                enabled = TRUE
+            """
+        )
+        await conn.executemany(
+            """
+            INSERT INTO block_directories.numbering_resource (
+                code, range_from, range_to, capacity, operator, gar_territory, inn, full_from, full_to, source_file
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'DEF-9xx.csv')
+            """,
+            [
+                ("900", "1000000", "1009999", 10000, "ПАО МТС Тест", "РФ", "0100000001", 9001000000, 9001009999),
+                ("900", "2000000", "2009999", 10000, "ПАО Билайн Тест", "РФ", "0100000002", 9002000000, 9002009999),
+                ("900", "3000000", "3009999", 10000, "ПАО Мегафон Тест", "РФ", "0100000003", 9003000000, 9003009999),
+                ("900", "4000000", "4009999", 10000, "ООО Т2 Тест", "РФ", "0100000004", 9004000000, 9004009999),
+                ("900", "5000000", "5009999", 10000, "ООО Прочий Оператор", "РФ", "0100000099", 9005000000, 9005009999),
+            ],
+        )
+        await conn.executemany(
+            "INSERT INTO block_variables.oprs_networks (network, inn, operator) VALUES ($1, $2, $3)",
+            [
+                ("МТС", "0100000001", "ПАО МТС Тест"),
+                ("Билайн", "0100000002", "ПАО Билайн Тест"),
+                ("МегаФон", "0100000003", "ПАО Мегафон Тест"),
+                ("T2", "0100000004", "ООО Т2 Тест"),
+            ],
+        )
+        await conn.execute(
+            """
+            INSERT INTO block_variables.marking (
+                phone_number, equipment_id, enabled, client,
+                marking_mts, marking_megafon, marking_beeline, marking_t2,
+                mav_mts, mav_megafon, mav_beeline, mav_t2
+            )
+            VALUES (
+                '74950000777', 990001, TRUE, 'Клиент Тест Маркировка',
+                'МТС-Марк', 'Мега-Марк', 'Билайн-Марк', 'Т2-Марк',
+                'МТС-МАВ', 'Мега-МАВ', 'Билайн-МАВ', 'Т2-МАВ'
+            )
+            """
+        )
+
+    try:
+        # 3. Ingest current-month and previous-month CDRs mixing eligible and excluded calls
+        hdr = (
+            "cdr_id;cdr_date;bill_ani;bill_dnis;out_orig_dnis;elapsed_time;"
+            "src_name;dst_name;dp_name;disconnect_code;disconnect_code_string;disconnect_code_success;last_cdr"
+        )
+        csv_lines = [
+            hdr,
+            # Eligible current month (6 rows):
+            f"mk_mts;{curr_ym}-10 10:00:01;74950000777;79001000001;;45000;src1;dst1;dp_out;16;Normal;true;true",
+            f"mk_bee;{curr_ym}-10 10:00:02;74950000777;79002000002;74950000888;0;src1;dst1;dp_out;17;Busy;false;true",
+            f"mk_meg;{curr_ym}-10 10:00:03;74950000777;79003000003;;12000;src1;dst1;dp_out;16;Normal;true;true",
+            f"mk_t2;{curr_ym}-10 10:00:04;74950000777;79004000004;;8000;src1;dst1;dp_out;16;Normal;true;true",
+            f"mk_oth;{curr_ym}-10 10:00:05;74950000777;79005000005;;5000;src1;dst1;dp_out;16;Normal;true;true",
+            f"mk_miss;{curr_ym}-10 10:00:06;74950000777;79009999999;;9000;src1;dst1;dp_out;16;Normal;true;true",
+            # Excluded current month (3 rows: Parking, Incoming mobile, Outgoing city):
+            f"ex_park;{curr_ym}-10 10:00:07;74950000777;79001000001;;10000;src1;dst1;Service_Parking;16;Normal;true;true",
+            f"ex_inc;{curr_ym}-10 10:00:08;79001000001;74950000777;;10000;src1;dst1;dp_in;16;Normal;true;true",
+            f"ex_city;{curr_ym}-10 10:00:09;74950000777;74951234567;;10000;src1;dst1;dp_out;16;Normal;true;true",
+            # Eligible previous month (1 row, to verify historical snapshot preservation):
+            f"mk_prev;{prev_ym}-15 09:00:00;74950000777;79001000001;;20000;src1;dst1;dp_out;16;Normal;true;true",
+        ]
+        tmp_csv = tmp_path / "marking_mix.csv"
+        tmp_csv.write_bytes(("\n".join(csv_lines) + "\n").encode("utf-8"))
+        sha, size = compute_file_sha256(tmp_csv)
+        archived = archive_incoming_file(tmp_csv, spool_dir, "marking_mix.csv")
+        await register_received_file(
+            pool,
+            filename="marking_mix.csv",
+            spool_path=str(archived),
+            remote_ip="127.0.0.1",
+            size_bytes=size,
+            sha256=sha,
+        )
+        ctx = CollectorContext(
+            block_id="rtu_cdr_raw",
+            schema_name="block_rtu_cdr",
+            pool=pool,
+            notify_updated=AsyncMock(return_value=1),
+        )
+        await collect_pending_rtu_cdr_files(ctx, spool_dir=spool_dir)
+
+        # 4. Verify current-month marking view returns strictly the 6 eligible rows with exact enrichment
+        res = await client.post(
+            "/api/blocks/rtu_cdr_marking/rows",
+            json={"custom_filters": {"month": curr_ym}, "limit": 50},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["table_total"] == 6
+        assert body["filtered_total"] == 6
+        by_b = {r["b_number"]: r for r in body["rows"]}
+
+        assert by_b["79001000001"]["call_status"] == "Успешный"
+        assert by_b["79001000001"]["oprs_network"] == "МТС"
+        assert by_b["79001000001"]["b_operator"] == "ПАО МТС Тест"
+        assert by_b["79001000001"]["marking_value"] == "МТС-Марк"
+        assert by_b["79001000001"]["mav_value"] == "МТС-МАВ"
+
+        assert by_b["79002000002"]["call_status"] == "Неуспешный"
+        assert by_b["79002000002"]["oprs_network"] == "Билайн"
+        assert by_b["79002000002"]["marking_value"] == "Билайн-Марк"
+        assert by_b["79002000002"]["mav_value"] == "Билайн-МАВ"
+        assert by_b["79002000002"]["redirect_number"] == "74950000888"
+
+        assert by_b["79003000003"]["oprs_network"] == "МегаФон"
+        assert by_b["79003000003"]["marking_value"] == "Мега-Марк"
+        assert by_b["79003000003"]["mav_value"] == "Мега-МАВ"
+
+        assert by_b["79004000004"]["oprs_network"] == "T2"
+        assert by_b["79004000004"]["marking_value"] == "Т2-Марк"
+        assert by_b["79004000004"]["mav_value"] == "Т2-МАВ"
+
+        # Operator in Mintsifry but INN absent from OPRS Networks -> operator shown, network/marking/mav NULL
+        assert by_b["79005000005"]["b_operator"] == "ООО Прочий Оператор"
+        assert by_b["79005000005"]["oprs_network"] is None
+        assert by_b["79005000005"]["marking_value"] is None
+        assert by_b["79005000005"]["mav_value"] is None
+
+        # Mobile B-number missing from Mintsifry -> MISSING_MINTSIFRY_LABEL (triggers critical red row)
+        assert by_b["79009999999"]["b_operator"] == MISSING_MINTSIFRY_LABEL
+        assert by_b["79009999999"]["oprs_network"] is None
+        assert by_b["79009999999"]["marking_value"] is None
+        assert by_b["79009999999"]["mav_value"] is None
+
+        # 5. Historical preservation (Variant A): update marking & recalculate ONLY current month
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE block_variables.marking
+                SET marking_mts = 'МТС-Новая', mav_mts = 'МАВ-Новая'
+                WHERE phone_number = '74950000777'
+                """
+            )
+        recalc_stats = await recalculate_cdr_marking(pool, month_key=curr_ym)
+        assert recalc_stats["updated"] == 1
+
+        curr_after = (
+            await client.post(
+                "/api/blocks/rtu_cdr_marking/rows",
+                json={"custom_filters": {"month": curr_ym}, "filters": {"b_number": {"values": ["79001000001"]}}},
+            )
+        ).json()["rows"]
+        assert curr_after[0]["marking_value"] == "МТС-Новая"
+        assert curr_after[0]["mav_value"] == "МАВ-Новая"
+
+        prev_after = (
+            await client.post(
+                "/api/blocks/rtu_cdr_marking/rows",
+                json={"custom_filters": {"month": prev_ym}},
+            )
+        ).json()
+        assert prev_after["table_total"] == 1
+        assert prev_after["rows"][0]["marking_value"] == "МТС-Марк"
+        assert prev_after["rows"][0]["mav_value"] == "МТС-МАВ"
+
+        # 6. XLSX export works cleanly with all 18 headers
+        xlsx_res = await client.post(
+            "/api/blocks/rtu_cdr_marking/export/xlsx",
+            json={"custom_filters": {"month": curr_ym}},
+        )
+        assert xlsx_res.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_res.content))
+        ws = wb.active
+        assert ws is not None
+        assert ws.max_column == 18
+        assert ws.max_row == 7  # 1 header + 6 rows
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM block_rtu.equipment WHERE id = 990001")
+            await conn.execute("DELETE FROM block_directories.numbering_resource")
+            if saved_nr:
+                await conn.copy_records_to_table(
+                    "numbering_resource",
+                    schema_name="block_directories",
+                    records=[tuple(r) for r in saved_nr],
+                    columns=(
+                        "code",
+                        "range_from",
+                        "range_to",
+                        "capacity",
+                        "operator",
+                        "gar_territory",
+                        "inn",
+                        "full_from",
+                        "full_to",
+                        "source_file",
+                    ),
+                )
+            await conn.execute("DELETE FROM block_variables.oprs_networks")
+            if saved_oprs:
+                await conn.copy_records_to_table(
+                    "oprs_networks",
+                    schema_name="block_variables",
+                    records=[tuple(r) for r in saved_oprs],
+                    columns=("network", "inn", "operator"),
+                )
+            await conn.execute("DELETE FROM block_variables.marking")
+            if saved_marking:
+                cols = list(saved_marking[0].keys())
+                await conn.copy_records_to_table(
+                    "marking",
+                    schema_name="block_variables",
+                    records=[tuple(r[c] for c in cols) for r in saved_marking],
+                    columns=cols,
+                )

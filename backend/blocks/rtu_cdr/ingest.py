@@ -31,6 +31,10 @@ from blocks.rtu_cdr.details_service import (
     notify_rtu_cdr_details_updated,
     sync_cdr_details_for_file_in_tx,
 )
+from blocks.rtu_cdr.marking_enrichment import (
+    MarkingEnrichmentContext,
+    fetch_marking_enrichment_context,
+)
 from blocks.variables.tariffs_service import TariffPrefixIndex, fetch_tariff_lookup_index
 from blocks.rtu_cdr.ftp_config import CsvParseOptions, RTU_CDR_GROUP_ID, parse_csv_options
 from blocks.rtu_cdr.month_scope import (
@@ -504,6 +508,7 @@ async def ingest_file_record(
     *,
     description_by_number: Mapping[str, str] | None = None,
     tariff_index: TariffPrefixIndex | None = None,
+    marking_ctx: MarkingEnrichmentContext | None = None,
 ) -> dict[str, Any]:
     """Parse and load one `received` row from `block_rtu_cdr.ingested_files` into partitioned `raw_cdrs`."""
     async with pool.acquire() as conn:
@@ -783,6 +788,7 @@ async def ingest_file_record(
                         file_id=file_id,
                         description_by_number=eq_desc_map,
                         tariff_index=eff_tariff_index,
+                        marking_ctx=marking_ctx,
                         min_cdr_date=min_cdr_date,
                         max_cdr_date=max_cdr_date,
                         ensure_partitions=False,
@@ -940,6 +946,7 @@ async def collect_pending_rtu_cdr_files(
 
     eq_desc_map = await fetch_equipment_description_by_number(ctx.pool) if pending_ids else {}
     tariff_index = await fetch_tariff_lookup_index(ctx.pool) if pending_ids else ()
+    marking_ctx = await fetch_marking_enrichment_context(ctx.pool) if pending_ids else None
     inserted_any = False
     for fid in pending_ids:
         res = await ingest_file_record(
@@ -948,6 +955,7 @@ async def collect_pending_rtu_cdr_files(
             options,
             description_by_number=eq_desc_map,
             tariff_index=tariff_index,
+            marking_ctx=marking_ctx,
         )
         if res.get("rows_inserted", 0) > 0:
             inserted_any = True

@@ -10,7 +10,7 @@ import asyncpg
 
 from app.core.block_contract import CollectorContext, quote_ident
 from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
-from app.db import BLOCK_UPDATED_CHANNEL
+from app.db import BLOCK_UPDATED_CHANNEL, enqueue_worker_command_with_pool
 from blocks.rtu.calls_collector import (
     CALL_CATEGORY_INCOMING,
     CALL_CATEGORY_OUTGOING,
@@ -19,10 +19,19 @@ from blocks.rtu.calls_collector import (
     fetch_equipment_description_by_number,
     lookup_party_description,
 )
+from blocks.rtu_cdr.marking_enrichment import (
+    MarkingEnrichmentContext,
+    build_mintsifry_lookup_for_n10s,
+    extract_ru_n10,
+    fetch_marking_enrichment_context,
+    is_marking_eligible,
+    resolve_call_marking_fields,
+)
 from blocks.rtu_cdr.month_scope import (
     MONTH_CONTROL_ID,
     VIEW_KEY_DETAILS,
     VIEW_KEY_FILES,
+    VIEW_KEY_MARKING,
     VIEW_KEY_RAW,
     current_utc_month_key,
     increment_monthly_stats,
@@ -40,11 +49,13 @@ from blocks.variables.tariffs_service import (
 logger = logging.getLogger("oss.rtu_cdr.details")
 
 RTU_CDR_DETAILS_BLOCK_ID = "rtu_cdr_details"
+RTU_CDR_MARKING_BLOCK_ID = "rtu_cdr_marking"
 _COPY_BATCH_SIZE = 50_000
 _BACKFILL_CHUNK_SIZE = 50_000
 _COST_QUANT = Decimal("0.01")
 _TARIFFS_BACKFILL_SCOPE = "block:block_rtu_cdr"
 _TARIFFS_BACKFILL_VERSION = "backfill_006_call_status_v1"
+_MARKING_BACKFILL_VERSION = "backfill_011_cdr_marking_v1"
 CALL_TYPE_LOCAL = "Местный"
 LOCAL_DIRECTION_PREFIX = "г. "
 CALL_STATUS_PARKING = "Паркинг"
@@ -78,6 +89,10 @@ CDR_DETAILS_COPY_COLUMNS: tuple[str, ...] = (
     "calltrace_out",
     "last_cdr",
     "disconnect_code_success",
+    "b_operator",
+    "oprs_network",
+    "marking_value",
+    "mav_value",
 )
 
 _COPY_COLUMNS_SQL = ", ".join(quote_ident(col) for col in CDR_DETAILS_COPY_COLUMNS)
@@ -88,9 +103,16 @@ WITH ins AS (
     SELECT {_COPY_COLUMNS_SQL}
     FROM _rtu_cdr_details_stage
     ON CONFLICT (cdr_date, cdr_id) DO NOTHING
-    RETURNING cdr_date
+    RETURNING cdr_date, category, call_type, call_status
 )
-SELECT to_char(date_trunc('month', cdr_date), 'YYYY-MM') AS month_key, COUNT(*)::bigint AS cnt
+SELECT
+    to_char(date_trunc('month', cdr_date), 'YYYY-MM') AS month_key,
+    COUNT(*)::bigint AS cnt,
+    COUNT(*) FILTER (
+        WHERE category = 'Исходящий'
+          AND call_type = 'Мобильный'
+          AND call_status IN ('Успешный', 'Неуспешный')
+    )::bigint AS marking_cnt
 FROM ins
 GROUP BY 1
 """
@@ -121,7 +143,11 @@ WITH ins AS (
         dialpeer = EXCLUDED.dialpeer,
         disconnect_code = EXCLUDED.disconnect_code,
         last_cdr = EXCLUDED.last_cdr,
-        disconnect_code_success = EXCLUDED.disconnect_code_success
+        disconnect_code_success = EXCLUDED.disconnect_code_success,
+        b_operator = EXCLUDED.b_operator,
+        oprs_network = EXCLUDED.oprs_network,
+        marking_value = EXCLUDED.marking_value,
+        mav_value = EXCLUDED.mav_value
     RETURNING 1
 )
 SELECT COUNT(*) FROM ins
@@ -263,6 +289,13 @@ def build_cdr_detail_record(
     raw_row: Mapping[str, Any],
     description_by_number: Mapping[str, str],
     tariff_index: TariffPrefixIndex = (),
+    *,
+    marking_fields: tuple[str | None, str | None, str | None, str | None] = (
+        None,
+        None,
+        None,
+        None,
+    ),
 ) -> tuple[datetime, tuple[Any, ...]]:
     """Transform one `block_rtu_cdr.raw_cdrs` row into a `block_rtu_cdr.cdr_details` tuple."""
     cdr_date: datetime = raw_row["cdr_date"]
@@ -331,6 +364,10 @@ def build_cdr_detail_record(
         None,  # calltrace_out (future)
         raw_row.get("last_cdr"),
         raw_row.get("disconnect_code_success"),
+        marking_fields[0],
+        marking_fields[1],
+        marking_fields[2],
+        marking_fields[3],
     )
     return cdr_date, record
 
@@ -353,6 +390,7 @@ async def _write_detail_records_in_tx(
     description_by_number: Mapping[str, str],
     tariff_index: TariffPrefixIndex = (),
     *,
+    marking_ctx: MarkingEnrichmentContext | None = None,
     upsert: bool = False,
     ensure_partitions: bool = True,
     refresh_stats: bool = True,
@@ -363,10 +401,42 @@ async def _write_detail_records_in_tx(
 
     months: set[tuple[int, int]] = set()
     records: list[tuple[Any, ...]] = []
+    eligible_indices: list[int] = []
+    unique_n10_set: set[str] = set()
+
     for raw_row in raw_rows:
         cdr_date, rec = build_cdr_detail_record(raw_row, description_by_number, tariff_index)
         months.add((cdr_date.year, cdr_date.month))
+        idx = len(records)
         records.append(rec)
+        if is_marking_eligible(rec[5], rec[6], rec[7]):
+            eligible_indices.append(idx)
+            n10 = extract_ru_n10(rec[10])
+            if n10 is not None:
+                unique_n10_set.add(n10)
+
+    if eligible_indices:
+        eff_ctx = marking_ctx if marking_ctx is not None else await fetch_marking_enrichment_context(conn)
+        if eff_ctx.mintsifry_has_rows:
+            mintsifry_lookup = await build_mintsifry_lookup_for_n10s(
+                conn,
+                sorted(unique_n10_set),
+                eff_ctx,
+            )
+            for idx in eligible_indices:
+                rec = records[idx]
+                b_op, oprs_net, m_val, mav_val = resolve_call_marking_fields(
+                    category=rec[5],
+                    call_type=rec[6],
+                    call_status=rec[7],
+                    a_number=rec[8],
+                    b_number=rec[10],
+                    mintsifry_has_rows=eff_ctx.mintsifry_has_rows,
+                    mintsifry_lookup=mintsifry_lookup,
+                    network_by_inn=eff_ctx.network_by_inn,
+                    marking_by_phone=eff_ctx.marking_by_phone,
+                )
+                records[idx] = (*rec[:-4], b_op, oprs_net, m_val, mav_val)
 
     if ensure_partitions:
         await ensure_rtu_cdr_details_partitions(conn, months)
@@ -392,12 +462,20 @@ async def _write_detail_records_in_tx(
         affected = int(await conn.fetchval(_UPSERT_DETAILS_FROM_STAGE_SQL) or 0)
         if refresh_stats:
             await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
+            await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_MARKING, months=months)
     else:
         ins_rows = await conn.fetch(_INSERT_DETAILS_FROM_STAGE_DO_NOTHING_SQL)
         deltas = {str(r["month_key"]): int(r["cnt"]) for r in ins_rows if int(r["cnt"] or 0) > 0}
+        marking_deltas = {
+            str(r["month_key"]): int(r["marking_cnt"])
+            for r in ins_rows
+            if int(r["marking_cnt"] or 0) > 0
+        }
         affected = sum(deltas.values())
         if refresh_stats and deltas:
             await increment_monthly_stats(conn, view_key=VIEW_KEY_DETAILS, deltas=deltas)
+        if refresh_stats and marking_deltas:
+            await increment_monthly_stats(conn, view_key=VIEW_KEY_MARKING, deltas=marking_deltas)
     return affected, months
 
 
@@ -407,6 +485,7 @@ async def sync_cdr_details_for_file_in_tx(
     file_id: int,
     description_by_number: Mapping[str, str],
     tariff_index: TariffPrefixIndex = (),
+    marking_ctx: MarkingEnrichmentContext | None = None,
     min_cdr_date: datetime | None = None,
     max_cdr_date: datetime | None = None,
     ensure_partitions: bool = True,
@@ -443,56 +522,91 @@ async def sync_cdr_details_for_file_in_tx(
         raw_rows,
         description_by_number,
         tariff_index,
+        marking_ctx=marking_ctx,
         upsert=False,
         ensure_partitions=ensure_partitions,
     )
     return inserted
 
 
-async def notify_rtu_cdr_details_updated(pool: asyncpg.Pool) -> int:
-    """Update `core.block_state` for `rtu_cdr_details` and broadcast PG NOTIFY for live SSE."""
+async def _notify_single_rtu_cdr_block_in_conn(
+    conn: asyncpg.Connection,
+    *,
+    block_id: str,
+    view_key: str,
+    now: datetime,
+) -> int:
+    total_rows = int(
+        await conn.fetchval(
+            """
+            SELECT COALESCE(SUM(row_count), 0)::bigint
+            FROM block_rtu_cdr.monthly_stats
+            WHERE view_key = $1
+            """,
+            view_key,
+        )
+        or 0
+    )
+    version: int = await conn.fetchval(
+        """
+        INSERT INTO core.block_state (
+            block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+        )
+        VALUES ($1, 1, 'ok', $2, NULL, $3, $2)
+        ON CONFLICT (block_id) DO UPDATE SET
+            data_version = core.block_state.data_version + 1,
+            sync_status = 'ok',
+            last_synced_at = $2,
+            last_error = NULL,
+            row_count_estimate = $3,
+            updated_at = $2
+        RETURNING data_version
+        """,
+        block_id,
+        now,
+        total_rows,
+    )
+    payload = json.dumps(
+        {
+            "block_id": block_id,
+            "version": version,
+            "sync_status": "ok",
+            "last_error": None,
+            "ts": now.isoformat(),
+        }
+    )
+    await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+    return total_rows
+
+
+async def notify_rtu_cdr_marking_updated(pool: asyncpg.Pool) -> int:
+    """Update `core.block_state` for `rtu_cdr_marking` and broadcast PG NOTIFY for live SSE."""
     now = datetime.now(timezone.utc)
     async with pool.acquire() as conn:
-        total_rows = int(
-            await conn.fetchval(
-                """
-                SELECT COALESCE(SUM(row_count), 0)::bigint
-                FROM block_rtu_cdr.monthly_stats
-                WHERE view_key = $1
-                """,
-                VIEW_KEY_DETAILS,
-            )
-            or 0
+        return await _notify_single_rtu_cdr_block_in_conn(
+            conn,
+            block_id=RTU_CDR_MARKING_BLOCK_ID,
+            view_key=VIEW_KEY_MARKING,
+            now=now,
         )
-        version: int = await conn.fetchval(
-            """
-            INSERT INTO core.block_state (
-                block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
-            )
-            VALUES ($1, 1, 'ok', $2, NULL, $3, $2)
-            ON CONFLICT (block_id) DO UPDATE SET
-                data_version = core.block_state.data_version + 1,
-                sync_status = 'ok',
-                last_synced_at = $2,
-                last_error = NULL,
-                row_count_estimate = $3,
-                updated_at = $2
-            RETURNING data_version
-            """,
-            RTU_CDR_DETAILS_BLOCK_ID,
-            now,
-            total_rows,
+
+
+async def notify_rtu_cdr_details_updated(pool: asyncpg.Pool) -> int:
+    """Update `core.block_state` for `rtu_cdr_details` (and `rtu_cdr_marking`) and broadcast SSE."""
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        total_rows = await _notify_single_rtu_cdr_block_in_conn(
+            conn,
+            block_id=RTU_CDR_DETAILS_BLOCK_ID,
+            view_key=VIEW_KEY_DETAILS,
+            now=now,
         )
-        payload = json.dumps(
-            {
-                "block_id": RTU_CDR_DETAILS_BLOCK_ID,
-                "version": version,
-                "sync_status": "ok",
-                "last_error": None,
-                "ts": now.isoformat(),
-            }
+        await _notify_single_rtu_cdr_block_in_conn(
+            conn,
+            block_id=RTU_CDR_MARKING_BLOCK_ID,
+            view_key=VIEW_KEY_MARKING,
+            now=now,
         )
-        await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
     return total_rows
 
 
@@ -512,6 +626,7 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
             async with conn.transaction():
                 await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
                 await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_MARKING)
                 await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
         return 0
 
@@ -521,13 +636,21 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
                 "SELECT EXISTS(SELECT 1 FROM block_rtu_cdr.monthly_stats WHERE view_key = $1)",
                 VIEW_KEY_DETAILS,
             )
-            if not has_det_stats:
+            has_marking_stats = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM block_rtu_cdr.monthly_stats WHERE view_key = $1)",
+                VIEW_KEY_MARKING,
+            )
+            if not has_det_stats or not has_marking_stats:
                 async with conn.transaction():
-                    await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                    if not has_det_stats:
+                        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                    if not has_marking_stats:
+                        await rebuild_monthly_stats(conn, view_key=VIEW_KEY_MARKING)
         return det_count
 
     description_by_number = await fetch_equipment_description_by_number(pool)
     tariff_index = await fetch_tariff_lookup_index(pool)
+    marking_ctx = await fetch_marking_enrichment_context(pool)
     total_inserted = 0
 
     while True:
@@ -576,6 +699,7 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
                     missing_rows,
                     description_by_number,
                     tariff_index,
+                    marking_ctx=marking_ctx,
                     upsert=False,
                     ensure_partitions=False,
                     refresh_stats=False,
@@ -588,6 +712,7 @@ async def backfill_missing_cdr_details(pool: asyncpg.Pool) -> int:
         async with conn.transaction():
             await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
             await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+            await rebuild_monthly_stats(conn, view_key=VIEW_KEY_MARKING)
             await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
         if total_inserted > 0:
             await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
@@ -616,6 +741,7 @@ async def recalculate_cdr_details(
     """Recompute `cdr_details` from `raw_cdrs`, current equipment descriptions, and tariffs in 50k chunks."""
     description_by_number = await fetch_equipment_description_by_number(pool)
     tariff_index = await fetch_tariff_lookup_index(pool)
+    marking_ctx = await fetch_marking_enrichment_context(pool)
 
     async with pool.acquire() as conn:
         if month_key:
@@ -682,6 +808,7 @@ async def recalculate_cdr_details(
                         raw_rows,
                         description_by_number,
                         tariff_index,
+                        marking_ctx=marking_ctx,
                         upsert=True,
                         ensure_partitions=False,
                         refresh_stats=False,
@@ -701,12 +828,18 @@ async def recalculate_cdr_details(
                     view_key=VIEW_KEY_DETAILS,
                     months=[(year, month)],
                 )
+                await refresh_monthly_stats_for_months(
+                    conn,
+                    view_key=VIEW_KEY_MARKING,
+                    months=[(year, month)],
+                )
 
     async with pool.acquire() as conn:
         if month_key is None:
             async with conn.transaction():
                 await rebuild_monthly_stats(conn, view_key=VIEW_KEY_RAW)
                 await rebuild_monthly_stats(conn, view_key=VIEW_KEY_DETAILS)
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_MARKING)
                 await rebuild_monthly_stats(conn, view_key=VIEW_KEY_FILES)
         if updated_total > 0:
             await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
@@ -800,9 +933,291 @@ async def _ensure_tariffs_direction_cost_backfill_once(pool: asyncpg.Pool) -> No
                 )
 
 
+async def recalculate_cdr_marking(
+    pool: asyncpg.Pool,
+    *,
+    month_key: str | None = None,
+) -> dict[str, int]:
+    """Recompute only `(b_operator, oprs_network, marking_value, mav_value)` on the marking slice."""
+    marking_ctx = await fetch_marking_enrichment_context(pool)
+
+    async with pool.acquire() as conn:
+        if month_key:
+            year, month, _ = parse_month_key(month_key)
+            target_months = [(year, month)]
+        else:
+            month_rows = await conn.fetch(
+                """
+                SELECT DISTINCT
+                    EXTRACT(YEAR FROM cdr_date)::int AS y,
+                    EXTRACT(MONTH FROM cdr_date)::int AS m
+                FROM block_rtu_cdr.cdr_marking_view
+                ORDER BY 1 ASC, 2 ASC
+                """
+            )
+            target_months = [(int(r["y"]), int(r["m"])) for r in month_rows]
+
+    updated_total = 0
+    for year, month in target_months:
+        start, end = month_bounds_naive_utc(year, month)
+        cursor_ts: datetime | None = None
+        cursor_id: int | None = None
+
+        while True:
+            async with pool.acquire() as conn:
+                if cursor_ts is None:
+                    rows = await conn.fetch(
+                        """
+                        SELECT
+                            cdr_date, id, category, call_type, call_status,
+                            a_number, b_number,
+                            b_operator, oprs_network, marking_value, mav_value
+                        FROM block_rtu_cdr.cdr_marking_view
+                        WHERE cdr_date >= $1 AND cdr_date < $2
+                        ORDER BY cdr_date ASC, id ASC
+                        LIMIT $3
+                        """,
+                        start,
+                        end,
+                        _BACKFILL_CHUNK_SIZE,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT
+                            cdr_date, id, category, call_type, call_status,
+                            a_number, b_number,
+                            b_operator, oprs_network, marking_value, mav_value
+                        FROM block_rtu_cdr.cdr_marking_view
+                        WHERE cdr_date >= $1 AND cdr_date < $2
+                          AND (cdr_date, id) > ($3, $4)
+                        ORDER BY cdr_date ASC, id ASC
+                        LIMIT $5
+                        """,
+                        start,
+                        end,
+                        cursor_ts,
+                        cursor_id,
+                        _BACKFILL_CHUNK_SIZE,
+                    )
+
+                if not rows:
+                    break
+
+                unique_n10 = sorted(
+                    {
+                        n10
+                        for r in rows
+                        if (n10 := extract_ru_n10(r["b_number"])) is not None
+                    }
+                )
+                mintsifry_lookup = await build_mintsifry_lookup_for_n10s(
+                    conn,
+                    unique_n10,
+                    marking_ctx,
+                )
+
+                upd_dates: list[datetime] = []
+                upd_ids: list[int] = []
+                upd_b_op: list[str | None] = []
+                upd_net: list[str | None] = []
+                upd_mark: list[str | None] = []
+                upd_mav: list[str | None] = []
+
+                for r in rows:
+                    b_op, oprs_net, m_val, mav_val = resolve_call_marking_fields(
+                        category=r["category"],
+                        call_type=r["call_type"],
+                        call_status=r["call_status"],
+                        a_number=r["a_number"],
+                        b_number=r["b_number"],
+                        mintsifry_has_rows=marking_ctx.mintsifry_has_rows,
+                        mintsifry_lookup=mintsifry_lookup,
+                        network_by_inn=marking_ctx.network_by_inn,
+                        marking_by_phone=marking_ctx.marking_by_phone,
+                    )
+                    if (
+                        b_op != r["b_operator"]
+                        or oprs_net != r["oprs_network"]
+                        or m_val != r["marking_value"]
+                        or mav_val != r["mav_value"]
+                    ):
+                        upd_dates.append(r["cdr_date"])
+                        upd_ids.append(int(r["id"]))
+                        upd_b_op.append(b_op)
+                        upd_net.append(oprs_net)
+                        upd_mark.append(m_val)
+                        upd_mav.append(mav_val)
+
+                if upd_ids:
+                    async with conn.transaction():
+                        tag: str = await conn.execute(
+                            """
+                            UPDATE block_rtu_cdr.cdr_details AS d
+                            SET b_operator = u.b_operator,
+                                oprs_network = u.oprs_network,
+                                marking_value = u.marking_value,
+                                mav_value = u.mav_value
+                            FROM unnest(
+                                $1::timestamp[],
+                                $2::bigint[],
+                                $3::text[],
+                                $4::text[],
+                                $5::text[],
+                                $6::text[]
+                            ) AS u(cdr_date, id, b_operator, oprs_network, marking_value, mav_value)
+                            WHERE d.cdr_date = u.cdr_date
+                              AND d.id = u.id
+                              AND d.cdr_date >= $7
+                              AND d.cdr_date < $8
+                            """,
+                            upd_dates,
+                            upd_ids,
+                            upd_b_op,
+                            upd_net,
+                            upd_mark,
+                            upd_mav,
+                            start,
+                            end,
+                        )
+                        try:
+                            updated_total += int(tag.split()[-1])
+                        except (ValueError, IndexError):
+                            updated_total += len(upd_ids)
+
+                last = rows[-1]
+                cursor_ts = last["cdr_date"]
+                cursor_id = int(last["id"])
+                if len(rows) < _BACKFILL_CHUNK_SIZE:
+                    break
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await refresh_monthly_stats_for_months(
+                    conn,
+                    view_key=VIEW_KEY_MARKING,
+                    months=[(year, month)],
+                )
+
+    async with pool.acquire() as conn:
+        if month_key is None:
+            async with conn.transaction():
+                await rebuild_monthly_stats(conn, view_key=VIEW_KEY_MARKING)
+        if updated_total > 0:
+            await conn.execute("ANALYZE block_rtu_cdr.cdr_details")
+        total_rows = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_MARKING,
+            )
+            or 0
+        )
+
+    logger.info(
+        "Recalculated RTU CDR marking fields (month=%s): updated=%d, total=%d",
+        month_key or "all",
+        updated_total,
+        total_rows,
+    )
+    return {"updated": updated_total, "total": total_rows}
+
+
+async def enqueue_rtu_cdr_marking_current_month_recalc(
+    pool: asyncpg.Pool,
+    *,
+    reason: str = "update",
+) -> int | None:
+    """Enqueue a deduplicated worker command to refresh current-month RTU CDR marking columns."""
+    try:
+        async with pool.acquire() as conn:
+            has_view = await conn.fetchval(
+                "SELECT to_regclass('block_rtu_cdr.cdr_marking_view') IS NOT NULL"
+            )
+            has_commands = await conn.fetchval(
+                "SELECT to_regclass('core.sync_commands') IS NOT NULL"
+            )
+        if not has_view or not has_commands:
+            return None
+
+        curr_month = current_utc_month_key()
+        cmd_id, deduplicated = await enqueue_worker_command_with_pool(
+            pool,
+            RTU_CDR_MARKING_BLOCK_ID,
+            "recalculate",
+            {MONTH_CONTROL_ID: curr_month, "marking_only": True},
+            deduplicate=True,
+        )
+        logger.info(
+            "Queued worker recalculation of %s for %s after %s (cmd_id=%d, deduplicated=%s)",
+            RTU_CDR_MARKING_BLOCK_ID,
+            curr_month,
+            reason,
+            cmd_id,
+            deduplicated,
+        )
+        return cmd_id
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Failed to enqueue worker recalculation of %s after %s",
+            RTU_CDR_MARKING_BLOCK_ID,
+            reason,
+            exc_info=True,
+        )
+        return None
+
+
+async def _ensure_marking_fields_backfill_once(pool: asyncpg.Pool) -> None:
+    """One-time idempotent backfill of `(b_operator, oprs_network, marking_value, mav_value)` & monthly_stats."""
+    lock_key = f"{_TARIFFS_BACKFILL_SCOPE}:{_MARKING_BACKFILL_VERSION}"
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "SELECT pg_advisory_lock($1, hashtext($2))",
+            MIGRATION_ADVISORY_LOCK_NS,
+            lock_key,
+        )
+        try:
+            already = await conn.fetchval(
+                "SELECT 1 FROM core.schema_migrations WHERE scope = $1 AND version = $2",
+                _TARIFFS_BACKFILL_SCOPE,
+                _MARKING_BACKFILL_VERSION,
+            )
+            if already is not None:
+                return
+
+            has_view = await conn.fetchval(
+                "SELECT to_regclass('block_rtu_cdr.cdr_marking_view') IS NOT NULL"
+            )
+            if not has_view:
+                return
+
+            await recalculate_cdr_marking(pool, month_key=None)
+
+            await conn.execute(
+                """
+                INSERT INTO core.schema_migrations (scope, version)
+                VALUES ($1, $2)
+                ON CONFLICT DO NOTHING
+                """,
+                _TARIFFS_BACKFILL_SCOPE,
+                _MARKING_BACKFILL_VERSION,
+            )
+        finally:
+            if not conn.is_closed():
+                await conn.execute(
+                    "SELECT pg_advisory_unlock($1, hashtext($2))",
+                    MIGRATION_ADVISORY_LOCK_NS,
+                    lock_key,
+                )
+
+
 async def startup_backfill_rtu_cdr_details(pool: asyncpg.Pool) -> int | None:
     count = await backfill_missing_cdr_details(pool)
     await _ensure_tariffs_direction_cost_backfill_once(pool)
+    await _ensure_marking_fields_backfill_once(pool)
     return count
 
 
@@ -831,4 +1246,51 @@ async def handle_recalculate_details_action(
         row_count_estimate=stats["total"],
         last_error=None,
     )
+    await notify_rtu_cdr_marking_updated(ctx.pool)
     return stats
+
+
+async def handle_recalculate_marking_action(
+    payload: dict[str, Any],
+    ctx: CollectorContext,
+) -> dict[str, Any]:
+    raw_month = payload.get(MONTH_CONTROL_ID) if isinstance(payload, dict) else None
+    marking_only = bool(payload.get("marking_only")) if isinstance(payload, dict) else False
+    skip_calltrace = bool(payload.get("skip_calltrace")) if isinstance(payload, dict) else False
+    month_key = str(raw_month).strip() if raw_month else None
+
+    if marking_only:
+        stats = await recalculate_cdr_marking(ctx.pool, month_key=month_key)
+        await ctx.notify_updated(
+            sync_status="ok",
+            row_count_estimate=stats["total"],
+            last_error=None,
+        )
+        return stats
+
+    stats = await recalculate_cdr_details(ctx.pool, month_key=month_key)
+    if not skip_calltrace:
+        from blocks.rtu_cdr.calltrace_service import (
+            enrich_missing_calltraces_safe,
+            reset_calltrace_attempts,
+        )
+
+        await reset_calltrace_attempts(ctx.pool, month_key=month_key)
+        ct_stats = await enrich_missing_calltraces_safe(ctx.pool, month_key=month_key, notify=False)
+        if ct_stats is not None:
+            stats["calltrace_updated_rows"] = ct_stats.get("updated_rows", 0)
+
+    await notify_rtu_cdr_details_updated(ctx.pool)
+    async with ctx.pool.acquire() as conn:
+        marking_total = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(row_count), 0)::bigint
+                FROM block_rtu_cdr.monthly_stats
+                WHERE view_key = $1
+                """,
+                VIEW_KEY_MARKING,
+            )
+            or 0
+        )
+    return {"updated": stats["updated"], "total": marking_total}

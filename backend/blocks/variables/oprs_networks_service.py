@@ -283,6 +283,10 @@ async def import_oprs_networks_xlsx(
             )
         await conn.execute("ANALYZE block_variables.oprs_networks")
 
+    from blocks.rtu_cdr.details_service import enqueue_rtu_cdr_marking_current_month_recalc
+
+    await enqueue_rtu_cdr_marking_current_month_recalc(pool, reason="OPRS networks XLSX import")
+
     if mode == "append":
         summary = f"Добавлено строк: {len(records)} (всего в таблице: {total})"
     else:
