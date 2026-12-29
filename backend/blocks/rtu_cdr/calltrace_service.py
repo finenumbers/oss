@@ -16,6 +16,7 @@ from app.core.block_contract import BlockDefinition, CollectorContext, ColumnSpe
 from app.core.migrations import MIGRATION_ADVISORY_LOCK_NS
 from app.core.settings_store import get_group_settings_raw
 from blocks.rtu_cdr.details_service import (
+    CDR_DETAILS_WRITE_LOCK_KEY,
     notify_rtu_cdr_details_updated,
     notify_rtu_cdr_marking_updated,
 )
@@ -389,29 +390,35 @@ async def reset_calltrace_attempts(
 ) -> int:
     """Reset retry counters for unresolved rows so they are re-checked immediately."""
     async with pool.acquire() as conn:
-        if month_key:
-            year, month, _ = parse_month_key(month_key)
-            start, end = month_bounds_naive_utc(year, month)
-            tag = await conn.execute(
-                """
-                UPDATE block_rtu_cdr.cdr_details
-                SET calltrace_attempts = 0,
-                    calltrace_checked_at = NULL
-                WHERE cdr_date >= $1 AND cdr_date < $2
-                  AND (calltrace_in IS NULL OR calltrace_out IS NULL)
-                """,
-                start,
-                end,
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+                MIGRATION_ADVISORY_LOCK_NS,
+                CDR_DETAILS_WRITE_LOCK_KEY,
             )
-        else:
-            tag = await conn.execute(
-                """
-                UPDATE block_rtu_cdr.cdr_details
-                SET calltrace_attempts = 0,
-                    calltrace_checked_at = NULL
-                WHERE calltrace_in IS NULL OR calltrace_out IS NULL
-                """
-            )
+            if month_key:
+                year, month, _ = parse_month_key(month_key)
+                start, end = month_bounds_naive_utc(year, month)
+                tag = await conn.execute(
+                    """
+                    UPDATE block_rtu_cdr.cdr_details
+                    SET calltrace_attempts = 0,
+                        calltrace_checked_at = NULL
+                    WHERE cdr_date >= $1 AND cdr_date < $2
+                      AND (calltrace_in IS NULL OR calltrace_out IS NULL)
+                    """,
+                    start,
+                    end,
+                )
+            else:
+                tag = await conn.execute(
+                    """
+                    UPDATE block_rtu_cdr.cdr_details
+                    SET calltrace_attempts = 0,
+                        calltrace_checked_at = NULL
+                    WHERE calltrace_in IS NULL OR calltrace_out IS NULL
+                    """
+                )
     try:
         return int(tag.split()[-1])
     except (ValueError, IndexError):
@@ -522,6 +529,11 @@ async def _apply_window_updates(
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+                MIGRATION_ADVISORY_LOCK_NS,
+                CDR_DETAILS_WRITE_LOCK_KEY,
+            )
             await conn.execute(
                 """
                 UPDATE block_rtu_cdr.cdr_details AS d

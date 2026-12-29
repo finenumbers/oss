@@ -57,7 +57,7 @@ _BACKFILL_CHUNK_SIZE = 50_000
 _COST_QUANT = Decimal("0.01")
 _TARIFFS_BACKFILL_SCOPE = "block:block_rtu_cdr"
 _TARIFFS_BACKFILL_VERSION = "backfill_006_call_status_v1"
-_MARKING_BACKFILL_VERSION = "backfill_011_cdr_marking_v1"
+_MARKING_BACKFILL_VERSION = "backfill_011_cdr_marking_v2"
 CALL_TYPE_LOCAL = "Местный"
 LOCAL_DIRECTION_PREFIX = "г. "
 CALL_STATUS_PARKING = "Паркинг"
@@ -150,6 +150,69 @@ WITH ins AS (
         oprs_network = EXCLUDED.oprs_network,
         marking_value = EXCLUDED.marking_value,
         mav_value = EXCLUDED.mav_value
+    RETURNING 1
+)
+SELECT COUNT(*) FROM ins
+"""
+
+# Used during `recalculate_cdr_details` when `block_directories.numbering_resource` is empty:
+# preserves existing materialized marking fields on eligible rows while still clearing them
+# if a row transitioned out of the marking slice (e.g. Паркинг / Местный / Входящий).
+_UPSERT_DETAILS_FROM_STAGE_PRESERVE_MARKING_SQL = f"""
+WITH ins AS (
+    INSERT INTO block_rtu_cdr.cdr_details ({_COPY_COLUMNS_SQL})
+    SELECT {_COPY_COLUMNS_SQL}
+    FROM _rtu_cdr_details_stage
+    ON CONFLICT (cdr_date, cdr_id) DO UPDATE SET
+        file_id = EXCLUDED.file_id,
+        call_date = EXCLUDED.call_date,
+        call_time = EXCLUDED.call_time,
+        category = EXCLUDED.category,
+        call_type = EXCLUDED.call_type,
+        call_status = EXCLUDED.call_status,
+        a_number = EXCLUDED.a_number,
+        a_party = EXCLUDED.a_party,
+        b_number = EXCLUDED.b_number,
+        b_party = EXCLUDED.b_party,
+        redirect_number = EXCLUDED.redirect_number,
+        direction = EXCLUDED.direction,
+        duration_sec = EXCLUDED.duration_sec,
+        bill_minutes = EXCLUDED.bill_minutes,
+        cost = EXCLUDED.cost,
+        src_device = EXCLUDED.src_device,
+        dst_device = EXCLUDED.dst_device,
+        dialpeer = EXCLUDED.dialpeer,
+        disconnect_code = EXCLUDED.disconnect_code,
+        last_cdr = EXCLUDED.last_cdr,
+        disconnect_code_success = EXCLUDED.disconnect_code_success,
+        b_operator = CASE
+            WHEN EXCLUDED.category = 'Исходящий'
+             AND EXCLUDED.call_type = 'Мобильный'
+             AND EXCLUDED.call_status IN ('Успешный', 'Неуспешный')
+            THEN block_rtu_cdr.cdr_details.b_operator
+            ELSE NULL
+        END,
+        oprs_network = CASE
+            WHEN EXCLUDED.category = 'Исходящий'
+             AND EXCLUDED.call_type = 'Мобильный'
+             AND EXCLUDED.call_status IN ('Успешный', 'Неуспешный')
+            THEN block_rtu_cdr.cdr_details.oprs_network
+            ELSE NULL
+        END,
+        marking_value = CASE
+            WHEN EXCLUDED.category = 'Исходящий'
+             AND EXCLUDED.call_type = 'Мобильный'
+             AND EXCLUDED.call_status IN ('Успешный', 'Неуспешный')
+            THEN block_rtu_cdr.cdr_details.marking_value
+            ELSE NULL
+        END,
+        mav_value = CASE
+            WHEN EXCLUDED.category = 'Исходящий'
+             AND EXCLUDED.call_type = 'Мобильный'
+             AND EXCLUDED.call_status IN ('Успешный', 'Неуспешный')
+            THEN block_rtu_cdr.cdr_details.mav_value
+            ELSE NULL
+        END
     RETURNING 1
 )
 SELECT COUNT(*) FROM ins
@@ -417,6 +480,7 @@ async def _write_detail_records_in_tx(
             if n10 is not None:
                 unique_n10_set.add(n10)
 
+    preserve_existing_marking = False
     if eligible_indices:
         eff_ctx = marking_ctx if marking_ctx is not None else await fetch_marking_enrichment_context(conn)
         if eff_ctx.mintsifry_has_rows:
@@ -439,6 +503,8 @@ async def _write_detail_records_in_tx(
                     marking_by_phone=eff_ctx.marking_by_phone,
                 )
                 records[idx] = (*rec[:-4], b_op, oprs_net, m_val, mav_val)
+        else:
+            preserve_existing_marking = True
 
     if ensure_partitions:
         await ensure_rtu_cdr_details_partitions(conn, months)
@@ -461,7 +527,12 @@ async def _write_detail_records_in_tx(
         )
 
     if upsert:
-        affected = int(await conn.fetchval(_UPSERT_DETAILS_FROM_STAGE_SQL) or 0)
+        upsert_sql = (
+            _UPSERT_DETAILS_FROM_STAGE_PRESERVE_MARKING_SQL
+            if preserve_existing_marking
+            else _UPSERT_DETAILS_FROM_STAGE_SQL
+        )
+        affected = int(await conn.fetchval(upsert_sql) or 0)
         if refresh_stats:
             await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_DETAILS, months=months)
             await refresh_monthly_stats_for_months(conn, view_key=VIEW_KEY_MARKING, months=months)
@@ -1510,6 +1581,22 @@ async def handle_recalculate_marking_action(
             )
             or 0
         )
+        if month_key:
+            _, _, normalized_month = parse_month_key(month_key)
+            marking_updated = int(
+                await conn.fetchval(
+                    """
+                    SELECT COALESCE(row_count, 0)::bigint
+                    FROM block_rtu_cdr.monthly_stats
+                    WHERE view_key = $1 AND month_key = $2
+                    """,
+                    VIEW_KEY_MARKING,
+                    normalized_month,
+                )
+                or 0
+            )
+        else:
+            marking_updated = marking_total
 
     await ctx.notify_updated(
         sync_status="ok",
@@ -1517,7 +1604,7 @@ async def handle_recalculate_marking_action(
         last_error=None,
     )
     result: dict[str, Any] = {
-        "updated": marking_total,
+        "updated": marking_updated,
         "details_updated": stats["updated"],
         "total": marking_total,
     }

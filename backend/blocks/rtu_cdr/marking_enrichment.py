@@ -11,6 +11,7 @@ import asyncpg
 from blocks.rtu.calls_collector import CALL_CATEGORY_OUTGOING
 
 MISSING_MINTSIFRY_LABEL = "Нет в реестре МинЦифры"
+EXTERNAL_NETWORK_LABEL = "Внешние сети"
 CALL_TYPE_MOBILE = "Мобильный"
 MARKING_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"Успешный", "Неуспешный"})
 
@@ -383,7 +384,9 @@ def resolve_call_marking_fields(
     - When `numbering_resource` is empty, returns 4x `None` (never writes false missing-registry labels).
     - When `numbering_resource` is non-empty and `b_number` is not covered, `b_operator` becomes
       `'Нет в реестре МинЦифры'` (triggering critical red row highlight in UI).
-    - `oprs_network` is resolved from `block_variables.oprs_networks` by the Mintsifry operator's INN.
+    - `oprs_network` is resolved from `block_variables.oprs_networks` by the Mintsifry operator's INN;
+      when the operator is present in Mintsifry but its INN is not mapped in `oprs_networks`,
+      `oprs_network` defaults to `'Внешние сети'` (without row highlight or marking/MAV lookup).
     - `marking_value` and `mav_value` are resolved from `block_variables.marking` by `a_number`
       (supporting `7 <-> 8` equivalence like `lookup_party_description`) and normalized `oprs_network`.
     """
@@ -399,7 +402,7 @@ def resolve_call_marking_fields(
         return MISSING_MINTSIFRY_LABEL, None, None, None
 
     b_operator, b_inn = nr_match
-    oprs_network = network_by_inn.get(b_inn) if b_inn else None
+    oprs_network = (network_by_inn.get(b_inn) if b_inn else None) or EXTERNAL_NETWORK_LABEL
 
     marking_val: str | None = None
     mav_val: str | None = None

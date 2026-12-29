@@ -227,6 +227,9 @@ describe('DataTable cell formatting, safe links, row gaps, and highlights', () =
       resolveRowTone({ b_operator: 'ООО Т2 Тест', oprs_network: 'Т2' }, rtuMarkingRules),
     ).toBe('neutral');
     expect(
+      resolveRowTone({ b_operator: 'ООО Прочий', oprs_network: 'Внешние сети' }, rtuMarkingRules),
+    ).toBeNull();
+    expect(
       resolveRowTone({ b_operator: 'ООО Прочий', oprs_network: null }, rtuMarkingRules),
     ).toBeNull();
   });

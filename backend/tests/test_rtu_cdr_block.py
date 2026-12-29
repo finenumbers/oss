@@ -1684,6 +1684,7 @@ def test_cdr_decompress_size_limit_and_secret_repr_redaction() -> None:
 
 def test_mintsifry_range_index_and_marking_resolver_unit() -> None:
     from blocks.rtu_cdr.marking_enrichment import (
+        EXTERNAL_NETWORK_LABEL,
         MISSING_MINTSIFRY_LABEL,
         MintsifryRangeIndex,
         resolve_call_marking_fields,
@@ -1771,6 +1772,19 @@ def test_mintsifry_range_index_and_marking_resolver_unit() -> None:
         marking_by_phone=marking_by_phone,
     ) == ("ПАО Узкий Диапазон", "МегаФон", "Мега-1", "МАВ-Мега")
 
+    # Operator found in Mintsifry but INN absent in oprs_networks -> "Внешние сети" (no marking/MAV)
+    assert resolve_call_marking_fields(
+        category="Исходящий",
+        call_type="Мобильный",
+        call_status="Успешный",
+        a_number="74950000001",
+        b_number="79002000000",
+        mintsifry_has_rows=True,
+        mintsifry_lookup=idx.lookup,
+        network_by_inn=net_by_inn,
+        marking_by_phone=marking_by_phone,
+    ) == ("ООО Широкий Диапазон", EXTERNAL_NETWORK_LABEL, None, None)
+
     # Missing in non-empty Mintsifry -> MISSING_MINTSIFRY_LABEL
     assert resolve_call_marking_fields(
         category="Исходящий",
@@ -1821,8 +1835,12 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
     import openpyxl
 
     from blocks.rtu_cdr.calltrace_service import invalidate_voipmonitor_url_cache
-    from blocks.rtu_cdr.details_service import recalculate_cdr_marking
-    from blocks.rtu_cdr.marking_enrichment import MISSING_MINTSIFRY_LABEL
+    from blocks.rtu_cdr.details_service import (
+        RTU_CDR_MARKING_BLOCK_ID,
+        handle_recalculate_marking_action,
+        recalculate_cdr_marking,
+    )
+    from blocks.rtu_cdr.marking_enrichment import EXTERNAL_NETWORK_LABEL, MISSING_MINTSIFRY_LABEL
 
     client, app = rtu_cdr_client
     pool = app.state.db.require_pool()
@@ -2050,9 +2068,9 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
         assert by_b["79004000004"]["marking_value"] == "Т2-Марк"
         assert by_b["79004000004"]["mav_value"] == "Т2-МАВ"
 
-        # Operator in Mintsifry but INN absent from OPRS Networks -> operator shown, network/marking/mav NULL
+        # Operator in Mintsifry but INN absent from OPRS Networks -> operator shown, network="Внешние сети", marking/mav NULL
         assert by_b["79005000005"]["b_operator"] == "ООО Прочий Оператор"
-        assert by_b["79005000005"]["oprs_network"] is None
+        assert by_b["79005000005"]["oprs_network"] == EXTERNAL_NETWORK_LABEL
         assert by_b["79005000005"]["marking_value"] is None
         assert by_b["79005000005"]["mav_value"] is None
 
@@ -2092,6 +2110,20 @@ async def test_rtu_cdr_marking_section_e2e_enrichment_filtering_recalc_and_xlsx(
         assert prev_after["table_total"] == 1
         assert prev_after["rows"][0]["marking_value"] == "МТС-Марк"
         assert prev_after["rows"][0]["mav_value"] == "МТС-МАВ"
+
+        # 5b. Manual recalculate action for curr_ym reports month-scoped `updated` (6) vs all-months `total` (7)
+        action_ctx = CollectorContext(
+            block_id=RTU_CDR_MARKING_BLOCK_ID,
+            schema_name="block_rtu_cdr",
+            pool=pool,
+            notify_updated=AsyncMock(return_value=2),
+        )
+        full_recalc_res = await handle_recalculate_marking_action(
+            {"month": curr_ym, "marking_only": False, "skip_calltrace": True},
+            action_ctx,
+        )
+        assert full_recalc_res["updated"] == 6
+        assert full_recalc_res["total"] == 7
 
         # 6. XLSX export works cleanly with all 18 headers
         xlsx_res = await client.post(
@@ -2357,18 +2389,40 @@ async def test_rtu_cdr_marking_hardening_dedup_backfill_calltrace_and_actions(
                 assert r["marking_value"] == "МТС-Ок"
                 assert r["mav_value"] == "МАВ-Ок"
 
-        # 4. Guard: recalculate_cdr_marking with empty numbering_resource MUST NOT wipe existing values
+        # 4. Guard: recalculate_cdr_marking AND recalculate_cdr_details with empty numbering_resource
+        # MUST NOT wipe existing marking values on eligible rows (while still clearing non-eligible rows)
         async with pool.acquire() as conn:
             await conn.execute("DELETE FROM block_directories.numbering_resource")
         empty_stats = await recalculate_cdr_marking(pool, month_key=curr_ym)
         assert empty_stats["updated"] == 0
+        # Also turn hk_3 into Service_Parking in raw_cdrs and run full recalculate_cdr_details with empty Mintsifry:
+        # hk_1 & hk_2 must keep their existing marking values; hk_3 must lose them because it left the marking slice.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE block_rtu_cdr.raw_cdrs SET dp_name = 'Service_Parking' WHERE cdr_id = 'hk_3'"
+            )
+        from blocks.rtu_cdr.details_service import recalculate_cdr_details
+
+        await recalculate_cdr_details(pool, month_key=curr_ym)
         async with pool.acquire() as conn:
             still_set = await conn.fetchval(
                 "SELECT COUNT(*) FROM block_rtu_cdr.cdr_marking_view WHERE marking_value = 'МТС-Ок'"
             )
-            assert int(still_set) == 3
+            assert int(still_set) == 2
+            hk3_row = await conn.fetchrow(
+                "SELECT call_status, b_operator, oprs_network, marking_value, mav_value FROM block_rtu_cdr.cdr_details WHERE cdr_id = 'hk_3'"
+            )
+            assert hk3_row is not None
+            assert hk3_row["call_status"] == "Паркинг"
+            assert hk3_row["b_operator"] is None
+            assert hk3_row["oprs_network"] is None
+            assert hk3_row["marking_value"] is None
+            assert hk3_row["mav_value"] is None
 
-            # Restore numbering_resource for subsequent checks
+            # Restore hk_3 and numbering_resource for subsequent checks
+            await conn.execute(
+                "UPDATE block_rtu_cdr.raw_cdrs SET dp_name = 'dp1' WHERE cdr_id = 'hk_3'"
+            )
             await conn.execute(
                 """
                 INSERT INTO block_directories.numbering_resource (
@@ -2377,6 +2431,7 @@ async def test_rtu_cdr_marking_hardening_dedup_backfill_calltrace_and_actions(
                 VALUES ('910', '1000000', '1009999', 10000, 'ПАО Оператор Тест', 'РФ', '0200000001', 9101000000, 9101009999, 'DEF-9xx.csv')
                 """
             )
+        await recalculate_cdr_details(pool, month_key=curr_ym)
 
         # 5. Bulk in-memory branch (>500 unique n10) + memoization works identically to SQL branch
         bulk_ctx = await fetch_marking_enrichment_context(pool)
