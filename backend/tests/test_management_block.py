@@ -430,6 +430,16 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert cols_by_key["local_number"]["format"] == "mono_bold"
     assert cols_by_key["status"]["align"] == "center"
     assert cols_by_key["status"]["cell_action"] == "toggle_rtu_status"
+    assert meta["toolbar_controls"] == [
+        {
+            "id": "inactive_only",
+            "kind": "checkbox_toggle",
+            "label": "Неактивные",
+            "placeholder": None,
+            "tone": "default",
+            "is_scope": False,
+        }
+    ]
     assert meta["row_highlights"] == [
         {"column": "operator", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
         {"column": "geography", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
@@ -627,6 +637,23 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
     assert rows[7]["operator"] == MISSING_MINTSIFRY_LABEL
     assert rows[7]["geography"] == MISSING_MINTSIFRY_LABEL
     assert rows[7]["status"] == "Неактивно"
+
+    # 6b. Verify toolbar checkbox "Неактивные" badge count and custom_filters filtering
+    expected_inactive_keys = {r["sort_key"] for r in rows if r["status"] == "Неактивно"}
+    assert len(expected_inactive_keys) > 0
+    assert resp["toolbar_badges"] == {"inactive_only": len(expected_inactive_keys)}
+
+    inactive_only_resp = (
+        await client.post(
+            "/api/blocks/management_rtu_numbers/rows",
+            json={"custom_filters": {"inactive_only": "1"}},
+        )
+    ).json()
+    assert inactive_only_resp["filtered_total"] == len(expected_inactive_keys)
+    assert inactive_only_resp["table_total"] == 8
+    assert inactive_only_resp["toolbar_badges"] == {"inactive_only": len(expected_inactive_keys)}
+    assert {r["sort_key"] for r in inactive_only_resp["rows"]} == expected_inactive_keys
+    assert all(r["status"] == "Неактивно" for r in inactive_only_resp["rows"])
 
     # 7. Verify XLSX export works and rows include extra equipment_id & full_number metadata
     assert all(isinstance(r.get("equipment_id"), int) and isinstance(r.get("full_number"), str) for r in rows)

@@ -1,22 +1,57 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+import asyncpg
 
 from app.core.block_contract import (
     ActionSpec,
+    AddParamFn,
     BlockDefinition,
     CollectorSpec,
     ColumnSpec,
     RowHighlightSpec,
+    ToolbarControlSpec,
 )
 from blocks.itoolabs.client import ITOOLABS_GROUP_ID
 from blocks.itoolabs.numbers_collector import (
+    ITOOLABS_NUMBERS_BLOCK_ID,
+    MISSING_IN_RTU_LABEL,
     NUMBER_STATUS_BLOCKED,
     NUMBER_STATUS_DISABLED,
     NUMBER_STATUS_FREE,
     NUMBER_STATUS_FULL_BLOCK,
     collect_itoolabs_numbers,
+    startup_refresh_itoolabs_numbers_missing_in_rtu,
 )
+
+
+def build_itoolabs_numbers_where(
+    custom_filters: dict[str, Any],
+    add_param: AddParamFn,
+) -> list[str]:
+    """Translate the toolbar checkbox 'Нет в РТУ' into a SQL filter predicate."""
+    raw = custom_filters.get("missing_in_rtu_only")
+    if raw is None:
+        return []
+    if str(raw).strip().lower() in ("1", "true", "yes", "on"):
+        p = add_param(MISSING_IN_RTU_LABEL)
+        return [f'"missing_in_rtu" = {p}']
+    return []
+
+
+async def load_itoolabs_numbers_badges(
+    pool: asyncpg.Pool,
+    block: BlockDefinition,
+) -> dict[str, int]:
+    """Return live count badge for VPBX numbers missing in RTU equipment."""
+    async with pool.acquire() as conn:
+        missing_count = await conn.fetchval(
+            f'SELECT COUNT(*) FROM {block.qualified_table} WHERE "missing_in_rtu" = $1',
+            MISSING_IN_RTU_LABEL,
+        )
+    return {"missing_in_rtu_only": int(missing_count or 0)}
 
 ITOOLABS_NUMBERS_COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec(
@@ -85,12 +120,20 @@ ITOOLABS_NUMBERS_COLUMNS: tuple[ColumnSpec, ...] = (
         width=125,
         min_width=100,
     ),
+    ColumnSpec(
+        key="missing_in_rtu",
+        label="Нет в РТУ",
+        type="enum",
+        width=115,
+        min_width=95,
+        align="left",
+    ),
 )
 
-assert len(ITOOLABS_NUMBERS_COLUMNS) == 9
+assert len(ITOOLABS_NUMBERS_COLUMNS) == 10
 
 ITOOLABS_NUMBERS_BLOCK = BlockDefinition(
-    id="itoolabs_numbers",
+    id=ITOOLABS_NUMBERS_BLOCK_ID,
     title="Номера ВАТС",
     group_id=ITOOLABS_GROUP_ID,
     group="iTooLabs",
@@ -108,7 +151,18 @@ ITOOLABS_NUMBERS_BLOCK = BlockDefinition(
     default_sort_dir="asc",
     page_size=100,
     columns=ITOOLABS_NUMBERS_COLUMNS,
+    toolbar_controls=(
+        ToolbarControlSpec(
+            id="missing_in_rtu_only",
+            kind="checkbox_toggle",
+            label="Нет в РТУ",
+            tone="danger",
+        ),
+    ),
+    toolbar_badges_loader=load_itoolabs_numbers_badges,
+    extra_where_builder=build_itoolabs_numbers_where,
     row_highlights=(
+        RowHighlightSpec(column="missing_in_rtu", equals=MISSING_IN_RTU_LABEL, tone="critical"),
         RowHighlightSpec(column="status", equals=NUMBER_STATUS_FREE, tone="muted"),
         RowHighlightSpec(column="status", equals=NUMBER_STATUS_DISABLED, tone="muted"),
         RowHighlightSpec(column="status", equals=NUMBER_STATUS_BLOCKED, tone="danger"),
@@ -133,4 +187,5 @@ ITOOLABS_NUMBERS_BLOCK = BlockDefinition(
     global_search_columns=("telnum", "domain"),
     global_search_placeholder="Поиск: номер, домен ВАТС...",
     export_xlsx_enabled=True,
+    startup_hook=startup_refresh_itoolabs_numbers_missing_in_rtu,
 )

@@ -332,6 +332,18 @@ async def load_rtu_equipment_into_db_with_status(
         )
 
     try:
+        from blocks.itoolabs.numbers_collector import (
+            refresh_itoolabs_numbers_missing_in_rtu_and_notify,
+        )
+
+        await refresh_itoolabs_numbers_missing_in_rtu_and_notify(pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Post-sync of block_itoolabs.numbers.missing_in_rtu after RTU equipment load failed",
+            exc_info=True,
+        )
+
+    try:
         from blocks.numbering.sync_service import enqueue_finenumbers_sync_if_configured
 
         await enqueue_finenumbers_sync_if_configured(pool)

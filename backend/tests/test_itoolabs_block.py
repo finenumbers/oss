@@ -38,6 +38,7 @@ from blocks.itoolabs.numbers_collector import (
     BLOCKED_ALL,
     BLOCKED_NO,
     BLOCKED_YES,
+    MISSING_IN_RTU_LABEL,
     NUMBER_STATUS_ACTIVE,
     NUMBER_STATUS_BLOCKED,
     NUMBER_STATUS_DISABLED,
@@ -47,6 +48,7 @@ from blocks.itoolabs.numbers_collector import (
     normalize_blocked_status,
     transform_number_record,
 )
+from blocks.rtu.equipment_collector import load_rtu_equipment_into_db
 from tests.conftest import bypass_auth_for_test
 
 
@@ -473,6 +475,9 @@ async def itoolabs_client():
             )
             saved_domains = await conn.fetch("SELECT * FROM block_itoolabs.domains ORDER BY name ASC")
             saved_numbers = await conn.fetch("SELECT * FROM block_itoolabs.numbers ORDER BY row_key ASC")
+            saved_rtu_groups = await conn.fetch("SELECT * FROM block_rtu.incoming_groups")
+            saved_rtu_equipment = await conn.fetch("SELECT * FROM block_rtu.equipment")
+            saved_marking = await conn.fetch("SELECT * FROM block_variables.marking")
             saved_rtu_numbers = await conn.fetch("SELECT * FROM block_management.rtu_numbers")
             saved_rtu_descriptions = await conn.fetch("SELECT * FROM block_management.rtu_descriptions")
 
@@ -517,6 +522,34 @@ async def itoolabs_client():
                             "numbers",
                             schema_name="block_itoolabs",
                             records=[tuple(r[c] for c in cols) for r in saved_numbers],
+                            columns=cols,
+                        )
+
+                    await conn.execute("TRUNCATE TABLE block_rtu.incoming_groups, block_rtu.equipment")
+                    if saved_rtu_groups:
+                        cols = list(saved_rtu_groups[0].keys())
+                        await conn.copy_records_to_table(
+                            "incoming_groups",
+                            schema_name="block_rtu",
+                            records=[tuple(r[c] for c in cols) for r in saved_rtu_groups],
+                            columns=cols,
+                        )
+                    if saved_rtu_equipment:
+                        cols = list(saved_rtu_equipment[0].keys())
+                        await conn.copy_records_to_table(
+                            "equipment",
+                            schema_name="block_rtu",
+                            records=[tuple(r[c] for c in cols) for r in saved_rtu_equipment],
+                            columns=cols,
+                        )
+
+                    await conn.execute("DELETE FROM block_variables.marking")
+                    if saved_marking:
+                        cols = list(saved_marking[0].keys())
+                        await conn.copy_records_to_table(
+                            "marking",
+                            schema_name="block_variables",
+                            records=[tuple(r[c] for c in cols) for r in saved_marking],
                             columns=cols,
                         )
 
@@ -720,7 +753,7 @@ async def test_itoolabs_discovery_settings_collectors_query_and_xlsx(itoolabs_cl
     assert dom_rows[1]["status"] == STATUS_FROZEN
     assert dom_rows[1]["route"] == "default_route, vip_route"
 
-    # 6. Query Номера ВАТС via API + verify exact 9 columns, bold key column & enriched fields
+    # 6. Query Номера ВАТС via API + verify exact 10 columns, bold key column & enriched fields
     num_meta = (await client.get("/api/blocks/itoolabs_numbers/meta")).json()
     num_col_keys = [c["key"] for c in num_meta["columns"]]
     assert num_col_keys == [
@@ -733,9 +766,28 @@ async def test_itoolabs_discovery_settings_collectors_query_and_xlsx(itoolabs_cl
         "main_phone",
         "is_fmc",
         "is_local",
+        "missing_in_rtu",
     ]
     num_cols = {c["key"]: c for c in num_meta["columns"]}
     assert num_cols["telnum"]["format"] == "mono_bold"
+    assert num_cols["missing_in_rtu"]["label"] == "Нет в РТУ"
+    assert num_cols["missing_in_rtu"]["type"] == "enum"
+    assert num_cols["missing_in_rtu"]["align"] == "left"
+    assert num_meta["row_highlights"][0] == {
+        "column": "missing_in_rtu",
+        "equals": MISSING_IN_RTU_LABEL,
+        "tone": "critical",
+    }
+    assert num_meta["toolbar_controls"] == [
+        {
+            "id": "missing_in_rtu_only",
+            "kind": "checkbox_toggle",
+            "label": "Нет в РТУ",
+            "placeholder": None,
+            "tone": "danger",
+            "is_scope": False,
+        }
+    ]
 
     num_rows = (await client.post("/api/blocks/itoolabs_numbers/rows", json={})).json()["rows"]
     by_num = {r["telnum"]: r for r in num_rows}
@@ -768,7 +820,7 @@ async def test_itoolabs_discovery_settings_collectors_query_and_xlsx(itoolabs_cl
     # 7. Verify XLSX export for both sections (exact column counts and bold key columns)
     for block_id, expected_rows, expected_cols in (
         ("itoolabs_domains", 2, 12),
-        ("itoolabs_numbers", 4, 9),
+        ("itoolabs_numbers", 4, 10),
     ):
         exp = await client.post(
             f"/api/blocks/{block_id}/export/xlsx",
@@ -851,3 +903,159 @@ async def test_itoolabs_numbers_sync_automatically_updates_management_descriptio
         "EQ_SysDomain": None,
         "EQ_NotInITL": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_itoolabs_numbers_missing_in_rtu_and_auto_sync_with_rtu_equipment(
+    itoolabs_client,
+) -> None:
+    """`itoolabs_numbers.missing_in_rtu` marks numbers absent in RTU terminal equipment and auto-syncs on RTU load."""
+    client, app = itoolabs_client
+    pool = app.state.db.require_pool()
+
+    put_res = await client.put(
+        "/api/block-groups/itoolabs/settings",
+        json={
+            "values": {
+                "itoolabs_api_url": "https://pbx.example.com",
+                "itoolabs_api_login": "sysop",
+                "itoolabs_api_password": "top-secret",
+                "itoolabs_verify_ssl": True,
+            },
+            "clear_keys": [],
+        },
+        headers={"Origin": "http://test"},
+    )
+    assert put_res.status_code == 200
+
+    def _eq_row(eq_id: int, enabled: bool, name: str, ep: str, eq_type_code: int = 6):
+        return (
+            eq_id,
+            enabled,
+            name,
+            f"Клиент {name}",
+            eq_type_code,
+            "Оконечное оборудование" if eq_type_code == 6 else "Транк",
+            ep,
+            True,
+            True,
+            1,
+            "SIP",
+            True,
+            "external",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            10,
+            ep,
+            "pw",
+            None,
+            None,
+        )
+
+    # 1. Seed RTU equipment:
+    # - 74950000010 (type=6, active) -> found in RTU (NULL)
+    # - 89000000010 (type=6, disabled, leading '8' normalization test) -> found in RTU (NULL)
+    # - 78120000022 (type=1, non-terminal equipment) -> NOT terminal equipment -> 'Нет в РТУ'
+    # - 74950000099 (absent from RTU) -> 'Нет в РТУ'
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(501, True, "Term_Active", "74950000010", eq_type_code=6),
+            _eq_row(502, False, "Term_Disabled_8", "89000000010", eq_type_code=6),
+            _eq_row(503, True, "Trunk_NotTerminal", "78120000022", eq_type_code=1),
+        ],
+    )
+
+    mock_transport, _seen = _make_mock_itoolabs_transport()
+
+    async def _noop_notify(**_kwargs: Any) -> int:
+        return 1
+
+    loaded = await collect_itoolabs_numbers(
+        CollectorContext(
+            block_id="itoolabs_numbers",
+            schema_name="block_itoolabs",
+            pool=pool,
+            notify_updated=_noop_notify,
+        ),
+        transport=mock_transport,
+    )
+    assert loaded == 4
+
+    rows = (await client.post("/api/blocks/itoolabs_numbers/rows", json={})).json()["rows"]
+    missing_by_num = {r["telnum"]: r["missing_in_rtu"] for r in rows}
+    assert missing_by_num == {
+        "74950000010": None,
+        "79000000010": None,
+        "78120000022": MISSING_IN_RTU_LABEL,
+        "74950000099": MISSING_IN_RTU_LABEL,
+    }
+
+    # 2. Verify toolbar checkbox "Нет в РТУ" badge count & custom_filters, plus enum column filtering
+    unfiltered_resp = (await client.post("/api/blocks/itoolabs_numbers/rows", json={})).json()
+    assert unfiltered_resp["toolbar_badges"] == {"missing_in_rtu_only": 2}
+
+    checkbox_missing = (
+        await client.post(
+            "/api/blocks/itoolabs_numbers/rows",
+            json={"custom_filters": {"missing_in_rtu_only": "1"}},
+        )
+    ).json()
+    assert checkbox_missing["filtered_total"] == 2
+    assert checkbox_missing["table_total"] == 4
+    assert checkbox_missing["toolbar_badges"] == {"missing_in_rtu_only": 2}
+    assert {r["telnum"] for r in checkbox_missing["rows"]} == {"78120000022", "74950000099"}
+    assert all(r["missing_in_rtu"] == MISSING_IN_RTU_LABEL for r in checkbox_missing["rows"])
+
+    only_missing = (
+        await client.post(
+            "/api/blocks/itoolabs_numbers/rows",
+            json={"filters": {"missing_in_rtu": {"values": [MISSING_IN_RTU_LABEL]}}},
+        )
+    ).json()
+    assert only_missing["filtered_total"] == 2
+    assert {r["telnum"] for r in only_missing["rows"]} == {"78120000022", "74950000099"}
+
+    only_present = (
+        await client.post(
+            "/api/blocks/itoolabs_numbers/rows",
+            json={"filters": {"missing_in_rtu": {"include_null": True}}},
+        )
+    ).json()
+    assert only_present["filtered_total"] == 2
+    assert {r["telnum"] for r in only_present["rows"]} == {"74950000010", "79000000010"}
+
+    # 3. Update RTU equipment (add 74950000099 as type=6, remove 74950000010):
+    # `block_itoolabs.numbers.missing_in_rtu` must refresh automatically without re-running iTooLabs collector!
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[
+            _eq_row(502, False, "Term_Disabled_8", "89000000010", eq_type_code=6),
+            _eq_row(504, True, "Term_Added", "74950000099", eq_type_code=6),
+        ],
+    )
+    rows_after = (await client.post("/api/blocks/itoolabs_numbers/rows", json={})).json()["rows"]
+    assert {r["telnum"]: r["missing_in_rtu"] for r in rows_after} == {
+        "74950000010": MISSING_IN_RTU_LABEL,
+        "79000000010": None,
+        "78120000022": MISSING_IN_RTU_LABEL,
+        "74950000099": None,
+    }
+
+    # 4. When RTU equipment is empty (no terminal endpoints), clear `missing_in_rtu` to NULL (no false flags)
+    await load_rtu_equipment_into_db(
+        pool,
+        incoming_group_records=[],
+        equipment_records=[],
+    )
+    rows_empty_rtu_resp = (await client.post("/api/blocks/itoolabs_numbers/rows", json={})).json()
+    assert all(r["missing_in_rtu"] is None for r in rows_empty_rtu_resp["rows"])
+    assert rows_empty_rtu_resp["toolbar_badges"] == {"missing_in_rtu_only": 0}

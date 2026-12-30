@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 import asyncpg
 import httpx
 
 from app.core.block_contract import CollectorContext
+from app.db import BLOCK_UPDATED_CHANNEL
 from blocks.itoolabs.client import ItooLabsBossClient, load_itoolabs_config
 from blocks.itoolabs.domains_collector import resolve_named_values
 
 logger = logging.getLogger("oss.itoolabs.numbers")
 
+ITOOLABS_NUMBERS_BLOCK_ID = "itoolabs_numbers"
 _NUMBERS_LOCK_KEY = "block_itoolabs.numbers"
+MISSING_IN_RTU_LABEL = "Нет в РТУ"
 
 NUMBER_STATUS_ACTIVE = "Активен"
 NUMBER_STATUS_FREE = "Свободен"
@@ -139,12 +144,199 @@ def transform_number_record(
     )
 
 
+def _sql_norm_phone_expr(col_sql: str) -> str:
+    """Return a PostgreSQL expression normalizing Russian phone formats to `7XXXXXXXXXX` (else trimmed)."""
+    trimmed = f"BTRIM({col_sql})"
+    digits = f"regexp_replace({trimmed}, '[^0-9]+', '', 'g')"
+    return (
+        f"CASE "
+        f"WHEN {trimmed} ~ '^[0-9+()[:space:]-]+$' THEN "
+        f"CASE "
+        f"WHEN length({digits}) = 11 AND left({digits}, 1) IN ('7', '8') THEN '7' || substr({digits}, 2) "
+        f"WHEN length({digits}) = 10 THEN '7' || {digits} "
+        f"ELSE {trimmed} "
+        f"END "
+        f"ELSE {trimmed} "
+        f"END"
+    )
+
+
+async def _refresh_itoolabs_missing_in_rtu_in_tx(conn: asyncpg.Connection) -> tuple[int, int]:
+    """Update `block_itoolabs.numbers.missing_in_rtu` from `block_rtu.equipment` inside a locked tx.
+
+    When `block_rtu.equipment` has terminal equipment rows (`equipment_type_code = 6`), every VPBX
+    number not found in RTU equipment receives `'Нет в РТУ'`, and matched numbers get `NULL`.
+    When `block_rtu.equipment` is absent or empty, clears `missing_in_rtu` to `NULL` so rows are
+    never falsely flagged before RTU equipment is synced.
+    """
+    has_numbers = bool(
+        await conn.fetchval("SELECT to_regclass('block_itoolabs.numbers') IS NOT NULL")
+    )
+    if not has_numbers:
+        return 0, 0
+
+    total = int(await conn.fetchval("SELECT COUNT(*) FROM block_itoolabs.numbers") or 0)
+    if total == 0:
+        return 0, 0
+
+    has_rtu_eq = bool(
+        await conn.fetchval("SELECT to_regclass('block_rtu.equipment') IS NOT NULL")
+    )
+    rtu_has_endpoints = False
+    if has_rtu_eq:
+        rtu_has_endpoints = bool(
+            await conn.fetchval(
+                """
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM block_rtu.equipment
+                    WHERE equipment_type_code = 6
+                      AND NULLIF(BTRIM(endpoint_number), '') IS NOT NULL
+                    LIMIT 1
+                )
+                """
+            )
+        )
+
+    if not rtu_has_endpoints:
+        tag = await conn.execute(
+            """
+            UPDATE block_itoolabs.numbers
+            SET missing_in_rtu = NULL
+            WHERE missing_in_rtu IS NOT NULL
+            """
+        )
+        try:
+            updated = int(tag.split()[-1])
+        except (ValueError, IndexError):
+            updated = 0
+        return updated, total
+
+    rtu_norm = _sql_norm_phone_expr("endpoint_number")
+    itl_norm = _sql_norm_phone_expr("n.telnum")
+    tag = await conn.execute(
+        f"""
+        WITH rtu_nums AS (
+            SELECT DISTINCT {rtu_norm} AS norm_number
+            FROM block_rtu.equipment
+            WHERE equipment_type_code = 6
+              AND NULLIF(BTRIM(endpoint_number), '') IS NOT NULL
+        ),
+        computed AS (
+            SELECT
+                n.row_key,
+                CASE
+                    WHEN r.norm_number IS NOT NULL THEN NULL
+                    ELSE $1::text
+                END AS next_missing_in_rtu
+            FROM block_itoolabs.numbers AS n
+            LEFT JOIN rtu_nums AS r
+                ON r.norm_number = ({itl_norm})
+        )
+        UPDATE block_itoolabs.numbers AS n
+        SET missing_in_rtu = c.next_missing_in_rtu
+        FROM computed AS c
+        WHERE n.row_key = c.row_key
+          AND n.missing_in_rtu IS DISTINCT FROM c.next_missing_in_rtu
+        """,
+        MISSING_IN_RTU_LABEL,
+    )
+    try:
+        updated = int(tag.split()[-1])
+    except (ValueError, IndexError):
+        updated = 0
+    return updated, total
+
+
+async def refresh_itoolabs_numbers_missing_in_rtu(pool: asyncpg.Pool) -> dict[str, int]:
+    """Recompute `block_itoolabs.numbers.missing_in_rtu` against current RTU equipment."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _NUMBERS_LOCK_KEY)
+            updated, total = await _refresh_itoolabs_missing_in_rtu_in_tx(conn)
+        if updated > 0:
+            await conn.execute("ANALYZE block_itoolabs.numbers")
+    return {"updated": updated, "total": total}
+
+
+async def _notify_itoolabs_numbers_state(
+    pool: asyncpg.Pool,
+    *,
+    row_count_estimate: int,
+) -> int:
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            version: int = await conn.fetchval(
+                """
+                INSERT INTO core.block_state (
+                    block_id, data_version, sync_status, last_synced_at, last_error, row_count_estimate, updated_at
+                )
+                VALUES ($1, 1, 'ok', $2, NULL, $3, $2)
+                ON CONFLICT (block_id) DO UPDATE SET
+                    data_version = core.block_state.data_version + 1,
+                    sync_status = CASE
+                        WHEN core.block_state.sync_status = 'running' THEN 'running'
+                        ELSE 'ok'
+                    END,
+                    last_synced_at = CASE
+                        WHEN core.block_state.sync_status = 'running' THEN core.block_state.last_synced_at
+                        ELSE $2
+                    END,
+                    last_error = CASE
+                        WHEN core.block_state.sync_status = 'running' THEN core.block_state.last_error
+                        ELSE NULL
+                    END,
+                    row_count_estimate = $3,
+                    updated_at = $2
+                RETURNING data_version
+                """,
+                ITOOLABS_NUMBERS_BLOCK_ID,
+                now,
+                row_count_estimate,
+            )
+            payload = json.dumps(
+                {
+                    "block_id": ITOOLABS_NUMBERS_BLOCK_ID,
+                    "version": version,
+                    "sync_status": "ok",
+                    "last_error": None,
+                    "ts": now.isoformat(),
+                }
+            )
+            await conn.execute("SELECT pg_notify($1, $2)", BLOCK_UPDATED_CHANNEL, payload)
+    return version
+
+
+async def refresh_itoolabs_numbers_missing_in_rtu_and_notify(
+    pool: asyncpg.Pool,
+) -> dict[str, int]:
+    """Refresh `block_itoolabs.numbers.missing_in_rtu` after RTU equipment changes and push SSE."""
+    stats = await refresh_itoolabs_numbers_missing_in_rtu(pool)
+    if stats["updated"] > 0:
+        await _notify_itoolabs_numbers_state(
+            pool,
+            row_count_estimate=stats["total"],
+        )
+        logger.info(
+            "Updated block_itoolabs.numbers.missing_in_rtu: updated=%d, total=%d",
+            stats["updated"],
+            stats["total"],
+        )
+    return stats
+
+
+async def startup_refresh_itoolabs_numbers_missing_in_rtu(pool: asyncpg.Pool) -> int | None:
+    stats = await refresh_itoolabs_numbers_missing_in_rtu_and_notify(pool)
+    return stats["total"] if stats["updated"] > 0 else None
+
+
 async def load_itoolabs_numbers_into_db(
     pool: asyncpg.Pool,
     *,
     records: Sequence[tuple[Any, ...]],
 ) -> int:
-    """Atomically replace `block_itoolabs.numbers` inside a transaction."""
+    """Atomically replace `block_itoolabs.numbers` inside a transaction and mark numbers missing in RTU."""
     sorted_records = sorted(records, key=lambda r: (str(r[1]), str(r[2] or "").lower()))
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -157,6 +349,7 @@ async def load_itoolabs_numbers_into_db(
                     records=sorted_records,
                     columns=_COPY_COLUMNS,
                 )
+                await _refresh_itoolabs_missing_in_rtu_in_tx(conn)
         await conn.execute("ANALYZE block_itoolabs.numbers")
     return len(sorted_records)
 

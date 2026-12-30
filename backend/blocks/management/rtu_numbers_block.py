@@ -1,18 +1,52 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+import asyncpg
 
 from app.core.block_contract import (
     ActionSpec,
+    AddParamFn,
     BlockDefinition,
     ColumnSpec,
     RowHighlightSpec,
+    ToolbarControlSpec,
 )
 from blocks.management.rtu_numbers_service import (
     MISSING_MINTSIFRY_LABEL,
     handle_refresh_rtu_numbers_action,
     startup_rebuild_rtu_numbers,
 )
+
+STATUS_INACTIVE_LABEL = "Неактивно"
+
+
+def build_management_rtu_numbers_where(
+    custom_filters: dict[str, Any],
+    add_param: AddParamFn,
+) -> list[str]:
+    """Translate the toolbar checkbox 'Неактивные' into a SQL filter predicate."""
+    raw = custom_filters.get("inactive_only")
+    if raw is None:
+        return []
+    if str(raw).strip().lower() in ("1", "true", "yes", "on"):
+        p = add_param(STATUS_INACTIVE_LABEL)
+        return [f'"status" = {p}']
+    return []
+
+
+async def load_management_rtu_numbers_badges(
+    pool: asyncpg.Pool,
+    block: BlockDefinition,
+) -> dict[str, int]:
+    """Return live count badge for inactive RTU numbers in the toolbar."""
+    async with pool.acquire() as conn:
+        inactive_count = await conn.fetchval(
+            f'SELECT COUNT(*) FROM {block.qualified_table} WHERE "status" = $1',
+            STATUS_INACTIVE_LABEL,
+        )
+    return {"inactive_only": int(inactive_count or 0)}
 
 MANAGEMENT_RTU_NUMBERS_COLUMNS: tuple[ColumnSpec, ...] = (
     ColumnSpec(
@@ -145,6 +179,16 @@ MANAGEMENT_RTU_NUMBERS_BLOCK = BlockDefinition(
     default_sort_dir="asc",
     page_size=100,
     columns=MANAGEMENT_RTU_NUMBERS_COLUMNS,
+    toolbar_controls=(
+        ToolbarControlSpec(
+            id="inactive_only",
+            kind="checkbox_toggle",
+            label="Неактивные",
+            tone="default",
+        ),
+    ),
+    toolbar_badges_loader=load_management_rtu_numbers_badges,
+    extra_where_builder=build_management_rtu_numbers_where,
     row_highlights=(
         RowHighlightSpec(
             column="operator",
@@ -158,7 +202,7 @@ MANAGEMENT_RTU_NUMBERS_BLOCK = BlockDefinition(
         ),
         RowHighlightSpec(
             column="status",
-            equals="Неактивно",
+            equals=STATUS_INACTIVE_LABEL,
             tone="dark",
         ),
     ),
