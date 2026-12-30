@@ -278,4 +278,17 @@ async def collect_itoolabs_numbers(
         len(global_telnums),
         len(non_system_domains),
     )
+
+    try:
+        from blocks.management.rtu_descriptions_service import (
+            rebuild_rtu_descriptions_and_notify,
+        )
+
+        await rebuild_rtu_descriptions_and_notify(ctx.pool)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Downstream rebuild of block_management.rtu_descriptions failed after iTooLabs numbers sync",
+            exc_info=True,
+        )
+
     return loaded

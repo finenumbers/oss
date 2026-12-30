@@ -108,9 +108,17 @@ MANAGEMENT_DESCRIPTION_COLUMNS: tuple[ColumnSpec, ...] = (
         width=220,
         min_width=150,
     ),
+    ColumnSpec(
+        key="itoolabs",
+        label="iTooLabs",
+        type="enum",
+        width=105,
+        min_width=85,
+        align="left",
+    ),
 )
 
-assert len(MANAGEMENT_DESCRIPTION_COLUMNS) == 12
+assert len(MANAGEMENT_DESCRIPTION_COLUMNS) == 13
 
 MANAGEMENT_DESCRIPTION_BLOCK = BlockDefinition(
     id=MANAGEMENT_DESCRIPTION_BLOCK_ID,
@@ -122,7 +130,8 @@ MANAGEMENT_DESCRIPTION_BLOCK = BlockDefinition(
     order=15,
     description=(
         "Описание оконечных номеров РТУ с ручными полями «Категория» и «Поставщик» "
-        "(импорт/экспорт XLSX) и источником из «Нумерация → Купленные»."
+        "(импорт/экспорт XLSX), источником из «Нумерация → Купленные» и признаком "
+        "наличия номера в «iTooLabs → Номера ВАТС»."
     ),
     schema_name="block_management",
     table_name="rtu_descriptions",
@@ -152,7 +161,7 @@ MANAGEMENT_DESCRIPTION_BLOCK = BlockDefinition(
         ActionSpec(
             id="refresh",
             label="Обновить",
-            description="Пересчитать таблицу описаний из Номеров РТУ, Купленных и ручных данных",
+            description="Пересчитать таблицу описаний из Номеров РТУ, Купленных, Номеров ВАТС (iTooLabs) и ручных данных",
         ),
     ),
     action_handlers={

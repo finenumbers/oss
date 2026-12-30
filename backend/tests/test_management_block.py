@@ -15,6 +15,7 @@ from blocks.directories.numbering_collector import replace_numbering_table
 from blocks.management.rtu_actions_block import MANAGEMENT_RTU_ACTIONS_BLOCK
 from blocks.management.rtu_descriptions_block import MANAGEMENT_DESCRIPTION_BLOCK
 from blocks.management.rtu_descriptions_service import (
+    ITOOLABS_ENABLED_LABEL,
     MANUAL_SOURCE_LABEL,
     extract_full_number_from_xlsx_row,
     rebuild_rtu_descriptions_and_notify,
@@ -219,6 +220,7 @@ async def management_client():
             saved_actions = await conn.fetch("SELECT * FROM block_management.rtu_actions ORDER BY id ASC")
             saved_regs = await conn.fetch("SELECT * FROM block_rtu.registrations")
             saved_purchased = await conn.fetch("SELECT * FROM block_numbering.purchased_numbers")
+            saved_itoolabs_numbers = await conn.fetch("SELECT * FROM block_itoolabs.numbers")
             saved_rtu_settings = await conn.fetch(
                 "SELECT group_id, setting_key, value, is_secret FROM core.block_group_settings WHERE group_id = 'rtu'"
             )
@@ -348,6 +350,16 @@ async def management_client():
                                 columns=cols,
                             )
 
+                        await conn.execute("DELETE FROM block_itoolabs.numbers")
+                        if saved_itoolabs_numbers:
+                            cols = list(saved_itoolabs_numbers[0].keys())
+                            await conn.copy_records_to_table(
+                                "numbers",
+                                schema_name="block_itoolabs",
+                                records=[tuple(r[c] for c in cols) for r in saved_itoolabs_numbers],
+                                columns=cols,
+                            )
+
                         await conn.execute("DELETE FROM core.block_group_settings WHERE group_id = 'rtu'")
                         for r in saved_rtu_settings:
                             await conn.execute(
@@ -453,7 +465,11 @@ async def test_management_group_order_enrichment_sorting_and_auto_sync(managemen
         "Оператор связи",
         "География",
         "Название",
+        "iTooLabs",
     ]
+    assert desc_meta["columns"][-1]["key"] == "itoolabs"
+    assert desc_meta["columns"][-1]["type"] == "enum"
+    assert desc_meta["columns"][-1]["align"] == "left"
     assert desc_meta["row_highlights"] == [
         {"column": "operator", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
         {"column": "geography", "equals": MISSING_MINTSIFRY_LABEL, "tone": "critical"},
@@ -1176,8 +1192,10 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
         ],
     )
 
-    # 2. Seed purchased_numbers: 74951112233 in 1 source, 79002223344 in 2 sources (dedup test),
-    # 74959998877 absent -> must resolve to 'Вручную'
+    # 2. Seed purchased_numbers & block_itoolabs.numbers:
+    # - 74951112233 in 1 source and present in TWO iTooLabs domains (dedup check, Active + Disabled)
+    # - 79002223344 in 2 sources (dedup test) and present in iTooLabs as Free with formatted phone
+    # - 74959998877 absent from both purchased_numbers ('Вручную') and iTooLabs (NULL)
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM block_numbering.purchased_numbers")
         await conn.execute(
@@ -1188,6 +1206,17 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
                 ('TestProviderA|74951112233', 'TestProviderA', '74951112233', 'г. Москва', 'Москва', '+7 (495)', '111-22-33'),
                 ('TestProviderB|79002223344', 'TestProviderB', '79002223344', 'Мобильные РФ', 'Московская область', '+7 (900)', '222-33-44'),
                 ('TestProviderA|79002223344', 'TestProviderA', '79002223344', 'Мобильные РФ', 'Московская область', '+7 (900)', '222-33-44')
+            """
+        )
+        await conn.execute("DELETE FROM block_itoolabs.numbers")
+        await conn.execute(
+            """
+            INSERT INTO block_itoolabs.numbers (
+                row_key, telnum, domain, client, status
+            ) VALUES
+                ('74951112233|alpha.pbx.example.com', '74951112233', 'alpha.pbx.example.com', 'Клиент Альфа', 'Активен'),
+                ('74951112233|beta.pbx.example.com', '74951112233', 'beta.pbx.example.com', 'Клиент Бета', 'Выключен'),
+                ('+7 (900) 222-33-44|', '+7 (900) 222-33-44', NULL, NULL, 'Свободен')
             """
         )
 
@@ -1235,18 +1264,40 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
     assert r1["operator"] == "ООО ТестТел-МСК"
     assert r1["geography"] == "Город Москва"
     assert r1["status"] == "Активно"
+    assert r1["itoolabs"] == ITOOLABS_ENABLED_LABEL
 
     r2 = by_name["Term_Active_Mob"]
     assert r2["source"] == "TestProviderA, TestProviderB"
     assert r2["region"] == "Московская область"  # normalized MO+Moscow
+    assert r2["itoolabs"] == ITOOLABS_ENABLED_LABEL
 
     r3 = by_name["Term_Disabled_Unlisted"]
     assert r3["source"] == MANUAL_SOURCE_LABEL
     assert r3["operator"] == MISSING_MINTSIFRY_LABEL
     assert r3["geography"] == MISSING_MINTSIFRY_LABEL
     assert r3["status"] == "Неактивно"
+    assert r3["itoolabs"] is None
 
-    # 5. Export XLSX and verify exact 12 headers (status must NOT be exported)
+    # Verify enum filtering on `itoolabs` ("Включено" vs empty/NULL)
+    itl_on = (
+        await client.post(
+            "/api/blocks/management_description/rows",
+            json={"filters": {"itoolabs": {"values": [ITOOLABS_ENABLED_LABEL]}}},
+        )
+    ).json()
+    assert itl_on["filtered_total"] == 2
+    assert {r["equipment_name"] for r in itl_on["rows"]} == {"Term_Active_MSK", "Term_Active_Mob"}
+
+    itl_empty = (
+        await client.post(
+            "/api/blocks/management_description/rows",
+            json={"filters": {"itoolabs": {"include_null": True}}},
+        )
+    ).json()
+    assert itl_empty["filtered_total"] == 1
+    assert itl_empty["rows"][0]["equipment_name"] == "Term_Disabled_Unlisted"
+
+    # 5. Export XLSX and verify exact 13 headers (status must NOT be exported)
     #    and visual header highlight for editable columns (Категория, Поставщик) vs reference columns
     exp_resp = await client.post("/api/blocks/management_description/export/xlsx", json={})
     assert exp_resp.status_code == 200
@@ -1254,7 +1305,7 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
     wb = load_workbook(io.BytesIO(exp_resp.content), read_only=False, data_only=True)
     ws = wb[wb.sheetnames[0]]
     exported_rows = list(ws.iter_rows(values_only=True))
-    header_cells = [ws.cell(row=1, column=idx) for idx in range(1, 13)]
+    header_cells = [ws.cell(row=1, column=idx) for idx in range(1, 14)]
     wb.close()
     assert list(exported_rows[0]) == [
         "Категория",
@@ -1269,8 +1320,15 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
         "Оператор связи",
         "География",
         "Название",
+        "iTooLabs",
     ]
     assert len(exported_rows) == 4  # header + 3 rows
+    exported_by_name = {row[11]: row[12] for row in exported_rows[1:]}
+    assert exported_by_name == {
+        "Term_Active_MSK": ITOOLABS_ENABLED_LABEL,
+        "Term_Active_Mob": ITOOLABS_ENABLED_LABEL,
+        "Term_Disabled_Unlisted": None,
+    }
     for cell in header_cells[:2]:  # Категория, Поставщик -> highlighted editable headers
         assert cell.fill.fgColor.rgb == "FFDCFCE7"
         assert cell.font.color.rgb == "FF14532D"
@@ -1278,11 +1336,11 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
         assert cell.fill.fgColor.rgb == "FFF1F5F9"
         assert cell.font.color.rgb == "FF0F172A"
 
-    # 6. Import edited full 12-column XLSX into Описание:
+    # 6. Import edited full 13-column XLSX into Описание:
     # - 74951112233: set Category='Золотой', clear Supplier (empty cell) -> must clear in Marking too!
     # - 79002223344: set Category='Серебряный', Supplier='Новый Поставщик' -> must sync to Marking!
     # - 74950000000: unknown number -> must be skipped!
-    # - Modified reference columns (Источник/Город/Клиент/Канальность/Оператор/География/Название)
+    # - Modified reference columns (Источник/Город/Клиент/Канальность/Оператор/География/Название/iTooLabs)
     #   must be completely ignored, and a summary footer row with values ONLY in reference columns
     #   must NOT break the import!
     import_xlsx = _make_xlsx_bytes(
@@ -1299,6 +1357,7 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
             "Оператор связи",
             "География",
             "Название",
+            "iTooLabs",
         ],
         [
             [
@@ -1314,6 +1373,7 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
                 "Подменённый оператор",
                 "Подменённая география",
                 "Подменённое название",
+                "",
             ],
             [
                 "Серебряный",
@@ -1328,6 +1388,7 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
                 "Подменённый оператор 2",
                 "Подменённая география 2",
                 "Подменённое название 2",
+                "Подменённый iTooLabs",
             ],
             [
                 "Лишний",
@@ -1342,6 +1403,7 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
                 None,
                 None,
                 None,
+                "Включено",
             ],
             [
                 None,
@@ -1356,6 +1418,7 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
                 None,
                 None,
                 "Footer note",
+                None,
             ],
         ],
     )
@@ -1384,11 +1447,14 @@ async def test_management_description_e2e_xlsx_source_and_marking_sync(
     assert rows_after["Term_Active_MSK"]["channels"] == 10
     assert rows_after["Term_Active_MSK"]["operator"] == "ООО ТестТел-МСК"
     assert rows_after["Term_Active_MSK"]["geography"] == "Город Москва"
+    assert rows_after["Term_Active_MSK"]["itoolabs"] == ITOOLABS_ENABLED_LABEL
     assert rows_after["Term_Active_Mob"]["category"] == "Серебряный"
     assert rows_after["Term_Active_Mob"]["supplier"] == "Новый Поставщик"
     assert rows_after["Term_Active_Mob"]["source"] == "TestProviderA, TestProviderB"
     assert rows_after["Term_Active_Mob"]["client"] == "Клиент Бета"
     assert rows_after["Term_Active_Mob"]["channels"] == 5
+    assert rows_after["Term_Active_Mob"]["itoolabs"] == ITOOLABS_ENABLED_LABEL
+    assert rows_after["Term_Disabled_Unlisted"]["itoolabs"] is None
 
     async with pool.acquire() as conn:
         m_sup_1 = await conn.fetchval(

@@ -473,6 +473,8 @@ async def itoolabs_client():
             )
             saved_domains = await conn.fetch("SELECT * FROM block_itoolabs.domains ORDER BY name ASC")
             saved_numbers = await conn.fetch("SELECT * FROM block_itoolabs.numbers ORDER BY row_key ASC")
+            saved_rtu_numbers = await conn.fetch("SELECT * FROM block_management.rtu_numbers")
+            saved_rtu_descriptions = await conn.fetch("SELECT * FROM block_management.rtu_descriptions")
 
         try:
             transport = ASGITransport(app=app)
@@ -515,6 +517,26 @@ async def itoolabs_client():
                             "numbers",
                             schema_name="block_itoolabs",
                             records=[tuple(r[c] for c in cols) for r in saved_numbers],
+                            columns=cols,
+                        )
+
+                    await conn.execute("DELETE FROM block_management.rtu_numbers")
+                    if saved_rtu_numbers:
+                        cols = list(saved_rtu_numbers[0].keys())
+                        await conn.copy_records_to_table(
+                            "rtu_numbers",
+                            schema_name="block_management",
+                            records=[tuple(r[c] for c in cols) for r in saved_rtu_numbers],
+                            columns=cols,
+                        )
+
+                    await conn.execute("DELETE FROM block_management.rtu_descriptions")
+                    if saved_rtu_descriptions:
+                        cols = list(saved_rtu_descriptions[0].keys())
+                        await conn.copy_records_to_table(
+                            "rtu_descriptions",
+                            schema_name="block_management",
+                            records=[tuple(r[c] for c in cols) for r in saved_rtu_descriptions],
                             columns=cols,
                         )
 
@@ -760,3 +782,72 @@ async def test_itoolabs_discovery_settings_collectors_query_and_xlsx(itoolabs_cl
         assert ws.max_row == expected_rows + 1
         assert ws.max_column == expected_cols
         assert ws.cell(row=2, column=1).font.bold is True
+
+
+@pytest.mark.asyncio
+async def test_itoolabs_numbers_sync_automatically_updates_management_description(
+    itoolabs_client,
+) -> None:
+    """Collecting `itoolabs_numbers` must automatically rebuild `management_description.itoolabs`."""
+    client, app = itoolabs_client
+    pool = app.state.db.require_pool()
+
+    put_res = await client.put(
+        "/api/block-groups/itoolabs/settings",
+        json={
+            "values": {
+                "itoolabs_api_url": "https://pbx.example.com",
+                "itoolabs_api_login": "sysop",
+                "itoolabs_api_password": "top-secret",
+                "itoolabs_verify_ssl": True,
+            },
+            "clear_keys": [],
+        },
+        headers={"Origin": "http://test"},
+    )
+    assert put_res.status_code == 200
+
+    # Seed RTU numbers covering all iTooLabs statuses + sysdomain-only + unlisted
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM block_itoolabs.numbers")
+        await conn.execute("DELETE FROM block_management.rtu_numbers")
+        await conn.execute(
+            """
+            INSERT INTO block_management.rtu_numbers (
+                sort_key, equipment_id, full_number, abc, local_number, equipment_name, status
+            ) VALUES
+                ('+7 (495)|0000010|0000000001', 1, '74950000010', '+7 (495)', '000-00-10', 'EQ_Active_ITL', 'Активно'),
+                ('+7 (900)|0000010|0000000002', 2, '79000000010', '+7 (900)', '000-00-10', 'EQ_Disabled_ITL', 'Активно'),
+                ('+7 (812)|0000022|0000000003', 3, '78120000022', '+7 (812)', '000-00-22', 'EQ_FullBlock_ITL', 'Активно'),
+                ('+7 (495)|0000099|0000000004', 4, '74950000099', '+7 (495)', '000-00-99', 'EQ_Free_ITL', 'Активно'),
+                ('+7 (495)|0000001|0000000005', 5, '74950000001', '+7 (495)', '000-00-01', 'EQ_SysDomain', 'Активно'),
+                ('+7 (495)|9999999|0000000006', 6, '74959999999', '+7 (495)', '999-99-99', 'EQ_NotInITL', 'Активно')
+            """
+        )
+
+    mock_transport, _seen = _make_mock_itoolabs_transport()
+
+    async def _noop_notify(**_kwargs: Any) -> int:
+        return 1
+
+    loaded = await collect_itoolabs_numbers(
+        CollectorContext(
+            block_id="itoolabs_numbers",
+            schema_name="block_itoolabs",
+            pool=pool,
+            notify_updated=_noop_notify,
+        ),
+        transport=mock_transport,
+    )
+    assert loaded == 4
+
+    rows = (await client.post("/api/blocks/management_description/rows", json={})).json()["rows"]
+    by_eq = {r["equipment_name"]: r["itoolabs"] for r in rows}
+    assert by_eq == {
+        "EQ_Active_ITL": "Включено",
+        "EQ_Disabled_ITL": "Включено",
+        "EQ_FullBlock_ITL": "Включено",
+        "EQ_Free_ITL": "Включено",
+        "EQ_SysDomain": None,
+        "EQ_NotInITL": None,
+    }

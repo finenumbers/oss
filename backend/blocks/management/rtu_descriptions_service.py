@@ -17,6 +17,7 @@ logger = logging.getLogger("oss.management.rtu_descriptions")
 
 MANAGEMENT_DESCRIPTION_BLOCK_ID = "management_description"
 MANUAL_SOURCE_LABEL = "Вручную"
+ITOOLABS_ENABLED_LABEL = "Включено"
 
 # Canonical advisory lock order across management/variables:
 # always acquire _RTU_DESCRIPTIONS_LOCK_KEY BEFORE _MARKING_LOCK_KEY when updating both.
@@ -135,6 +136,23 @@ async def _backfill_manual_suppliers_from_marking(conn: asyncpg.Connection) -> N
     )
 
 
+def _sql_norm_phone_expr(col_sql: str) -> str:
+    """Return a PostgreSQL expression normalizing Russian phone formats to `7XXXXXXXXXX` (else trimmed)."""
+    trimmed = f"BTRIM({col_sql})"
+    digits = f"regexp_replace({trimmed}, '[^0-9]+', '', 'g')"
+    return (
+        f"CASE "
+        f"WHEN {trimmed} ~ '^[0-9+()[:space:]-]+$' THEN "
+        f"CASE "
+        f"WHEN length({digits}) = 11 AND left({digits}, 1) IN ('7', '8') THEN '7' || substr({digits}, 2) "
+        f"WHEN length({digits}) = 10 THEN '7' || {digits} "
+        f"ELSE {trimmed} "
+        f"END "
+        f"ELSE {trimmed} "
+        f"END"
+    )
+
+
 async def _rebuild_rtu_descriptions_in_tx(conn: asyncpg.Connection) -> int:
     """Rebuild `block_management.rtu_descriptions` inside an active locked transaction."""
     has_desc = await conn.fetchval(
@@ -148,53 +166,22 @@ async def _rebuild_rtu_descriptions_in_tx(conn: asyncpg.Connection) -> int:
 
     await _backfill_manual_suppliers_from_marking(conn)
 
-    has_purchased = await conn.fetchval(
-        "SELECT to_regclass('block_numbering.purchased_numbers') IS NOT NULL"
+    has_purchased = bool(
+        await conn.fetchval(
+            "SELECT to_regclass('block_numbering.purchased_numbers') IS NOT NULL"
+        )
+    )
+    has_itoolabs = bool(
+        await conn.fetchval(
+            "SELECT to_regclass('block_itoolabs.numbers') IS NOT NULL"
+        )
     )
 
     await conn.execute("DELETE FROM block_management.rtu_descriptions")
 
-    if has_purchased:
-        await conn.execute(
-            """
-            INSERT INTO block_management.rtu_descriptions (
-                sort_key,
-                equipment_id,
-                full_number,
-                category,
-                supplier,
-                source,
-                city,
-                region,
-                abc,
-                local_number,
-                client,
-                channels,
-                operator,
-                geography,
-                equipment_name,
-                status
-            )
-            SELECT
-                n.sort_key,
-                n.equipment_id,
-                n.full_number,
-                m.category,
-                m.supplier,
-                COALESCE(p.source, $1) AS source,
-                n.city,
-                n.region,
-                n.abc,
-                n.local_number,
-                n.client,
-                n.channels,
-                n.operator,
-                n.geography,
-                n.equipment_name,
-                n.status
-            FROM block_management.rtu_numbers AS n
-            LEFT JOIN block_management.rtu_description_manual AS m
-                ON m.full_number = n.full_number
+    source_select = "COALESCE(p.source, $1) AS source" if has_purchased else "$1::text AS source"
+    purchased_join = (
+        """
             LEFT JOIN (
                 SELECT
                     full_number,
@@ -204,53 +191,77 @@ async def _rebuild_rtu_descriptions_in_tx(conn: asyncpg.Connection) -> int:
                 GROUP BY full_number
             ) AS p
                 ON p.full_number = n.full_number
-            """,
-            MANUAL_SOURCE_LABEL,
-        )
+        """
+        if has_purchased
+        else ""
+    )
+
+    if has_itoolabs:
+        itoolabs_norm = _sql_norm_phone_expr("telnum")
+        rtu_norm = _sql_norm_phone_expr("n.full_number")
+        itoolabs_select = "CASE WHEN itl.norm_number IS NOT NULL THEN $2 ELSE NULL END AS itoolabs"
+        itoolabs_join = f"""
+            LEFT JOIN (
+                SELECT DISTINCT
+                    {itoolabs_norm} AS norm_number
+                FROM block_itoolabs.numbers
+                WHERE NULLIF(BTRIM(telnum), '') IS NOT NULL
+            ) AS itl
+                ON itl.norm_number = ({rtu_norm})
+        """
     else:
-        await conn.execute(
-            """
-            INSERT INTO block_management.rtu_descriptions (
-                sort_key,
-                equipment_id,
-                full_number,
-                category,
-                supplier,
-                source,
-                city,
-                region,
-                abc,
-                local_number,
-                client,
-                channels,
-                operator,
-                geography,
-                equipment_name,
-                status
-            )
-            SELECT
-                n.sort_key,
-                n.equipment_id,
-                n.full_number,
-                m.category,
-                m.supplier,
-                $1::text AS source,
-                n.city,
-                n.region,
-                n.abc,
-                n.local_number,
-                n.client,
-                n.channels,
-                n.operator,
-                n.geography,
-                n.equipment_name,
-                n.status
-            FROM block_management.rtu_numbers AS n
-            LEFT JOIN block_management.rtu_description_manual AS m
-                ON m.full_number = n.full_number
-            """,
-            MANUAL_SOURCE_LABEL,
+        itoolabs_select = "NULL::text AS itoolabs"
+        itoolabs_join = ""
+
+    sql = f"""
+        INSERT INTO block_management.rtu_descriptions (
+            sort_key,
+            equipment_id,
+            full_number,
+            category,
+            supplier,
+            source,
+            city,
+            region,
+            abc,
+            local_number,
+            client,
+            channels,
+            operator,
+            geography,
+            equipment_name,
+            status,
+            itoolabs
         )
+        SELECT
+            n.sort_key,
+            n.equipment_id,
+            n.full_number,
+            m.category,
+            m.supplier,
+            {source_select},
+            n.city,
+            n.region,
+            n.abc,
+            n.local_number,
+            n.client,
+            n.channels,
+            n.operator,
+            n.geography,
+            n.equipment_name,
+            n.status,
+            {itoolabs_select}
+        FROM block_management.rtu_numbers AS n
+        LEFT JOIN block_management.rtu_description_manual AS m
+            ON m.full_number = n.full_number
+        {purchased_join}
+        {itoolabs_join}
+    """
+
+    if has_itoolabs:
+        await conn.execute(sql, MANUAL_SOURCE_LABEL, ITOOLABS_ENABLED_LABEL)
+    else:
+        await conn.execute(sql, MANUAL_SOURCE_LABEL)
 
     return int(await conn.fetchval("SELECT COUNT(*) FROM block_management.rtu_descriptions") or 0)
 
